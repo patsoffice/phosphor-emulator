@@ -30,6 +30,10 @@ reason = "The machine's ROM table names a revision (djr1-c_5b_f-2.5b) that neith
 machine = "lunarba1"
 reason = "The lunarba1 ROM set is not in the reference collection, so the machine cannot be booted here to capture a frame. Pin it once a matching dump is available."
 
+[[unpinned]]
+machine = "skyhook"
+reason = "Skyhook is a homebrew whose build outputs (game.bin, saucer_gfx.bin, saucer_prom.bin, bios.bin) are not in the reference collection, so the machine cannot be booted here to capture a frame. Pin it once a bootable homebrew set is available."
+
 [[frame]]
 machine = "asteroids"
 frames = 1800

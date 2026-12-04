@@ -468,7 +468,7 @@ rather than resolved."""
 
 [[target]]
 id = "atari-system1-audio"
-machines = ["marblemadness", "roadrunner"]
+machines = ["marblemadness", "roadrunner", "skyhook"]
 device = "machines/src/atari_system1_sound.rs"
 status = "implemented-unvalidated"
 notes = """

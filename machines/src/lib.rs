@@ -839,6 +839,7 @@ pub mod scramble;
 pub mod sega_zaxxon;
 pub mod simple_system;
 pub mod sinistar;
+pub mod skyhook;
 pub mod spaceduel;
 pub mod starwars;
 pub mod superpacman;
@@ -884,6 +885,7 @@ pub use simple_system::{
     SimpleSystem, SimpleSystem32, SimpleZ80System,
 };
 pub use sinistar::SinistarSystem;
+pub use skyhook::SkyhookSystem;
 pub use tempest::TempestSystem;
 pub use xevious::XeviousSystem;
 
