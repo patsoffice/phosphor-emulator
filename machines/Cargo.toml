@@ -7,6 +7,7 @@ edition = "2024"
 inventory = "0.3.22"
 phosphor-core = { path = "../core" }
 phosphor-macros = { path = "../macros" }
+log.workspace = true
 
 [dev-dependencies]
 png = "0.18"

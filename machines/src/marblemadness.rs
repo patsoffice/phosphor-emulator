@@ -1008,9 +1008,9 @@ mod tests {
     #[test]
     fn watchdog_strobe_resets_count() {
         let mut sys = MarbleSystem::new();
-        sys.board.watchdog_count = 5;
+        sys.board.watchdog.count = 5;
         sys.bus_write(BusMaster::Cpu(0), 0x88_0000, 0x0000);
-        assert_eq!(sys.board.watchdog_count, 0);
+        assert_eq!(sys.board.watchdog.count, 0);
     }
 
     #[test]
@@ -1462,7 +1462,7 @@ mod tests {
         sys.board.bankselect = 0x5A;
         sys.board.video_int = true;
         sys.board.clock = 99_999;
-        sys.board.watchdog_count = 4;
+        sys.board.watchdog.count = 4;
 
         let data = SaveState::save_state(&sys).expect("save");
         let cpu_snap = sys.get_cpu_state();
@@ -1480,6 +1480,6 @@ mod tests {
         assert_eq!(sys2.board.bankselect, 0x5A);
         assert!(sys2.board.video_int);
         assert_eq!(sys2.board.clock, 99_999);
-        assert_eq!(sys2.board.watchdog_count, 4);
+        assert_eq!(sys2.board.watchdog.count, 4);
     }
 }

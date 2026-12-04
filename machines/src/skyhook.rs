@@ -985,6 +985,56 @@ mod tests {
         assert!(sys.sound_debug().0, "sound CPU should stay in reset");
     }
 
+    /// The `Watchdog` debug device's registers, read the way a debugger reads
+    /// them: through the machine's debug bus, by device name.
+    fn watchdog_registers(sys: &SkyhookSystem) -> (u64, u64) {
+        use phosphor_core::core::machine::MachineDebug;
+        let bus = sys.debug_bus().expect("debug bus");
+        let (_, dev) = bus
+            .devices()
+            .into_iter()
+            .find(|(name, _)| *name == "Watchdog")
+            .expect("Watchdog device");
+        let regs = dev.debug_registers();
+        let get = |n: &str| regs.iter().find(|r| r.name == n).unwrap().value;
+        (get("count"), get("fires"))
+    }
+
+    /// The dev set's tiny game never kicks the watchdog: it fires exactly once,
+    /// on the eighth frame, reboots into the game, and the debug device says so.
+    #[test]
+    fn watchdog_fire_is_visible_on_the_debug_device() {
+        let mut sys = loaded_dev_system();
+        MachineCore::reset(&mut sys);
+        for frame in 1..8 {
+            sys.run_frame();
+            assert_eq!(watchdog_registers(&sys), (frame, 0), "frame {frame}");
+        }
+        sys.run_frame();
+        assert_eq!(watchdog_registers(&sys), (0, 1), "fires on frame 8");
+        // The fire rebooted the machine: the CPU is back at the game's entry.
+        assert_eq!(sys.get_cpu_state().pc, 0x0001_0000);
+    }
+
+    /// A game that kicks the watchdog in its loop never trips it.
+    #[test]
+    fn a_kicking_game_never_fires_the_watchdog() {
+        let mut game = vec![0u8; 0x20000];
+        let main: &[u8] = &[
+            0x46, 0xFC, 0x20, 0x00, // move #$2000, sr
+            0x13, 0xFC, 0x00, 0x00, 0x00, 0x88, 0x00, 0x01, // move.b #0, $00880001
+            0x60, 0xF6, // bra.s loop
+        ];
+        game[0..main.len()].copy_from_slice(main);
+        let mut sys = SkyhookSystem::new();
+        sys.load_rom_set(&dev_set(shim_bios(), game)).unwrap();
+        MachineCore::reset(&mut sys);
+        for _ in 0..40 {
+            sys.run_frame();
+        }
+        assert_eq!(watchdog_registers(&sys).1, 0, "kicked every frame");
+    }
+
     #[test]
     fn disasm_regions_registered() {
         use crate::disasm_registry::{find, regions_for};

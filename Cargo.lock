@@ -1109,6 +1109,7 @@ name = "phosphor-machines"
 version = "0.1.0"
 dependencies = [
  "inventory",
+ "log",
  "phosphor-core",
  "phosphor-macros",
  "png",

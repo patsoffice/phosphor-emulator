@@ -85,12 +85,15 @@ use std::collections::HashMap;
 
 use phosphor_core::audio::SampleRing;
 use phosphor_core::core::bus::InterruptState;
+use phosphor_core::core::debug::{DebugRegister, Debuggable};
+use phosphor_core::core::save_state::{SaveError, Saveable, StateReader, StateWriter};
 use phosphor_core::core::{AccessKind, AddressSpace32};
 use phosphor_core::core::{
     Bus16, BusMaster, BusSignals, ClockDomainName as Clk, ClockTree, DomainId, TimingConfig,
     select_byte,
 };
 use phosphor_core::cpu::m68000::{M68kVariant, M68000};
+use phosphor_core::device::Device;
 use phosphor_core::device::slapstic::Slapstic;
 use phosphor_core::gfx::decode::{GfxCache, GfxLayout, decode_gfx};
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
@@ -448,6 +451,99 @@ fn step_cycle<B: AtariSystem1Bus>(cpu: &mut M68000, bus: &mut B) {
     bus.board().end_cycle();
 }
 
+/// The System 1 watchdog: reboots the board after [`Self::TIMEOUT_FRAMES`]
+/// VBLANKs without a write to `0x880000-0x880001`.
+///
+/// A device of its own, rather than a bare counter, so a debugger can see it.
+/// A fire used to be silent: the wrapper reset the machine and nothing could
+/// tell that reboot from a game restarting itself. The debug view reports the
+/// live countdown and how many times it has fired.
+///
+/// Only the countdown is machine state. It saves as the single `u8` the board
+/// stored before this type existed, so older save states still load. The fire
+/// count is a diagnostic: it is not saved, and it survives the reset a fire
+/// causes, which is the point of counting it.
+pub struct Watchdog {
+    /// VBLANKs since the last kick.
+    pub(crate) count: u8,
+    /// Times the watchdog has reset the machine since the board was built.
+    fires: u32,
+}
+
+impl Watchdog {
+    /// VBLANKs without a kick before the board reboots.
+    pub const TIMEOUT_FRAMES: u8 = 8;
+
+    fn new() -> Self {
+        Self { count: 0, fires: 0 }
+    }
+
+    /// A write to the watchdog address: restart the countdown.
+    pub(crate) fn kick(&mut self) {
+        self.count = 0;
+    }
+
+    /// Count one VBLANK. Returns true, and counts a fire, when the timeout is
+    /// reached; the caller resets the machine.
+    pub(crate) fn advance(&mut self) -> bool {
+        self.count = self.count.saturating_add(1);
+        if self.count < Self::TIMEOUT_FRAMES {
+            return false;
+        }
+        self.fires = self.fires.saturating_add(1);
+        log::debug!(
+            "System 1 watchdog fired: no kick for {} VBLANKs (fire {})",
+            Self::TIMEOUT_FRAMES,
+            self.fires
+        );
+        true
+    }
+
+    /// Times the watchdog has reset the machine since the board was built.
+    pub fn fires(&self) -> u32 {
+        self.fires
+    }
+}
+
+impl Saveable for Watchdog {
+    fn save_state(&self, w: &mut StateWriter) {
+        w.write_u8(self.count);
+    }
+
+    fn load_state(&mut self, r: &mut StateReader) -> Result<(), SaveError> {
+        self.count = r.read_u8()?;
+        Ok(())
+    }
+}
+
+impl Debuggable for Watchdog {
+    fn debug_registers(&self) -> Vec<DebugRegister> {
+        vec![
+            DebugRegister {
+                name: "count",
+                value: u64::from(self.count),
+                width: DebugRegister::DECIMAL,
+            },
+            DebugRegister {
+                name: "fires",
+                value: u64::from(self.fires),
+                width: DebugRegister::DECIMAL,
+            },
+        ]
+    }
+}
+
+impl Device for Watchdog {
+    fn name(&self) -> &'static str {
+        "Watchdog"
+    }
+
+    /// Restart the countdown. The fire count is a diagnostic and survives.
+    fn reset(&mut self) {
+        self.count = 0;
+    }
+}
+
 /// The shared Atari System 1 hardware. A game wrapper owns one of these plus its
 /// cartridge-specific input ports and ROM manifest.
 ///
@@ -570,8 +666,9 @@ pub struct AtariSystem1Board {
 
     #[save(id = 15)]
     pub(crate) clock: u64,
+    #[debug_device("Watchdog")]
     #[save(id = 16)]
-    pub(crate) watchdog_count: u8,
+    pub(crate) watchdog: Watchdog,
 
     /// Display framebuffer (native 336x240 RGB), filled one row at a time as
     /// the beam reaches each visible scanline.
@@ -687,7 +784,7 @@ impl AtariSystem1Board {
             sound_dom,
             audio_buffer: SampleRing::with_capacity(2048),
             clock: 0,
-            watchdog_count: 0,
+            watchdog: Watchdog::new(),
             framebuffer: vec![0u8; VISIBLE_WIDTH * VISIBLE_HEIGHT * 3],
         }
     }
@@ -1276,11 +1373,11 @@ impl AtariSystem1Board {
     }
 
     /// Advance the per-frame watchdog. System 1 reboots after 8 VBLANKs without a
-    /// strobe to 0x880001; returns true when that timeout is reached so the
-    /// wrapper can drive a full machine reset.
+    /// strobe to 0x880000-0x880001; returns true when that timeout is reached so
+    /// the wrapper can drive a full machine reset. The fire is counted on the
+    /// `Watchdog` debug device.
     pub fn advance_watchdog(&mut self) -> bool {
-        self.watchdog_count = self.watchdog_count.saturating_add(1);
-        self.watchdog_count >= 8
+        self.watchdog.advance()
     }
 
     /// Drain the sound board's mixed audio (POKEY + YM2151 FM, mono), strip the
@@ -1322,7 +1419,8 @@ impl AtariSystem1Board {
         self.scanline_int = false;
         self.int2 = false;
         self.audio_dc = (0.0, 0.0);
-        self.watchdog_count = 0;
+        // Restarts the countdown; the fire count survives the reset a fire causes.
+        self.watchdog.kick();
         // The framebuffer is not cleared: the next frame's rows overwrite every
         // one of them as the beam reaches them.
     }
@@ -1400,8 +1498,8 @@ impl AtariSystem1Board {
             0x82_0000..=0x82_0001 => self.yscroll = data,
             0x84_0000..=0x84_0001 => self.priority_pens = data,
             0x86_0000..=0x86_0001 => self.bankselect_w(byte),
-            0x88_0000..=0x88_0001 => self.watchdog_count = 0, // watchdog reset
-            0x8A_0000..=0x8A_0001 => self.video_int = false,  // VBLANK IRQ4 ack
+            0x88_0000..=0x88_0001 => self.watchdog.kick(),
+            0x8A_0000..=0x8A_0001 => self.video_int = false, // VBLANK IRQ4 ack
             0x8C_0000..=0x8C_0001 => self.eeprom_unlocked = true, // EEPROM unlock
             // 2804 writes are gated by the unlock latch and re-lock after one byte.
             0xF0_0000..=0xF0_03FF if self.eeprom_unlocked => {
@@ -1485,8 +1583,8 @@ impl AtariSystem1Board {
                 self.priority_pens = merge_byte(self.priority_pens, addr, data)
             }
             // Strobes: the access itself is the event, so either half does it.
-            0x88_0000..=0x88_0001 => self.watchdog_count = 0, // watchdog reset
-            0x8A_0000..=0x8A_0001 => self.video_int = false,  // VBLANK IRQ4 ack
+            0x88_0000..=0x88_0001 => self.watchdog.kick(),
+            0x8A_0000..=0x8A_0001 => self.video_int = false, // VBLANK IRQ4 ack
             0x8C_0000..=0x8C_0001 => self.eeprom_unlocked = true, // EEPROM unlock
             // Byte-wide parts on D0-D7: LDS only.
             0x86_0000..=0x86_0001 => {
@@ -1520,6 +1618,40 @@ fn merge_byte(word: u16, addr: u32, data: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The countdown saves as the bare `u8` the board stored before
+    /// `Watchdog` existed, so save states written then still load; the fire
+    /// count is not saved.
+    #[test]
+    fn watchdog_saves_only_its_countdown_byte() {
+        let mut wd = Watchdog::new();
+        wd.count = 5;
+        wd.fires = 3;
+        let mut w = StateWriter::new();
+        wd.save_state(&mut w);
+        let bytes = w.into_vec();
+        assert_eq!(bytes, vec![5]);
+
+        let mut back = Watchdog::new();
+        back.load_state(&mut StateReader::new(&bytes)).unwrap();
+        assert_eq!((back.count, back.fires), (5, 0));
+    }
+
+    /// A fire is counted, and the board reset the wrapper drives in response
+    /// restarts the countdown without losing the count.
+    #[test]
+    fn watchdog_fire_count_survives_the_board_reset() {
+        let mut board = AtariSystem1Board::new(103, false);
+        for _ in 1..Watchdog::TIMEOUT_FRAMES {
+            assert!(!board.advance_watchdog());
+        }
+        assert!(
+            board.advance_watchdog(),
+            "eighth VBLANK without a kick fires"
+        );
+        board.reset();
+        assert_eq!((board.watchdog.count, board.watchdog.fires()), (0, 1));
+    }
 
     /// Scanline the motion-object timer entry built by [`timer_entry_board`]
     /// targets. Any visible line works; 100 is comfortably inside the picture.
