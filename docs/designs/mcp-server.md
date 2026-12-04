@@ -1,0 +1,302 @@
+# Design: MCP Server for Agent-Driven Run and Debug
+
+> **Status: proposed.** Tracked in beads epic
+> `phosphor-emulator-mcp-server-uim2`. The proof of concept is children `.1`
+> to `.3`; everything after is ordered behind it.
+>
+> Related designs: [`headless-debugging.md`](headless-debugging.md) (the
+> `disasm trace` rig and the `Harness` this builds on),
+> [`session-commands.md`](session-commands.md) (the frontend's command drain,
+> which a later live-attach slice would feed),
+> [`input-movie.md`](input-movie.md) (the replay guarantees "go back" leans
+> on), [`rewind.md`](rewind.md) (a frontend feature this design does not
+> need).
+
+## Goal
+
+Let a coding agent boot a registered machine, drive it, and debug it through
+Model Context Protocol tools, without the SDL frontend and without writing a
+script per question.
+
+The first consumer is the Skyhook homebrew on Atari System 1: a gcc
+`m68k-none-elf` C program, packaged as `skyhook.zip` with either the real
+mainboard BIOS dumps or the project's minute-BIOS shim. Its first job is a
+reset that appears with the real BIOS and not with the shim. Every choice
+below is judged by whether it gets an agent to the cause of that reset
+quickly; the general tool falls out of doing that one job well.
+
+## Context
+
+### What already exists
+
+- **`DebugSession`** (`tools/script/src/session.rs`) is the Rhai console's
+  backend and the frontend's console session. It owns a `Harness` and already
+  has boot (`open`, `open_set`), `run_frames`, single-cycle `step`, memory
+  `read` and `poke`, `pc`, `regs`, `disasm`, `device_names` and
+  `device_registers`, conditional watchpoints with a hit log, the event trace,
+  hang detection, `save_state` and `load_state`, DIPs, inputs by stable name
+  (button, axis, relative), and `screenshot`. Mutating verbs sit behind
+  `SessionMut`, which the movie lock can refuse in one place.
+- **`disasm trace`** (`tools/disasm/src/trace.rs`) has the per-cycle loop that
+  reconstructs an instruction trace from `debug_tick`, `debug_pc`, `read` and
+  `debug_disassemble`, plus `--break-pc`.
+- **ROM resolution** (`harness/src/rom_path.rs`, `resolve.rs`) loads a zip at
+  any path, so `skyhook.zip` from the game's `build/` directory boots with no
+  harness change.
+- **Skyhook's ELF files are unstripped.** `game.elf` (cartridge at `$10000`)
+  and `bios.elf` (shim at `$0`) carry full symbol tables. There is no DWARF
+  yet; the build does not pass `-g`.
+
+### What the first watchdog hunt showed
+
+A manual pass with `disasm trace` on 2026-12-03 found the gaps this design
+closes, each of which cost a round trip:
+
+1. **The System 1 watchdog fires silently.** `SkyhookSystem::run_frame`
+   calls `reset()` when `advance_watchdog()` reaches 8 frames, with no event,
+   log line or counter. A trace cannot tell a watchdog reboot from a stall.
+2. **The watchdog counts only in `run_frame`.** The `debug_tick` path never
+   advances it, so a cycle-level trace that crosses a would-be fire shows no
+   fire.
+3. **`disasm` reads a bare number as decimal.** `--watch 0:880001:w` armed a
+   watchpoint at `$D6D81`, and the run reported zero hits without
+   complaint.
+4. **The hang detector reports a CPU held in reset.** Skyhook loads no sound
+   program, so the 6502 sits at `$0000` by design, and `--hang` reported it
+   as stuck.
+5. **The real BIOS appears to kick the watchdog at the even address.** It ran
+   134 frames with no write to `$880001` and did not reset, while the board
+   treats both `$880000` and `$880001` as a kick. A watchpoint on one byte
+   saw none of them.
+6. **A boot-time fault is cheap to reach by replay.** The cartridge's first
+   kick lands at frame 134, a little over two seconds of machine time, and
+   the whole 600-frame trace ran in under six seconds under the dev profile.
+
+## Placement
+
+A new crate, `tools/mcp` (`phosphor-mcp`), with a binary of the same name.
+
+- **Dependencies:** `phosphor-script` (for `DebugSession`), `phosphor-harness`,
+  `phosphor-machines`, `phosphor-core`; `rmcp` 3.x with the `server`,
+  `transport-io` and `macros` features; `tokio` (current-thread runtime,
+  `io-std`); `serde`, `serde_json`; `png`. tokio, rmcp and their tree stay in
+  this crate; nothing in `core`, `machines`, `harness` or `frontend` gains
+  them. The crate is a workspace member but not a default member, like the
+  other tools.
+- **Transport:** stdio. The client launches the server per project.
+- **Threading:** the session lives on one dedicated `std::thread`, which
+  builds it, so `DebugSession` never has to be `Send`. Tool handlers send a
+  request over a channel and await a one-shot reply. A long `run_frames`
+  therefore never blocks the protocol loop, and a cancel flag (an
+  `AtomicBool` checked once per frame) can stop it.
+- **stdout is the protocol.** `env_logger` writes to stderr, which is already
+  its default. A test asserts that a full tool round trip writes nothing to
+  stdout except JSON-RPC frames, so a stray `println!` in a library is caught
+  before it corrupts a session.
+
+## Session model
+
+One machine per server process.
+
+- **Launch arguments** set the defaults: `--machine skyhook --rom
+  ../project-skyhook/build/skyhook.zip [--elf build/game.elf --elf
+  build/bios.elf]`. With them, the session is booted before the first tool
+  call. `open` can switch machine or path later.
+- **`reload` is a fresh build, not a reset.** It re-resolves the same ROM
+  path into a new machine through `Harness::build`, so a rebuilt zip is
+  picked up and the starting state is exactly that of a cold boot. It also
+  re-reads the ELF files. The server never loads or writes NVRAM files.
+- **Going back is replay.** The emulator is deterministic and its movies
+  depend on that. The server logs every input the agent sends as `(frame,
+  event)`. `run_to_frame {n}` builds a fresh machine and replays the log up
+  to frame `n`. That is the whole "go back" mechanism for the proof of
+  concept: no snapshot ring, and no dependency on the rewind epic, which is
+  a frontend feature with its own budget and bindings. A ring of
+  `save_state` snapshots is a later speed-up if replay to the frames that
+  matter proves slow.
+- **Frame alignment is preserved.** Every mutating tool in the proof of
+  concept leaves the machine on a frame boundary. `trace` is the one that
+  needs care, and is defined below so that it does.
+
+## Conventions
+
+- **Addresses and values.** A JSON number is decimal. A string must carry
+  `0x` or `$` and is hex. A bare digit string is rejected as ambiguous, with
+  an error saying so. This is finding 3 turned into a rule: a tool that
+  silently reads `"880001"` as decimal is worse than one that refuses.
+  Symbols join these forms in `.3`.
+- **Default CPU** is 0 for every tool that takes one.
+- **Results are inline.** A screenshot is MCP image content (PNG). Memory is a
+  hexdump, disassembly is text lines. No tool writes to a client-chosen path
+  in the proof of concept.
+- **Every stream is capped** and says when it truncated, with the count it
+  dropped: memory reads at 4 KB, traces at 2,000 instructions, watchpoint
+  hits at 500 per call. An agent that asks for too much gets a useful prefix
+  and a hint, not a context window full of hex.
+- **Errors** are tool results with `isError` set and a sentence saying what
+  to do differently, not protocol errors.
+
+## Watchdog observability (`.1`)
+
+The board gets a `Watchdog` debug device: a small struct implementing
+`Debuggable`, declared with `#[debug_device("Watchdog")]` on
+`AtariSystem1Board`, reporting two registers.
+
+- `count`: the live countdown (frames since the last kick), which already
+  exists as `watchdog_count` and is already saved.
+- `fires`: how many times the watchdog has reset the machine since it was
+  built. Diagnostic, so `#[save_skip]`.
+
+Each fire also logs at `debug` level. Every System 1 wrapper that calls
+`advance_watchdog` is covered, not only Skyhook.
+
+The server reads these through `DebugSession::device_registers("Watchdog")`,
+so there is no core trait change. The device name and the two register names
+are a convention: another board that adopts them gets `stop_on_watchdog` with
+no server change. The server checks for the device at `open` and reports
+whether the machine supports watchdog stops in `status`.
+
+## Proof-of-concept tools (`.2`)
+
+| Tool | Arguments | Returns | Backed by |
+|---|---|---|---|
+| `status` | | machine, ROM path, frame, CPUs, input names, watchdog support, ELF files loaded | session accessors |
+| `open` | `machine`, `rom_path` | as `status` | `DebugSession::open` |
+| `reload` | | as `status` | fresh `Harness::build`, input log cleared |
+| `run_frames` | `n`, `stop_on_watchdog` | frames run, stop reason, watchpoint hits, and on a fire the report below | `SessionMut::run_frames`, one frame at a time |
+| `run_to_frame` | `n` | as `run_frames` | fresh build, input log replayed |
+| `cpu_state` | `cpu` | PC, registers, flags | `pc`, `regs` |
+| `disassemble` | `cpu`, `addr` (default PC), `count` | text lines | `disasm` |
+| `read_memory` | `cpu`, `addr`, `len` | hexdump | `read` |
+| `write_memory` | `cpu`, `addr`, `bytes` | bytes written | `poke` |
+| `trace` | `cpu`, `count`, `skip` | instruction lines from the current frame boundary | per-cycle loop, then restore (below) |
+| `watch` / `unwatch` | `cpu`, `addr`, `len`, `kind`, `condition` | the active set | `watch`, `clear_watchpoints` |
+| `input` | `name`, `pressed`, optional `frames` to hold | the logged event | `input`, logged for replay |
+| `trackball` | `axis`, `delta`, `frames` | the logged events | `input_relative`, logged for replay |
+| `screenshot` | | PNG image content | `screenshot` path, encoded in memory |
+
+**`watch` takes a range.** `len` defaults to 1. A watch on `$880000` with
+`len 2` covers both kick addresses, which is finding 5 made impossible to
+repeat.
+
+**The watchdog report.** With `stop_on_watchdog`, `run_frames` samples
+`count`, `fires` and every running CPU's PC once per frame. A frame in which
+`fires` increases is a fire. The run stops at the end of that frame and
+reports the fire frame, the last frame on which `count` read zero (the last
+kick), and the PC samples between the two. The PC samples answer "where was
+the CPU while it stopped kicking". To look closer, the agent calls
+`run_to_frame` with a frame before the fire, then `trace`.
+
+**`trace` does not advance the session.** It saves state, runs the per-cycle
+loop for `skip` plus `count` instructions on the chosen CPU, collects the
+lines, and loads the saved state back. The session stays on its frame
+boundary, so later `run_frames` calls count whole frames. This also sidesteps
+finding 2: the trace never needs to account for watchdog time, because it is
+discarded. A trace that wants to see far into a frame uses `skip`. Each line
+carries the frame, the cycle within the frame, the PC, the instruction, and
+(with `.3`) a `symbol+offset` label.
+
+**Hang reports separate a CPU that never started.** Finding 4: a CPU whose
+PC has not changed once since the machine was built is reported as "never
+started (held in reset?)", not as hung, and is left out of the watchdog
+report's PC samples.
+
+## Symbols (`.3`)
+
+Read ELF symbol tables with the `object` crate (ELF and read features only).
+
+- Labels as `name+0xoff` in `cpu_state`, `disassemble`, `trace` and the
+  watchdog report.
+- Address arguments accept `symbol` and `symbol+offset`.
+- `symbols {filter}` lists matches; `read_var {name}` reads a data symbol
+  using its ELF size.
+- Loaded at launch from `--elf`, reloaded on every `reload`.
+
+The loader starts in `phosphor-mcp`. If the frontend debugger wants labels
+too, it moves into `phosphor-script` beside `DebugSession`.
+
+## Later slices
+
+Each has its own beads child with the details.
+
+- **`.4` PC breakpoints and `run_until`** on `DebugSession`, with mid-frame
+  continuation that finishes the frame on `debug_tick` before returning to
+  `run_frame`. This is where the frame-path differences (finding 2) must be
+  confronted rather than sidestepped.
+- **`.5` 68000 exception reporting**: vector, faulting PC and SR recorded at
+  the core's two exception entry points and the double-fault halt, exposed
+  through a defaulted `DebugCpu` method, and a `stop_on` fault class.
+- **`.6` Source lines from DWARF**, once Skyhook builds with `-g` (the binary
+  is unchanged; `objcopy -O binary` drops debug sections).
+- **`.7` Reproducible state across builds**: the input log saved as a movie,
+  markers, replay onto a new build with the digest check bypassed on request,
+  named save slots.
+- **`.8` System 1 video introspection**: the decoded motion-object list,
+  scroll and bank state, screenshots by layer.
+- **`.9` Live attach to the SDL frontend**, through the session command
+  drain. `session-commands.md` lists an MCP server as a frontend non-goal,
+  so this needs its own short design first.
+
+## Non-goals
+
+- No change to `MachineCore`, `FrontendMachine` or any CPU in the proof of
+  concept. The only machine change is the watchdog device.
+- No rewind, no snapshot ring, no save-state format change.
+- No arbitrary file writes from tool arguments.
+- No string command language beyond the tool schemas. Rhai stays the
+  scripting surface; an `eval` tool can come later if the typed tools prove
+  too narrow.
+- No network transport. stdio only.
+
+## Testing
+
+- **`.1`:** in `phosphor-machines`, a synthetic boot (the existing shim-BIOS
+  test fixture in `skyhook.rs`) that stops kicking fires exactly once, eight
+  frames after the last kick, and the `Watchdog` device reports `fires = 1`;
+  a boot that keeps kicking never fires. The registry suites still pass,
+  since the device is observer state.
+- **`.2`:** in `phosphor-mcp`, drive the tool layer in-process (no stdio)
+  against a `create_bare` machine: `status`, `run_frames`, `read_memory`,
+  `write_memory` round trip, the hex and decimal argument rules including the
+  rejected bare string, cap truncation, and `trace` leaving `save_state`
+  bytes unchanged. A stdio round trip test checks that stdout carries only
+  protocol frames. A ROM-gated test boots Skyhook from
+  `PHOSPHOR_SKYHOOK_ZIP` if set, screenshots, and checks `run_to_frame`
+  reproduces the same PC as a straight run.
+- **`.3`:** symbol lookup against a small checked-in ELF fixture built once
+  from a few lines of C, so the test does not depend on the game's build.
+- **Gates:** `cargo fmt`, the exact CI clippy line, `cargo test -p
+  phosphor-machines`, `cargo test -p phosphor-mcp`. `.1` touches a machine,
+  so also the golden frame suite with ROMs; the expected result is no change,
+  since the watchdog device draws nothing.
+
+## Setup for a game project
+
+Documented in `tools/mcp/README.md` as part of `.2`. For Claude Code, a
+`.mcp.json` in the game's repository:
+
+```json
+{
+  "mcpServers": {
+    "phosphor": {
+      "command": "/path/to/phosphor-emulator/target/release/phosphor-mcp",
+      "args": ["--machine", "skyhook", "--rom", "build/skyhook.zip",
+               "--elf", "build/game.elf", "--elf", "build/bios.elf"]
+    }
+  }
+}
+```
+
+The agent rebuilds with `make` from its own shell and calls `reload`.
+
+## Open questions
+
+- Whether replay from a cold boot stays fast enough once the interesting
+  frames are thousands in rather than hundreds. If not, `.7` adds a snapshot
+  every N frames to replay from.
+- Whether the `Watchdog` device convention should become a capability on
+  `MachineDebug` once a second board family adopts it.
+- Whether the real BIOS kicks the watchdog at `$880000` (finding 5) is a fact
+  about the BIOS or about Phosphor's decode. The first proof-of-concept
+  session should settle it, and if the decode is wrong that is a machine bug
+  with its own issue.
