@@ -296,7 +296,20 @@ The agent rebuilds with `make` from its own shell and calls `reload`.
   every N frames to replay from.
 - Whether the `Watchdog` device convention should become a capability on
   `MachineDebug` once a second board family adopts it.
-- Whether the real BIOS kicks the watchdog at `$880000` (finding 5) is a fact
-  about the BIOS or about Phosphor's decode. The first proof-of-concept
-  session should settle it, and if the decode is wrong that is a machine bug
-  with its own issue.
+
+## Resolved
+
+- **The even-address kick (finding 5) is the BIOS, not Phosphor's decode.**
+  The TTL rev 2 BIOS kicks with `MOVE.W D0,$880000` (at `$075E` before the
+  cartridge handoff and at `$5294` in its POST loop), a word write the board
+  correctly treats as a kick. Settled 2026-12-03 from a second `disasm trace`
+  watching both addresses.
+- **The Skyhook reset itself was the game, not the emulator.** The real
+  BIOS's VBLANK handler `JMP`s to the cartridge's `$10006` slot and leaves the
+  acknowledge and the `RTE` to it, as Marble Madness's handler does; Skyhook's
+  returned with `RTS`, which popped the interrupt frame as a return address.
+  The BIOS default handler then returned into the same fault on every pass,
+  the stack walked down through work RAM, the kicks stopped, and the watchdog
+  rebooted the board. Finding it took the trace plus disassembly of the
+  BIOS's `$300` and `$34A` handlers, which is the loop the proof-of-concept
+  tools exist to shorten.
