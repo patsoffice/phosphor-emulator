@@ -182,8 +182,13 @@ repeat.
 **The watchdog report.** With `stop_on_watchdog`, `run_frames` samples
 `count`, `fires` and every running CPU's PC once per frame. A frame in which
 `fires` increases is a fire. The run stops at the end of that frame and
-reports the fire frame, the last frame on which `count` read zero (the last
-kick), and the PC samples between the two. The PC samples answer "where was
+reports the fire frame, the last kick, and the PC samples between the two.
+A kick is a frame in which `count` did not grow by one. It cannot be "the
+last frame on which `count` read zero", as this design first said: a kick
+zeroes the count during the frame and the VBLANK ending it counts one, so a
+kicked frame reads 1 and zero is only seen after a reset. The same
+arithmetic puts the fire seven frames after the last kicked frame, not
+eight. The PC samples answer "where was
 the CPU while it stopped kicking". To look closer, the agent calls
 `run_to_frame` with a frame before the fire, then `trace`.
 
