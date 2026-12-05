@@ -733,6 +733,16 @@ impl SessionMut<'_> {
     /// cabinet shows). Raster-only — vector machines render through
     /// `vector_display_list`, the same limitation frameshot has.
     pub fn screenshot(&mut self, path: &str) -> Result<(), String> {
+        let png = self.screenshot_png()?;
+        std::fs::write(Path::new(path), png).map_err(|e| format!("writing {path}: {e}"))
+    }
+
+    /// Render the current frame as PNG bytes in memory, oriented as
+    /// [`screenshot`](Self::screenshot) orients it.
+    ///
+    /// For a host that returns the image inline rather than writing a file
+    /// (the MCP server's `screenshot` tool).
+    pub fn screenshot_png(&mut self) -> Result<Vec<u8>, String> {
         let session = &mut *self.session;
         let (nw, nh) = session.harness.machine().display_size();
         session.fb.resize(nw as usize * nh as usize * 3, 0);
@@ -746,7 +756,7 @@ impl SessionMut<'_> {
         };
 
         if orient == Orientation::NORMAL {
-            write_png(Path::new(path), &session.fb, nw, nh)
+            encode_png(&session.fb, nw, nh)
         } else {
             let (dw, dh) = if orient.swaps_axes() {
                 (nh, nw)
@@ -761,17 +771,26 @@ impl SessionMut<'_> {
                 nh as usize,
                 orient,
             );
-            write_png(Path::new(path), &oriented, dw, dh)
+            encode_png(&oriented, dw, dh)
         }
-        .map_err(|e| format!("writing {path}: {e}"))
+        .map_err(|e| format!("encoding PNG: {e}"))
     }
 }
 
-/// Write an RGB24 buffer as an 8-bit RGB PNG. Inlined (like disasm's
+/// Encode an RGB24 buffer as an 8-bit RGB PNG. Inlined (like disasm's
 /// `gfxsheet::write_png`) rather than depending on the frontend for ~10 lines.
-fn write_png(path: &Path, rgb24: &[u8], width: u32, height: u32) -> std::io::Result<()> {
-    let file = std::fs::File::create(path)?;
-    let writer = std::io::BufWriter::new(file);
+fn encode_png(rgb24: &[u8], width: u32, height: u32) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_png(&mut out, rgb24, width, height)?;
+    Ok(out)
+}
+
+fn write_png(
+    writer: impl std::io::Write,
+    rgb24: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
     let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
@@ -1294,6 +1313,7 @@ mod tests {
             s.mutate()
                 .map(|mut m| m.screenshot("/tmp/phosphor-locked-test.png")),
         );
+        assert_locked(s.mutate().map(|mut m| m.screenshot_png()));
         assert!(
             rec.borrow().inputs.is_empty(),
             "locked input must reach the machine as nothing at all"
