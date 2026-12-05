@@ -1400,7 +1400,7 @@ pub fn run(
         let t2 = Instant::now();
 
         // Drain audio samples only when a full frame was executed
-        if frame_executed && let Some((ref device, ref _stream, ref ring, _)) = audio_state {
+        if frame_executed && let Some((ref stream, ref ring, _)) = audio_state {
             // Drain the machine's ring EMPTY, not one scratch buffer's worth.
             //
             // A single `fill_audio` per frame silently caps the frontend at
@@ -1433,7 +1433,9 @@ pub fn run(
                 // and buys a margin against frame-time jitter. This also means
                 // the callback never transitions from silence to audio (no pop).
                 if !audio_started && ring.len() >= ring.capacity() / 2 {
-                    device.resume();
+                    if let Err(e) = stream.resume() {
+                        log::warn!("audio stream would not start: {e}");
+                    }
                     audio_started = true;
                     audio_settled_at = Some(Instant::now() + AUDIO_SETTLE);
                 }
@@ -1763,7 +1765,7 @@ pub fn run(
             // has started: while the ring is prefilling, its low fill level is
             // by design and not something to correct.
             let paced = match audio_state {
-                Some((_, _, ref ring, _)) if audio_started => frame_duration
+                Some((_, ref ring, _)) if audio_started => frame_duration
                     .mul_f64(crate::audio::frame_pace_trim(ring.len(), ring.capacity())),
                 _ => frame_duration,
             };
@@ -1852,10 +1854,15 @@ pub fn run(
     }
 
     // Signal fade-out, wait for the ramp to complete, then stop the callback.
-    if let Some((ref device, ref _stream, _, ref fade_out)) = audio_state {
+    // Pausing before the stream drops also matters for soundness: the sdl3
+    // crate frees the callback state before it destroys the stream, so a
+    // stream still running at drop could call into freed memory.
+    if let Some((ref stream, _, ref fade_out)) = audio_state {
         fade_out.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(crate::audio::fade_out_duration());
-        device.pause();
+        if let Err(e) = stream.pause() {
+            log::debug!("audio stream would not pause at shutdown: {e}");
+        }
     }
 
     // Flush any recorded gameplay audio to the requested WAV.

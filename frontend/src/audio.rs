@@ -303,10 +303,9 @@ pub fn granted_output_rate(sdl_audio: &sdl3::AudioSubsystem, preferred: u32) -> 
 
 /// Initialize SDL3 audio playback.
 ///
-/// Returns the audio device (must be kept alive: dropping it closes the
-/// device out from under the stream), the playback stream the callback
-/// feeds, a shared ring buffer for feeding samples, and a fade-out signal
-/// for clean shutdown.
+/// Returns the playback stream the callback feeds (must be kept alive), a
+/// shared ring buffer for feeding samples, and a fade-out signal for clean
+/// shutdown.
 ///
 /// If `sample_rate` is 0, returns `None` (machine has no audio).
 ///
@@ -317,21 +316,20 @@ pub fn granted_output_rate(sdl_audio: &sdl3::AudioSubsystem, preferred: u32) -> 
 /// stream of samples either way, because that is what SDL wants: a stereo
 /// machine writes interleaved frames and the callback hands them straight on.
 ///
-/// The device is the pause gate, as before: it starts paused and the emulator
-/// loop resumes it after the first frame of audio has been buffered. SDL3
-/// removed the per-open sample count; it owns its own buffering now.
+/// The stream is the pause gate: it starts paused and the emulator loop
+/// resumes it after the first frame of audio has been buffered. Pause and
+/// resume must go through the stream. Opening it opens a logical device of
+/// its own, so a separately opened `AudioDevice` is a different device with
+/// nothing bound, and resuming that one leaves the stream silent forever
+/// (which is how the first SDL3 port shipped). SDL3 removed the per-open
+/// sample count; it owns its own buffering now.
 ///
 /// [`audio_channels`]: phosphor_core::core::machine::AudioSource::audio_channels
 pub fn init(
     sdl_audio: &sdl3::AudioSubsystem,
     sample_rate: u32,
     channels: u32,
-) -> Option<(
-    AudioDevice,
-    AudioStreamWithCallback<AudioPlayer>,
-    AudioRing,
-    FadeOut,
-)> {
+) -> Option<(AudioStreamWithCallback<AudioPlayer>, AudioRing, FadeOut)> {
     if sample_rate == 0 {
         return None;
     }
@@ -346,10 +344,11 @@ pub fn init(
         format: Some(AudioFormat::s16_sys()),
     };
 
-    let device = AudioDevice::open_playback(sdl_audio, None, &desired_spec)
-        .expect("Failed to open SDL audio device");
     let fade_samples = FADE_FRAMES * channels;
-    let stream = device
+    // `default_playback_device` is an unopened handle on the default id, so
+    // dropping it closes nothing; the stream opens (and owns) the real one.
+    let stream = sdl_audio
+        .default_playback_device()
         .open_playback_stream_with_callback(
             &desired_spec,
             AudioPlayer {
@@ -364,27 +363,27 @@ pub fn init(
         )
         .expect("Failed to open SDL audio stream");
 
-    // The machine's chips were built against `sample_rate`; if the device came
-    // back on a different one anyway, everything plays off-pitch. That should
-    // not happen — the rate was negotiated from this same device — so say so
-    // rather than drifting silently.
-    let granted = device
-        .format()
+    // The machine's chips were built against `sample_rate`, the rate the
+    // probe read from this same device. The stream converts to whatever the
+    // device runs at, so a mismatch costs an extra resampling pass rather than
+    // pitch, but it means the probe and the real open disagreed: say so.
+    let granted = stream
+        .get_format()
         .ok()
-        .and_then(|(spec, _)| spec.freq)
+        .and_then(|(_, device_spec)| device_spec)
+        .and_then(|spec| spec.freq)
         .map(|freq| freq as u32)
         .unwrap_or(0);
     if granted != sample_rate {
         log::warn!(
-            "audio device opened at {granted} Hz but the machine was built for \
-             {sample_rate} Hz; playback will be off-pitch by {:.1}%",
-            (granted as f64 / sample_rate as f64 - 1.0) * 100.0
+            "audio device runs at {granted} Hz but the machine was built for \
+             {sample_rate} Hz; SDL will resample the difference"
         );
     }
 
-    // The device starts paused; the emulator loop resumes it after the first
+    // The stream starts paused; the emulator loop resumes it after the first
     // frame of audio has been buffered.
-    Some((device, stream, ring, fade_out))
+    Some((stream, ring, fade_out))
 }
 
 /// Duration to sleep after signalling fade-out, allowing the callback
