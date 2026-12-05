@@ -520,10 +520,6 @@ assert_eq!(bus.memory[0x10], 0x42);
 - Space Fury (Sega G80: Z80 + vector generator)
 - Super Zaxxon and Future Spy (Sega Zaxxon hardware, already in the tree as
   `sega_zaxxon.rs`; both need their encrypted Z80 opcodes decrypted first)
- 
-### Frontend
-
-- Complete the frontend SDL3 port (in progress)
 
 ## License
 
