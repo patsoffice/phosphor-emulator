@@ -1,0 +1,1377 @@
+//! The tool layer: one booted machine and the bookkeeping the tools need.
+//!
+//! Every tool is a synchronous method here returning text or a PNG, so the
+//! whole surface is testable in-process without a transport. The server
+//! ([`crate::server`]) only parses arguments, hands a closure to the session
+//! thread ([`crate::worker`]) and wraps what comes back.
+//!
+//! Three invariants hold between calls:
+//!
+//! - **The machine is on a frame boundary.** Every mutating tool runs whole
+//!   frames. `trace` runs cycles, but saves state first and loads it back.
+//! - **Every logged event due by now has been delivered.** The replay log is a
+//!   timeline of `(frame, event)` records, the events being inputs and memory
+//!   pokes; an event logged at frame `f` reaches the machine when `f` frames
+//!   have run, before frame `f + 1` starts. Events the agent sends arrive
+//!   "now" and are logged at the current frame, so
+//!   [`run_to_frame`](Engine::run_to_frame) can rebuild the machine and replay
+//!   them to the same effect.
+//! - **Frame `N` means "after `N` frames have run".** The status frame, the
+//!   frame an input is logged at, a watchpoint hit's frame and the watchdog
+//!   report all count the same way.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
+use phosphor_machines::registry;
+use phosphor_script::DebugSession;
+
+use crate::args::Num;
+
+/// Largest `read_memory` result, in bytes.
+pub const MAX_READ: usize = 4096;
+/// Most instruction lines one `trace` returns.
+pub const MAX_TRACE: usize = 2000;
+/// Most watchpoint hits one run reports.
+pub const MAX_HITS: usize = 500;
+/// Most lines one `disassemble` returns.
+pub const MAX_DISASM: usize = 256;
+/// Widest `watch` range, in bytes.
+pub const MAX_WATCH_LEN: u32 = 4096;
+/// How many frames of cycles a `trace` may run before giving up on finding
+/// enough instructions. Two seconds of machine time covers a CPU that waits a
+/// frame for an interrupt, and stops a trace of a CPU that never runs.
+const TRACE_FRAME_BUDGET: u64 = 120;
+/// Per-frame PC samples kept for the watchdog report. The System 1 timeout is
+/// eight frames, so this is ample.
+const PC_RING: usize = 64;
+/// The device name and register names a board reports its watchdog under.
+/// A convention rather than a trait: any board that adopts them gets
+/// `stop_on_watchdog` with no change here.
+const WATCHDOG_DEVICE: &str = "Watchdog";
+
+/// How to build the machine. Kept so `reload` and `run_to_frame` can build it
+/// again from scratch.
+#[derive(Clone, Debug)]
+pub enum Boot {
+    /// A registered machine booted from a ROM set (a directory or a zip).
+    Rom { machine: String, rom_path: String },
+    /// A registered machine built with no ROMs (`MachineEntry::create_bare`):
+    /// for tests, and for exploring a board's map without a dump.
+    Bare { machine: String },
+}
+
+impl Boot {
+    fn build(&self) -> Result<DebugSession, String> {
+        match self {
+            Boot::Rom { machine, rom_path } => DebugSession::open(machine, rom_path),
+            Boot::Bare { machine } => {
+                let entry = registry::find(machine).ok_or_else(|| {
+                    let avail: Vec<&str> = registry::all().iter().map(|e| e.name).collect();
+                    format!(
+                        "unknown machine '{machine}'; available: {}",
+                        avail.join(", ")
+                    )
+                })?;
+                let mut m = (entry.create_bare)();
+                m.reset();
+                Ok(DebugSession::from_machine(m))
+            }
+        }
+    }
+
+    fn machine(&self) -> &str {
+        match self {
+            Boot::Rom { machine, .. } | Boot::Bare { machine } => machine,
+        }
+    }
+
+    /// The ROM path as booted, resolved to an absolute path (relative paths
+    /// resolve against the directory the client started the server in, which
+    /// is worth seeing), with the file's age.
+    fn describe(&self) -> String {
+        match self {
+            Boot::Rom { rom_path, .. } => {
+                let shown = std::fs::canonicalize(rom_path)
+                    .map_or_else(|_| rom_path.clone(), |p| p.display().to_string());
+                match modified(rom_path).and_then(|t| t.elapsed().ok()) {
+                    Some(age) => format!("ROM set {shown} (modified {} ago)", ago(age)),
+                    None => format!("ROM set {shown}"),
+                }
+            }
+            Boot::Bare { .. } => "bare (no ROMs loaded)".to_string(),
+        }
+    }
+
+    /// A warning when an ELF file is newer than the ROM zip, which means the
+    /// zip was packed before the last compile and the machine is running old
+    /// code. Only for a zip: a directory's own time says nothing about the
+    /// files in it.
+    fn staleness(&self, elfs: &[PathBuf]) -> Option<String> {
+        let Boot::Rom { rom_path, .. } = self else {
+            return None;
+        };
+        if !std::path::Path::new(rom_path).is_file() {
+            return None;
+        }
+        let zip = modified(rom_path)?;
+        let newer: Vec<String> = elfs
+            .iter()
+            .filter(|e| modified(e).is_some_and(|t| t > zip))
+            .map(|e| e.display().to_string())
+            .collect();
+        (!newer.is_empty()).then(|| {
+            format!(
+                "warning: {} is newer than the ROM zip, so the zip may predate the last \
+                 build and the machine may be running old code; rebuild the zip, then reload",
+                newer.join(", ")
+            )
+        })
+    }
+}
+
+fn modified(path: impl AsRef<std::path::Path>) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn ago(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
+/// One piece of a tool's result.
+#[derive(Debug)]
+pub enum Out {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+/// What a tool returns: content on success, or a sentence saying what to do
+/// differently, which the server reports as a tool error.
+pub type ToolResult = Result<Vec<Out>, String>;
+
+fn text(s: String) -> ToolResult {
+    Ok(vec![Out::Text(s)])
+}
+
+/// One record in the replay log: an input by the control's stable name, or
+/// a debugger poke.
+///
+/// Pokes are logged because they change the machine as surely as an input
+/// does. Left out, `run_to_frame` would rebuild a machine without them and
+/// land somewhere the agent never was, which reads as nondeterminism.
+#[derive(Clone, Debug, PartialEq)]
+enum Logged {
+    Button {
+        name: String,
+        pressed: bool,
+    },
+    Relative {
+        name: String,
+        delta: f32,
+    },
+    Poke {
+        cpu: usize,
+        addr: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+impl std::fmt::Display for Logged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Logged::Button { name, pressed } => {
+                write!(f, "{name} {}", if *pressed { "press" } else { "release" })
+            }
+            Logged::Relative { name, delta } => write!(f, "{name} {delta:+}"),
+            Logged::Poke { cpu, addr, bytes } => {
+                write!(
+                    f,
+                    "poke {} byte(s) at ${addr:06X} on cpu {cpu}",
+                    bytes.len()
+                )
+            }
+        }
+    }
+}
+
+/// Which accesses a watch covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchKind {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl WatchKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "r" | "read" => Ok(Self::Read),
+            "w" | "write" => Ok(Self::Write),
+            "rw" | "readwrite" | "access" => Ok(Self::ReadWrite),
+            _ => Err(format!("kind {s:?} is not one of read, write, rw")),
+        }
+    }
+
+    fn kinds(self) -> &'static [WatchpointKind] {
+        match self {
+            Self::Read => &[WatchpointKind::Read],
+            Self::Write => &[WatchpointKind::Write],
+            Self::ReadWrite => &[WatchpointKind::Read, WatchpointKind::Write],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "rw",
+        }
+    }
+}
+
+/// An armed watch, kept so it can be listed and re-armed on a fresh build.
+#[derive(Clone, Debug)]
+struct Watch {
+    id: u32,
+    cpu: usize,
+    addr: u32,
+    len: u32,
+    kind: WatchKind,
+    cond: WatchpointCondition,
+}
+
+impl Watch {
+    fn describe(&self) -> String {
+        let range = if self.len == 1 {
+            format!("${:06X}", self.addr)
+        } else {
+            format!(
+                "${:06X}-${:06X}",
+                self.addr,
+                self.addr.wrapping_add(self.len - 1)
+            )
+        };
+        let cond = match self.cond {
+            WatchpointCondition::Always => String::new(),
+            WatchpointCondition::Equals(v) => format!(" when value == ${v:X}"),
+            WatchpointCondition::Bits { mask, expected } => {
+                format!(" when value & ${mask:X} == ${expected:X}")
+            }
+            WatchpointCondition::Changed => " when the value changes".to_string(),
+        };
+        format!(
+            "#{} cpu{} {} {range}{cond}",
+            self.id,
+            self.cpu,
+            self.kind.label()
+        )
+    }
+}
+
+/// Per-CPU liveness, so a CPU held in reset is not reported as hung.
+struct CpuTrack {
+    name: String,
+    first_pc: u32,
+    started: bool,
+}
+
+/// What the run loop knows about the board's watchdog.
+struct WatchdogTrack {
+    /// `count` after the previous frame.
+    prev_count: u64,
+    /// `fires` after the previous frame.
+    fires: u64,
+    /// The last frame in which the countdown restarted, and why.
+    restarted: (u64, &'static str),
+}
+
+/// Why a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Completed,
+    Watchdog,
+    Canceled,
+}
+
+/// The result of a run, for callers that want more than the text.
+#[derive(Debug)]
+pub struct RunReport {
+    pub frames_run: u64,
+    pub stop: Stop,
+    pub text: String,
+}
+
+/// A booted machine plus the tool layer's own state.
+pub struct Engine {
+    boot: Boot,
+    elfs: Vec<PathBuf>,
+    session: DebugSession,
+    log: Vec<(u64, Logged)>,
+    /// Index of the first logged input not yet delivered.
+    cursor: usize,
+    watches: Vec<Watch>,
+    next_watch: u32,
+    /// Hits taken from the session outside a run (a `write_memory` onto a
+    /// watched address), reported by the next run.
+    pending_hits: Vec<(u64, WatchpointHit)>,
+    cancel: Arc<AtomicBool>,
+    cpus: Vec<CpuTrack>,
+    watchdog: Option<WatchdogTrack>,
+    samples: VecDeque<(u64, Vec<u32>)>,
+}
+
+impl Engine {
+    /// Build the machine. `cancel` is the flag a running `run_frames` checks
+    /// once per frame.
+    pub fn new(boot: Boot, elfs: Vec<PathBuf>, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        let session = boot.build()?;
+        if let Some(warning) = boot.staleness(&elfs) {
+            log::warn!("{warning}");
+        }
+        let mut engine = Self {
+            boot,
+            elfs,
+            session,
+            log: Vec::new(),
+            cursor: 0,
+            watches: Vec::new(),
+            next_watch: 1,
+            pending_hits: Vec::new(),
+            cancel,
+            cpus: Vec::new(),
+            watchdog: None,
+            samples: VecDeque::new(),
+        };
+        engine.track_fresh_machine();
+        Ok(engine)
+    }
+
+    /// Direct access to the session, for tests and for later slices.
+    pub fn session(&mut self) -> &mut DebugSession {
+        &mut self.session
+    }
+
+    /// Frames run since the machine was built.
+    pub fn frame(&self) -> u64 {
+        self.session.frame_count()
+    }
+
+    /// Reset the per-build observations to a machine that has just been built.
+    fn track_fresh_machine(&mut self) {
+        let cpus: Vec<(String, u32)> = match self.session.machine_mut().debug_bus() {
+            Some(bus) => bus
+                .cpus()
+                .iter()
+                .map(|(name, c)| (name.to_string(), c.debug_pc()))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.cpus = cpus
+            .into_iter()
+            .map(|(name, first_pc)| CpuTrack {
+                name,
+                first_pc,
+                started: false,
+            })
+            .collect();
+        self.watchdog = self.watchdog_regs().map(|(count, fires)| WatchdogTrack {
+            prev_count: count,
+            fires,
+            restarted: (0, "build"),
+        });
+        self.samples.clear();
+        self.pending_hits.clear();
+    }
+
+    /// `(count, fires)` from the board's `Watchdog` device, if it has one.
+    fn watchdog_regs(&mut self) -> Option<(u64, u64)> {
+        let regs = self.session.device_registers(WATCHDOG_DEVICE);
+        let get = |n: &str| regs.iter().find(|(name, _)| name == n).map(|(_, v)| *v);
+        Some((get("count")?, get("fires")?))
+    }
+
+    /// Build a fresh machine from the same boot, keeping the replay log and the
+    /// watches. The log is replayed from frame 0 by whoever runs frames next.
+    fn rebuild(&mut self) -> Result<(), String> {
+        self.session = self.boot.build()?;
+        self.cursor = 0;
+        self.track_fresh_machine();
+        self.arm_watches()?;
+        self.deliver_due()
+    }
+
+    fn arm_watches(&mut self) -> Result<(), String> {
+        let mut m = self.session.mutate()?;
+        m.clear_watchpoints()?;
+        for w in &self.watches {
+            for i in 0..w.len {
+                for &kind in w.kind.kinds() {
+                    m.watch_cpu(w.cpu, w.addr.wrapping_add(i), kind, w.cond)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deliver every logged input due by the current frame.
+    fn deliver_due(&mut self) -> Result<(), String> {
+        let frame = self.frame();
+        self.deliver_through(frame)
+    }
+
+    fn deliver_through(&mut self, frame: u64) -> Result<(), String> {
+        while let Some((at, rec)) = self.log.get(self.cursor) {
+            if *at > frame {
+                break;
+            }
+            let rec = rec.clone();
+            self.apply(&rec)?;
+            self.cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, rec: &Logged) -> Result<(), String> {
+        let mut m = self.session.mutate()?;
+        match rec {
+            Logged::Button { name, pressed } => m.input(name, *pressed),
+            Logged::Relative { name, delta } => m.input_relative(name, *delta),
+            Logged::Poke { cpu, addr, bytes } => {
+                for (i, &b) in bytes.iter().enumerate() {
+                    m.poke(*cpu, addr.wrapping_add(i as u32), b)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn cpu_name(&self, cpu: usize) -> &str {
+        self.cpus.get(cpu).map_or("?", |c| c.name.as_str())
+    }
+
+    fn check_cpu(&self, cpu: usize) -> Result<(), String> {
+        if self.cpus.is_empty() {
+            return Err(format!(
+                "{} has no debug support, so it exposes no CPUs",
+                self.boot.machine()
+            ));
+        }
+        if cpu >= self.cpus.len() {
+            return Err(format!(
+                "cpu {cpu} does not exist; this machine has {}",
+                self.cpu_list()
+            ));
+        }
+        Ok(())
+    }
+
+    fn cpu_list(&self) -> String {
+        self.cpus
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{i} ({})", c.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    // ----- tools -------------------------------------------------------------
+
+    /// `status`: what is booted and where it stands.
+    pub fn status(&mut self) -> ToolResult {
+        let mut s = String::new();
+        let id = self.session.machine_id();
+        let _ = writeln!(s, "machine: {} ({id})", self.boot.machine());
+        let _ = writeln!(s, "boot: {}", self.boot.describe());
+        if let Some(warning) = self.boot.staleness(&self.elfs) {
+            let _ = writeln!(s, "{warning}");
+        }
+        let _ = writeln!(s, "frame: {}", self.frame());
+        let (w, h) = self.session.display_size();
+        let _ = writeln!(s, "display: {w}x{h}");
+        let _ = writeln!(s, "cpus:");
+        if self.cpus.is_empty() {
+            let _ = writeln!(s, "  none (no debug support)");
+        }
+        for i in 0..self.cpus.len() {
+            let pc = self.session.pc(i).unwrap_or(0);
+            let c = &self.cpus[i];
+            let note = if c.started || pc != c.first_pc {
+                String::new()
+            } else {
+                "  (has not moved since build: held in reset?)".to_string()
+            };
+            let _ = writeln!(s, "  {i} {}  pc ${pc:06X}{note}", c.name);
+        }
+        let mut names: Vec<&str> = self
+            .session
+            .machine()
+            .input_controls()
+            .iter()
+            .map(|c| c.stable_name)
+            .collect();
+        names.sort_unstable();
+        let _ = writeln!(s, "inputs: {}", names.join(", "));
+        match self.watchdog_regs() {
+            Some((count, fires)) => {
+                let _ = writeln!(
+                    s,
+                    "watchdog: supported (count {count}, fires {fires}); run_frames can stop_on_watchdog"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    s,
+                    "watchdog: not reported by this board (no Watchdog device)"
+                );
+            }
+        }
+        if self.elfs.is_empty() {
+            let _ = writeln!(s, "elf: none");
+        } else {
+            let paths: Vec<String> = self.elfs.iter().map(|p| p.display().to_string()).collect();
+            let _ = writeln!(
+                s,
+                "elf: {} (recorded only: this server does not read symbols yet, so \
+                 addresses are not labeled)",
+                paths.join(", ")
+            );
+        }
+        let pending = self.log.len() - self.cursor;
+        let _ = writeln!(
+            s,
+            "replay log: {} event(s) (inputs and pokes), {pending} still to come",
+            self.log.len()
+        );
+        if self.watches.is_empty() {
+            let _ = write!(s, "watches: none");
+        } else {
+            let _ = writeln!(s, "watches:");
+            let lines: Vec<String> = self
+                .watches
+                .iter()
+                .map(|w| format!("  {}", w.describe()))
+                .collect();
+            let _ = write!(s, "{}", lines.join("\n"));
+        }
+        text(s)
+    }
+
+    /// `reload`: a fresh build from the same ROM path, with the replay log
+    /// cleared. Watches stay armed.
+    pub fn reload(&mut self) -> ToolResult {
+        self.log.clear();
+        self.rebuild()?;
+        self.status()
+    }
+
+    /// `run_frames`.
+    pub fn run_frames(&mut self, n: u64, stop_on_watchdog: bool) -> ToolResult {
+        if stop_on_watchdog && self.watchdog.is_none() {
+            return Err(format!(
+                "{} reports no Watchdog device, so stop_on_watchdog cannot work here; \
+                 run without it",
+                self.boot.machine()
+            ));
+        }
+        text(self.run(n, stop_on_watchdog)?.text)
+    }
+
+    /// `run_to_frame`: a fresh build, then the replay log replayed to frame `n`.
+    /// The only way back in time; also a way forward.
+    pub fn run_to_frame(&mut self, n: u64) -> ToolResult {
+        self.rebuild()?;
+        let report = self.run(n, false)?;
+        let mut s = format!(
+            "rebuilt from a cold boot and replayed the logged inputs and pokes to frame {n}\n"
+        );
+        s.push_str(&report.text);
+        text(s)
+    }
+
+    /// The run loop shared by `run_frames` and `run_to_frame`.
+    pub fn run(&mut self, n: u64, stop_on_watchdog: bool) -> Result<RunReport, String> {
+        self.cancel.store(false, Ordering::SeqCst);
+        let start = self.frame();
+        let mut stop = Stop::Completed;
+        let mut hits: Vec<(u64, WatchpointHit)> = std::mem::take(&mut self.pending_hits);
+        let mut fires_seen = 0u64;
+        let mut fire_report: Option<String> = None;
+
+        for _ in 0..n {
+            if self.cancel.load(Ordering::SeqCst) {
+                stop = Stop::Canceled;
+                break;
+            }
+            self.deliver_due()?;
+            self.session.mutate()?.run_frames(1)?;
+            let frame = self.frame();
+            for hit in self.session.mutate()?.take_hits()? {
+                hits.push((frame, hit));
+            }
+            self.sample_pcs(frame);
+            if let Some(report) = self.observe_watchdog(frame) {
+                fires_seen += 1;
+                fire_report = Some(report);
+                if stop_on_watchdog {
+                    stop = Stop::Watchdog;
+                    break;
+                }
+            }
+        }
+        self.deliver_due()?;
+
+        let end = self.frame();
+        let mut s = format!(
+            "ran {} frame(s): frame {start} -> {end}; stopped: {}\n",
+            end - start,
+            match stop {
+                Stop::Completed => "completed",
+                Stop::Watchdog => "watchdog fired",
+                Stop::Canceled => "canceled",
+            }
+        );
+        render_hits(&mut s, &hits);
+        if let Some(report) = fire_report {
+            if fires_seen > 1 {
+                let _ = writeln!(
+                    s,
+                    "watchdog fired {fires_seen} times in this run; the last one:"
+                );
+            }
+            s.push_str(&report);
+        }
+        Ok(RunReport {
+            frames_run: end - start,
+            stop,
+            text: s.trim_end().to_string(),
+        })
+    }
+
+    /// Record every CPU's PC after `frame`, and notice CPUs that start.
+    fn sample_pcs(&mut self, frame: u64) {
+        let pcs: Vec<u32> = match self.session.machine_mut().debug_bus() {
+            Some(bus) => bus.cpus().iter().map(|(_, c)| c.debug_pc()).collect(),
+            None => return,
+        };
+        for (c, &pc) in self.cpus.iter_mut().zip(&pcs) {
+            c.started |= pc != c.first_pc;
+        }
+        if self.samples.len() == PC_RING {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((frame, pcs));
+    }
+
+    /// Update the watchdog track after `frame`; on a fire, return the report.
+    ///
+    /// A kick shows as the countdown not growing by one. It cannot be read as
+    /// "the count is zero": a kick zeroes the count during the frame, and the
+    /// VBLANK at the frame's end counts one, so a kicked frame reads 1. Zero
+    /// is only seen right after a reset.
+    fn observe_watchdog(&mut self, frame: u64) -> Option<String> {
+        let (count, fires) = self.watchdog_regs()?;
+        let wd = self.watchdog.as_mut()?;
+        if fires > wd.fires {
+            let since = wd.restarted;
+            wd.fires = fires;
+            wd.prev_count = count;
+            wd.restarted = (frame, "reset by the watchdog");
+            return Some(self.fire_report(frame, fires, since));
+        }
+        if count != wd.prev_count + 1 {
+            wd.restarted = (frame, "kick");
+        }
+        wd.prev_count = count;
+        None
+    }
+
+    fn fire_report(&self, frame: u64, fires: u64, since: (u64, &'static str)) -> String {
+        let mut s = format!(
+            "watchdog fired in frame {frame} (fires since build: {fires}); the machine was reset\n"
+        );
+        let (from, why) = since;
+        if why == "kick" {
+            let _ = writeln!(s, "last kick: frame {from}");
+        } else {
+            let _ = writeln!(s, "no kick seen since the {why} at frame {from}");
+        }
+        let live: Vec<usize> = (0..self.cpus.len())
+            .filter(|&i| self.cpus[i].started)
+            .collect();
+        let idle: Vec<String> = (0..self.cpus.len())
+            .filter(|&i| !self.cpus[i].started)
+            .map(|i| format!("{i} ({})", self.cpus[i].name))
+            .collect();
+        let _ = writeln!(
+            s,
+            "PC at the end of each frame, from the last kick to the fire:"
+        );
+        for (f, pcs) in self
+            .samples
+            .iter()
+            .filter(|(f, _)| *f >= from && *f <= frame)
+        {
+            let cols: Vec<String> = live
+                .iter()
+                .filter_map(|&i| pcs.get(i).map(|pc| format!("cpu{i} ${pc:06X}")))
+                .collect();
+            let note = if *f == frame {
+                "  (after the reset)"
+            } else {
+                ""
+            };
+            let _ = writeln!(s, "  frame {f:>6}  {}{note}", cols.join("  "));
+        }
+        if !idle.is_empty() {
+            let _ = writeln!(
+                s,
+                "left out, never started (held in reset?): {}",
+                idle.join(", ")
+            );
+        }
+        s
+    }
+
+    /// `cpu_state`.
+    pub fn cpu_state(&mut self, cpu: usize) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let pc = self.session.pc(cpu).unwrap_or(0);
+        let mut s = format!(
+            "cpu {cpu} {}  frame {}\npc ${pc:06X}",
+            self.cpu_name(cpu),
+            self.frame()
+        );
+        if let Some(line) = self.disasm_line(cpu, pc) {
+            let _ = write!(s, "  {}", line.text);
+        }
+        s.push('\n');
+        let regs: Vec<(String, u64, u8)> = match self.session.machine_mut().debug_bus() {
+            Some(bus) => bus
+                .cpus()
+                .get(cpu)
+                .map(|(_, c)| {
+                    c.debug_registers()
+                        .into_iter()
+                        .map(|r| (r.name.to_string(), r.value, r.width))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (name, value, width) in regs {
+            let v = if width == 0 {
+                value.to_string()
+            } else {
+                let digits = usize::from(width).div_ceil(4);
+                format!("${value:0digits$X}")
+            };
+            let _ = writeln!(s, "{name:>4} {v}");
+        }
+        text(s.trim_end().to_string())
+    }
+
+    /// One disassembled instruction: its length and display text.
+    fn disasm_line(&mut self, cpu: usize, addr: u32) -> Option<DisasmLine> {
+        let bus = self.session.machine_mut().debug_bus()?;
+        let cpus = bus.cpus();
+        let (_, c) = cpus.get(cpu)?;
+        let mut bytes = [0u8; 10];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = bus.read(cpu, addr.wrapping_add(i as u32)).unwrap_or(0);
+        }
+        let insn = c.debug_disassemble(addr, &bytes);
+        let len = insn.byte_len.max(1);
+        let raw: String = insn.bytes[..usize::from(len).min(10)]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let text = if insn.operands.is_empty() {
+            insn.mnemonic.to_string()
+        } else {
+            format!("{} {}", insn.mnemonic, insn.operands)
+        };
+        Some(DisasmLine { len, raw, text })
+    }
+
+    /// `disassemble`.
+    pub fn disassemble(&mut self, cpu: usize, addr: Option<u32>, count: usize) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let pc = self.session.pc(cpu).unwrap_or(0);
+        let mut at = addr.unwrap_or(pc);
+        let shown = count.clamp(1, MAX_DISASM);
+        let mut s = String::new();
+        for _ in 0..shown {
+            let Some(line) = self.disasm_line(cpu, at) else {
+                break;
+            };
+            let mark = if at == pc { ">" } else { " " };
+            let _ = writeln!(s, "{mark} ${at:06X}  {:<20}  {}", line.raw, line.text);
+            at = at.wrapping_add(u32::from(line.len));
+        }
+        if count > MAX_DISASM {
+            let _ = writeln!(
+                s,
+                "(truncated: {count} lines asked, {MAX_DISASM} shown; continue from ${at:06X})"
+            );
+        }
+        text(s.trim_end().to_string())
+    }
+
+    /// `read_memory`: a hexdump; unmapped and I/O bytes show as `--`.
+    pub fn read_memory(&mut self, cpu: usize, addr: u32, len: usize) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let shown = len.min(MAX_READ);
+        let mut s = String::new();
+        let mut row = addr;
+        let end = u64::from(addr) + shown as u64;
+        while u64::from(row) < end {
+            let n = (end - u64::from(row)).min(16) as u32;
+            let mut hex = String::new();
+            let mut ascii = String::new();
+            for i in 0..16 {
+                if i < n {
+                    match self.session.read(cpu, row.wrapping_add(i)) {
+                        Some(b) => {
+                            let _ = write!(hex, "{b:02X} ");
+                            ascii.push(if b.is_ascii_graphic() || b == b' ' {
+                                b as char
+                            } else {
+                                '.'
+                            });
+                        }
+                        None => {
+                            hex.push_str("-- ");
+                            ascii.push(' ');
+                        }
+                    }
+                } else {
+                    hex.push_str("   ");
+                }
+                if i == 7 {
+                    hex.push(' ');
+                }
+            }
+            let _ = writeln!(s, "${row:06X}  {hex} |{ascii}|");
+            row = row.wrapping_add(16);
+            if row == 0 {
+                break;
+            }
+        }
+        if len > MAX_READ {
+            let next = u64::from(addr) + MAX_READ as u64;
+            let _ = writeln!(
+                s,
+                "(truncated: {len} bytes asked, {MAX_READ} shown, {} dropped; read again from ${next:06X})",
+                len - MAX_READ
+            );
+        }
+        text(s.trim_end().to_string())
+    }
+
+    /// `write_memory`: debugger pokes, logged for replay like an input, then
+    /// a read back, since I/O and unmapped addresses ignore a poke.
+    pub fn write_memory(&mut self, cpu: usize, addr: u32, bytes: &[u8]) -> ToolResult {
+        self.check_cpu(cpu)?;
+        if bytes.is_empty() {
+            return Err("bytes is empty: give at least one byte to write".to_string());
+        }
+        if bytes.len() > MAX_READ {
+            return Err(format!(
+                "{} bytes is more than one write takes ({MAX_READ})",
+                bytes.len()
+            ));
+        }
+        let dropped = self.log_inputs(
+            Logged::Poke {
+                cpu,
+                addr,
+                bytes: bytes.to_vec(),
+            },
+            Vec::new(),
+        )?;
+        let frame = self.frame();
+        for hit in self.session.mutate()?.take_hits()? {
+            self.pending_hits.push((frame, hit));
+        }
+        let back: Vec<String> = (0..bytes.len())
+            .map(
+                |i| match self.session.read(cpu, addr.wrapping_add(i as u32)) {
+                    Some(b) => format!("{b:02X}"),
+                    None => "--".to_string(),
+                },
+            )
+            .collect();
+        let differs = bytes
+            .iter()
+            .enumerate()
+            .any(|(i, b)| self.session.read(cpu, addr.wrapping_add(i as u32)) != Some(*b));
+        let mut s = format!(
+            "wrote {} byte(s) at ${addr:06X} on cpu {cpu}\nread back: {}",
+            bytes.len(),
+            back.join(" ")
+        );
+        if differs {
+            s.push_str("\n(some bytes did not take: I/O and unmapped addresses ignore a poke)");
+        }
+        s.push_str("\nlogged for replay: run_to_frame repeats this poke at this frame");
+        note_dropped(&mut s, dropped);
+        text(s)
+    }
+
+    /// `watch`: arm a watch over `len` bytes from `addr`.
+    pub fn watch(
+        &mut self,
+        cpu: usize,
+        addr: u32,
+        len: u32,
+        kind: WatchKind,
+        cond: WatchpointCondition,
+    ) -> ToolResult {
+        self.check_cpu(cpu)?;
+        if len == 0 || len > MAX_WATCH_LEN {
+            return Err(format!("len {len} is outside 1 to {MAX_WATCH_LEN}"));
+        }
+        let w = Watch {
+            id: self.next_watch,
+            cpu,
+            addr,
+            len,
+            kind,
+            cond,
+        };
+        self.next_watch += 1;
+        {
+            let mut m = self.session.mutate()?;
+            for i in 0..len {
+                for &k in kind.kinds() {
+                    m.watch_cpu(cpu, addr.wrapping_add(i), k, cond)?;
+                }
+            }
+        }
+        let line = w.describe();
+        self.watches.push(w);
+        text(format!("armed {line}\n{}", self.watch_list()))
+    }
+
+    /// `unwatch`: remove one watch by id, or all of them.
+    pub fn unwatch(&mut self, id: Option<u32>) -> ToolResult {
+        match id {
+            Some(id) => {
+                let before = self.watches.len();
+                self.watches.retain(|w| w.id != id);
+                if self.watches.len() == before {
+                    return Err(format!("no watch #{id}; {}", self.watch_list()));
+                }
+            }
+            None => self.watches.clear(),
+        }
+        self.arm_watches()?;
+        text(self.watch_list())
+    }
+
+    fn watch_list(&self) -> String {
+        if self.watches.is_empty() {
+            return "active watches: none".to_string();
+        }
+        let lines: Vec<String> = self
+            .watches
+            .iter()
+            .map(|w| format!("  {}", w.describe()))
+            .collect();
+        format!("active watches:\n{}", lines.join("\n"))
+    }
+
+    /// Log `recs` starting now: the first is delivered at once, later ones
+    /// at their frames. Logged events after the current frame are dropped
+    /// first, so a new branch of the timeline does not inherit the old one's
+    /// future. Returns how many were dropped.
+    fn log_inputs(&mut self, first: Logged, later: Vec<(u64, Logged)>) -> Result<usize, String> {
+        let frame = self.frame();
+        // Delivering first is also the validation: an unknown control is an
+        // error and nothing is logged.
+        self.apply(&first)?;
+        let cut = self.cursor
+            + self.log[self.cursor..]
+                .iter()
+                .position(|(at, _)| *at > frame)
+                .unwrap_or(self.log.len() - self.cursor);
+        let dropped = self.log.len() - cut;
+        self.log.truncate(cut);
+        self.log.insert(self.cursor, (frame, first));
+        self.cursor += 1;
+        self.log.extend(later);
+        Ok(dropped)
+    }
+
+    /// `input`: press or release a control now, optionally logging the
+    /// opposite edge `frames` later.
+    pub fn input(&mut self, name: &str, pressed: bool, frames: Option<u64>) -> ToolResult {
+        let frame = self.frame();
+        let first = Logged::Button {
+            name: name.to_string(),
+            pressed,
+        };
+        let later: Vec<(u64, Logged)> = match frames {
+            Some(h) if h > 0 => vec![(
+                frame + h,
+                Logged::Button {
+                    name: name.to_string(),
+                    pressed: !pressed,
+                },
+            )],
+            _ => Vec::new(),
+        };
+        let mut s = format!("frame {frame}: {first}");
+        for (at, rec) in &later {
+            let _ = write!(s, "\nlogged for frame {at}: {rec}");
+        }
+        let dropped = self.log_inputs(first, later)?;
+        note_dropped(&mut s, dropped);
+        text(s)
+    }
+
+    /// `trackball`: one relative delta per frame for `frames` frames, the
+    /// first now. Trackball machines drain a bounded amount of motion per
+    /// frame, so sustained motion is many small deltas, not one large one.
+    pub fn trackball(&mut self, axis: &str, delta: f32, frames: u64) -> ToolResult {
+        let frame = self.frame();
+        let frames = frames.max(1);
+        let rec = |d: f32| Logged::Relative {
+            name: axis.to_string(),
+            delta: d,
+        };
+        let later: Vec<(u64, Logged)> = (1..frames).map(|k| (frame + k, rec(delta))).collect();
+        let mut s = format!("frame {frame}: {}", rec(delta));
+        if frames > 1 {
+            let _ = write!(
+                s,
+                "\nlogged the same delta for frames {} to {}",
+                frame + 1,
+                frame + frames - 1
+            );
+        }
+        let dropped = self.log_inputs(rec(delta), later)?;
+        note_dropped(&mut s, dropped);
+        text(s)
+    }
+
+    /// `screenshot`: the current frame as PNG image content.
+    pub fn screenshot(&mut self) -> ToolResult {
+        let png = self.session.mutate()?.screenshot_png()?;
+        let (w, h) = self.session.display_size();
+        Ok(vec![
+            Out::Png(png),
+            Out::Text(format!("frame {} ({w}x{h} native)", self.frame())),
+        ])
+    }
+
+    /// `trace`: up to `count` instructions on `cpu` from the current frame
+    /// boundary, after skipping `skip`. The machine is saved first and loaded
+    /// back after, so the session does not move.
+    pub fn trace(&mut self, cpu: usize, count: usize, skip: u64) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let cpf = self.session.machine().cycles_per_frame();
+        if cpf == 0 {
+            return Err(format!(
+                "{} reports 0 cycles per frame, so it cannot be stepped by cycle",
+                self.boot.machine()
+            ));
+        }
+        let snapshot = self.session.save_state().ok_or_else(|| {
+            format!(
+                "{} has no save state, and trace needs one to put the machine back",
+                self.boot.machine()
+            )
+        })?;
+        let frame = self.frame();
+        let saved_cursor = self.cursor;
+        for hit in self.session.mutate()?.take_hits()? {
+            self.pending_hits.push((frame, hit));
+        }
+
+        let want = count.clamp(1, MAX_TRACE);
+        let result = self.trace_inner(cpu, cpf, frame, want, skip);
+
+        // Put everything back, whether or not the trace succeeded.
+        let restore = self.session.mutate().and_then(|mut m| {
+            m.load_state(&snapshot)?;
+            m.take_hits().map(drop)
+        });
+        self.cursor = saved_cursor;
+        restore.map_err(|e| format!("restoring the machine after the trace failed: {e}"))?;
+
+        let mut s = result?;
+        if count > MAX_TRACE {
+            let _ = writeln!(
+                s,
+                "(truncated: {count} instructions asked, {MAX_TRACE} shown; trace again with skip {})",
+                skip + MAX_TRACE as u64
+            );
+        }
+        let _ = write!(
+            s,
+            "(machine restored to frame {frame}; trace does not advance the session)"
+        );
+        text(s)
+    }
+
+    fn trace_inner(
+        &mut self,
+        cpu: usize,
+        cpf: u64,
+        frame: u64,
+        want: usize,
+        skip: u64,
+    ) -> Result<String, String> {
+        let mut s = String::new();
+        let mut seen = 0u64;
+        let mut shown = 0usize;
+        // A boundary is only confirmed on the next cycle: a CPU at a boundary
+        // samples its interrupt lines first and may vector instead of running
+        // the instruction at its PC.
+        let mut provisional: Option<(u64, u32, Option<String>)> = None;
+        let budget = TRACE_FRAME_BUDGET * cpf;
+        let mut tick = 0u64;
+        while tick < budget && shown < want {
+            if tick > 0 && tick.is_multiple_of(cpf) {
+                self.deliver_through(frame + tick / cpf)?;
+            }
+            let mask = self.session.mutate()?.step()?;
+
+            if let Some((at, pc, line)) = provisional.take()
+                && !self.servicing_interrupt(cpu)
+            {
+                if let Some(line) = line {
+                    let _ = writeln!(s, "{}", trace_line(frame, cpf, at, pc, &line));
+                    shown += 1;
+                }
+                seen += 1;
+            }
+
+            if shown < want && (mask >> cpu) & 1 != 0 {
+                let pc = self.session.pc(cpu).unwrap_or(0);
+                // Disassemble only once the skip is used up: a long skip
+                // would otherwise format thousands of discarded lines.
+                let line = if seen >= skip {
+                    Some(
+                        self.disasm_line(cpu, pc)
+                            .map_or_else(|| "?".to_string(), |l| l.text),
+                    )
+                } else {
+                    None
+                };
+                provisional = Some((tick, pc, line));
+            }
+
+            for hit in self.session.mutate()?.take_hits()? {
+                if seen >= skip {
+                    let _ = writeln!(
+                        s,
+                        "  ! {}",
+                        hit_line(frame + 1 + tick / cpf, &hit, Some(tick % cpf))
+                    );
+                }
+            }
+            tick += 1;
+        }
+        let header = format!(
+            "trace cpu {cpu} ({}) from frame {frame}: {shown} instruction(s) after skipping {}\n\
+             columns: frame being run, cycle within it, PC, instruction\n",
+            self.cpu_name(cpu),
+            seen.min(skip),
+        );
+        if shown < want {
+            let _ = writeln!(
+                s,
+                "(gave up after {budget} cycles, the length of {TRACE_FRAME_BUDGET} frames, \
+                 having found {shown} of {want} instructions: is the CPU halted or held in \
+                 reset?)"
+            );
+        }
+        Ok(format!("{header}{s}"))
+    }
+
+    fn servicing_interrupt(&mut self, cpu: usize) -> bool {
+        self.session
+            .machine_mut()
+            .debug_bus()
+            .and_then(|b| {
+                b.cpus()
+                    .get(cpu)
+                    .map(|(_, c)| c.debug_servicing_interrupt())
+            })
+            .unwrap_or(false)
+    }
+}
+
+struct DisasmLine {
+    len: u8,
+    raw: String,
+    text: String,
+}
+
+fn trace_line(frame: u64, cpf: u64, tick: u64, pc: u32, insn: &str) -> String {
+    format!(
+        "frame {:>6} +{:>7}  ${pc:06X}  {insn}",
+        frame + 1 + tick / cpf,
+        tick % cpf
+    )
+}
+
+fn hit_line(frame: u64, hit: &WatchpointHit, cycle: Option<u64>) -> String {
+    let kind = match hit.kind {
+        WatchpointKind::Read => "R",
+        WatchpointKind::Write => "W",
+    };
+    let digits = usize::from(hit.width.max(1)) * 2;
+    let mask = if hit.width >= 4 {
+        u32::MAX
+    } else {
+        (1u32 << (u32::from(hit.width.max(1)) * 8)) - 1
+    };
+    let mut s = format!(
+        "frame {frame:>6}  cpu{} {kind} ${:06X} = ${:0digits$X}",
+        hit.cpu_index,
+        hit.addr,
+        hit.value & mask
+    );
+    if let Some(c) = cycle {
+        let _ = write!(s, "  cycle +{c}");
+    }
+    if let Some(pc) = hit.pc {
+        let _ = write!(s, "  pc ${pc:06X}");
+    }
+    if let Some(r) = hit.region {
+        let _ = write!(s, "  [{r}]");
+    }
+    if hit.dropped_after > 0 {
+        let _ = write!(
+            s,
+            "  ({} more dropped: the machine's hit queue filled within one frame)",
+            hit.dropped_after
+        );
+    }
+    s
+}
+
+fn render_hits(s: &mut String, hits: &[(u64, WatchpointHit)]) {
+    if hits.is_empty() {
+        return;
+    }
+    let _ = writeln!(s, "watchpoint hits: {}", hits.len());
+    for (frame, hit) in hits.iter().take(MAX_HITS) {
+        let _ = writeln!(s, "  {}", hit_line(*frame, hit, None));
+    }
+    if hits.len() > MAX_HITS {
+        let _ = writeln!(
+            s,
+            "  (truncated: {} hits, {MAX_HITS} shown, {} dropped; narrow the watch with len or a condition, or run fewer frames)",
+            hits.len(),
+            hits.len() - MAX_HITS
+        );
+    }
+}
+
+fn note_dropped(s: &mut String, dropped: usize) {
+    if dropped > 0 {
+        let _ = write!(
+            s,
+            "\ndropped {dropped} logged event(s) after this frame: the timeline branches here"
+        );
+    }
+}
+
+/// Build a watch condition from the tool's optional fields.
+pub fn condition(
+    equals: Option<&Num>,
+    mask: Option<&Num>,
+    changed: bool,
+) -> Result<WatchpointCondition, String> {
+    let equals = equals.map(|n| n.value("equals")).transpose()?;
+    let mask = mask.map(|n| n.value("mask")).transpose()?;
+    let to32 = |v: u64, what: &str| {
+        u32::try_from(v).map_err(|_| format!("{what} {v:#X} does not fit in 32 bits"))
+    };
+    match (equals, mask, changed) {
+        (None, None, false) => Ok(WatchpointCondition::Always),
+        (None, None, true) => Ok(WatchpointCondition::Changed),
+        (Some(v), None, false) => Ok(WatchpointCondition::Equals(to32(v, "equals")?)),
+        (Some(v), Some(m), false) => Ok(WatchpointCondition::Bits {
+            mask: to32(m, "mask")?,
+            expected: to32(v, "equals")?,
+        }),
+        (None, Some(_), _) => {
+            Err("mask needs equals: the hit fires when value & mask == equals".to_string())
+        }
+        (_, _, true) => Err("changed cannot be combined with equals or mask".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    fn touch(path: &std::path::Path, at: SystemTime) {
+        std::fs::write(path, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// An ELF newer than the zip means the zip was packed before the last
+    /// compile: the machine would boot old code without a word.
+    #[test]
+    fn an_elf_newer_than_the_zip_is_flagged_as_stale() {
+        let dir = std::env::temp_dir().join(format!("phosphor-mcp-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("game.zip");
+        let elf = dir.join("game.elf");
+        let now = SystemTime::now();
+        let boot = Boot::Rom {
+            machine: "skyhook".to_string(),
+            rom_path: zip.display().to_string(),
+        };
+
+        touch(&zip, now - Duration::from_secs(60));
+        touch(&elf, now);
+        let w = boot.staleness(std::slice::from_ref(&elf)).expect("flagged");
+        assert!(w.contains("game.elf"), "{w}");
+
+        touch(&zip, now + Duration::from_secs(1));
+        assert_eq!(boot.staleness(std::slice::from_ref(&elf)), None);
+
+        let as_dir = Boot::Rom {
+            machine: "skyhook".to_string(),
+            rom_path: dir.display().to_string(),
+        };
+        assert_eq!(
+            as_dir.staleness(std::slice::from_ref(&elf)),
+            None,
+            "a directory's time says nothing about its files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        assert_eq!(ago(Duration::from_secs(5)), "5s");
+        assert_eq!(ago(Duration::from_secs(125)), "2m");
+        assert_eq!(ago(Duration::from_secs(3_700)), "1h 1m");
+        assert_eq!(ago(Duration::from_secs(200_000)), "2d");
+    }
+}

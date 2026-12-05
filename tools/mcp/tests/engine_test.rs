@@ -1,0 +1,384 @@
+//! The tool layer driven in-process on a ROM-less machine.
+//!
+//! Skyhook built bare has blank ROMs, so its 68000 runs zeros and never kicks
+//! the System 1 watchdog: it fires every eight frames, which is exactly what
+//! the watchdog report needs to be tested against. Its 6502 has no program and
+//! is held in reset.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use phosphor_core::core::watchpoint::WatchpointCondition;
+use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, WatchKind};
+use phosphor_mcp::{Boot, Engine, Out};
+
+/// Work RAM on the System 1 main CPU.
+const RAM: u32 = 0x40_0000;
+
+fn bare() -> Engine {
+    Engine::new(
+        Boot::Bare {
+            machine: "skyhook".to_string(),
+        },
+        Vec::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bare skyhook builds")
+}
+
+fn text(r: phosphor_mcp::ToolResult) -> String {
+    let outs = r.expect("tool succeeded");
+    outs.into_iter()
+        .filter_map(|o| match o {
+            Out::Text(t) => Some(t),
+            Out::Png(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn status_reports_machine_cpus_inputs_and_watchdog() {
+    let mut e = bare();
+    let s = text(e.status());
+    assert!(s.contains("machine: skyhook"), "{s}");
+    assert!(s.contains("frame: 0"), "{s}");
+    assert!(s.contains("0 "), "cpu 0 listed: {s}");
+    assert!(s.contains("p1_trackball_x"), "inputs listed: {s}");
+    assert!(s.contains("watchdog: supported"), "{s}");
+}
+
+#[test]
+fn run_frames_advances_the_frame() {
+    let mut e = bare();
+    let s = text(e.run_frames(5, false));
+    assert!(s.contains("frame 0 -> 5"), "{s}");
+    assert_eq!(e.frame(), 5);
+}
+
+#[test]
+fn write_then_read_round_trips_in_work_ram() {
+    let mut e = bare();
+    let w = text(e.write_memory(0, RAM, &[0xDE, 0xAD, 0xBE, 0xEF]));
+    assert!(w.contains("read back: DE AD BE EF"), "{w}");
+    assert!(!w.contains("did not take"), "{w}");
+    let r = text(e.read_memory(0, RAM, 4));
+    assert!(r.starts_with("$400000  DE AD BE EF"), "{r}");
+}
+
+/// The loop at `$100` in [`load_program`]: `MOVE.W D0,$400000`, then
+/// (with a kick) `MOVE.W D0,$880000`, then `ADDQ.W #1,D0` and a `BRA.S`
+/// back to the top.
+const KICK_AT: u32 = 0x106;
+
+/// Poke a tiny 68000 program into the blank ROM at `$100`, with reset
+/// vectors pointing at it.
+///
+/// The CPU is already running the blank ROM's zeros, which decode as 4-byte
+/// `ORI.B #0,D0`, so it slides into the loop within the first frame without
+/// any reset. The vectors matter after a watchdog reset.
+fn poke_program(e: &mut Engine, kick: bool) {
+    // SSP = $00402000, PC = $00000100.
+    e.write_memory(0, 0, &[0x00, 0x40, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00])
+        .unwrap();
+    let mut code = vec![0x33, 0xC0, 0x00, 0x40, 0x00, 0x00]; // MOVE.W D0,$400000
+    if kick {
+        code.extend([0x33, 0xC0, 0x00, 0x88, 0x00, 0x00]); // MOVE.W D0,$880000
+    }
+    code.extend([0x52, 0x40]); // ADDQ.W #1,D0
+    let bra_at = 0x100 + code.len() as i32;
+    code.extend([0x60, (0x100 - (bra_at + 2)) as i8 as u8]); // BRA.S $100
+    e.write_memory(0, 0x100, &code).unwrap();
+}
+
+/// The non-kicking program, run until the watchdog's first reset has
+/// rebooted the CPU into it from the vectors, so it starts from a clean
+/// reset. Returns that frame.
+fn load_program(e: &mut Engine) -> u64 {
+    poke_program(e, false);
+    let report = e.run(100, true).unwrap();
+    assert_eq!(report.stop, Stop::Watchdog, "{}", report.text);
+    e.frame()
+}
+
+/// A kicking program keeps the watchdog quiet; patch the kick out and it
+/// fires eight frames after the last one, and the report names that frame.
+#[test]
+fn the_report_names_the_last_kick() {
+    let mut e = bare();
+    poke_program(&mut e, true);
+    let quiet = e.run(30, true).unwrap();
+    assert_eq!(quiet.stop, Stop::Completed, "{}", quiet.text);
+    let last_kick = e.frame();
+
+    // Six bytes of NOP over the kick.
+    e.write_memory(0, KICK_AT, &[0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71])
+        .unwrap();
+    let fired = e.run(100, true).unwrap();
+    assert_eq!(fired.stop, Stop::Watchdog, "{}", fired.text);
+    let s = fired.text;
+    // The patch lands between frames, so the last kick was in the frame
+    // before it. The VBLANK ending that frame is the first of the eight, so
+    // the fire comes seven frames later.
+    assert!(s.contains(&format!("last kick: frame {last_kick}")), "{s}");
+    assert!(
+        s.contains(&format!("watchdog fired in frame {}", last_kick + 7)),
+        "{s}"
+    );
+    assert!(
+        s.contains("never started (held in reset?): 1 (M6502"),
+        "{s}"
+    );
+    assert!(s.contains("cpu0 $000"), "PCs in the program: {s}");
+}
+
+#[test]
+fn read_memory_is_capped_and_says_so() {
+    let mut e = bare();
+    let r = text(e.read_memory(0, RAM, MAX_READ + 100));
+    assert_eq!(
+        r.lines().filter(|l| l.starts_with('$')).count(),
+        MAX_READ / 16,
+        "one row per 16 bytes up to the cap"
+    );
+    assert!(r.contains("truncated"), "{r}");
+    assert!(r.contains("100 dropped"), "{r}");
+    assert!(r.contains("$401000"), "says where to continue: {r}");
+}
+
+#[test]
+fn unknown_cpu_is_an_error_naming_the_cpus() {
+    let mut e = bare();
+    let err = e.read_memory(9, 0, 1).unwrap_err();
+    assert!(err.contains("cpu 9"), "{err}");
+    assert!(err.contains("0 ("), "lists the real ones: {err}");
+}
+
+/// `trace` runs on a copy: the machine's saved state and frame are exactly
+/// what they were before it.
+#[test]
+fn trace_leaves_the_machine_where_it_was() {
+    let mut e = bare();
+    e.run_frames(3, false).unwrap();
+    let before = e.session().save_state().expect("skyhook saves state");
+    let t = text(e.trace(0, 50, 10));
+    let after = e.session().save_state().unwrap();
+    assert_eq!(before, after, "trace changed the machine's state");
+    assert_eq!(e.frame(), 3);
+    let lines = t.lines().filter(|l| l.starts_with("frame")).count();
+    assert_eq!(lines, 50, "{t}");
+    assert!(
+        t.contains("frame      4 +"),
+        "lines name the frame being run: {t}"
+    );
+}
+
+#[test]
+fn trace_count_is_capped() {
+    let mut e = bare();
+    let t = text(e.trace(0, MAX_TRACE + 1, 0));
+    let lines = t.lines().filter(|l| l.starts_with("frame")).count();
+    assert_eq!(lines, MAX_TRACE);
+    assert!(t.contains("truncated"), "{t}");
+    assert!(t.contains(&format!("skip {MAX_TRACE}")), "{t}");
+}
+
+/// A CPU that never leaves reset ends the trace at its budget with a
+/// sentence about why, instead of spinning forever.
+#[test]
+fn tracing_a_cpu_held_in_reset_gives_up_with_a_reason() {
+    let mut e = bare();
+    let s = text(e.status());
+    if !s.contains("held in reset") {
+        eprintln!("skipping: no CPU on bare skyhook is held in reset\n{s}");
+        return;
+    }
+    let t = text(e.trace(1, 5, 0));
+    assert!(t.contains("halted or held in reset"), "{t}");
+}
+
+/// The bare board never kicks, so the first fire is eight frames in, and
+/// the report names the fire, the boot it counts from, and the PCs.
+#[test]
+fn stop_on_watchdog_stops_at_the_fire_with_a_report() {
+    let mut e = bare();
+    let report = e.run(100, true).unwrap();
+    assert_eq!(report.stop, Stop::Watchdog, "{}", report.text);
+    assert_eq!(report.frames_run, 8, "{}", report.text);
+    let s = report.text;
+    assert!(s.contains("watchdog fired in frame 8"), "{s}");
+    assert!(s.contains("no kick seen since the build at frame 0"), "{s}");
+    assert!(s.contains("frame      8  cpu0 $"), "{s}");
+    assert!(s.contains("(after the reset)"), "{s}");
+}
+
+#[test]
+fn without_stop_a_fire_is_still_reported() {
+    let mut e = bare();
+    let s = text(e.run_frames(20, false));
+    assert!(s.contains("frame 0 -> 20"), "{s}");
+    assert!(s.contains("watchdog fired 2 times"), "{s}");
+    assert!(s.contains("watchdog fired in frame 16"), "{s}");
+    assert!(
+        s.contains("no kick seen since the reset by the watchdog at frame 8"),
+        "{s}"
+    );
+}
+
+/// Inputs are logged against the frame they arrive on, so a rebuild plus a
+/// replay lands on byte-identical machine state.
+#[test]
+fn run_to_frame_reproduces_a_straight_run_with_inputs() {
+    let mut e = bare();
+    e.run_frames(3, false).unwrap();
+    text(e.input("p1_start", true, Some(2)));
+    e.run_frames(4, false).unwrap();
+    text(e.trackball("p1_trackball_x", 3.0, 4));
+    e.run_frames(10, false).unwrap();
+    assert_eq!(e.frame(), 17);
+    let straight = e.session().save_state().unwrap();
+
+    text(e.run_to_frame(17));
+    assert_eq!(e.frame(), 17);
+    let replayed = e.session().save_state().unwrap();
+    assert!(
+        straight == replayed,
+        "replay diverged from the straight run"
+    );
+
+    // And going back to the middle, then forward again, agrees too.
+    text(e.run_to_frame(5));
+    e.run_frames(12, false).unwrap();
+    assert!(e.session().save_state().unwrap() == straight);
+}
+
+#[test]
+fn a_new_input_drops_the_old_future() {
+    let mut e = bare();
+    text(e.input("coin", true, Some(10)));
+    text(e.run_to_frame(3));
+    let s = text(e.input("p1_start", true, None));
+    assert!(s.contains("dropped 1 logged event"), "{s}");
+}
+
+/// A poke is replayed like an input. The smoke test that found this wrote
+/// RAM, ran on, went back with `run_to_frame`, and got zeros where its bytes
+/// had been: registers matched only because the blank-ROM CPU never reads
+/// RAM.
+#[test]
+fn run_to_frame_replays_pokes_at_their_frame() {
+    let mut e = bare();
+    e.run_frames(3, false).unwrap();
+    let w = text(e.write_memory(0, RAM, &[0x01, 0x02, 0xFF]));
+    assert!(w.contains("logged for replay"), "{w}");
+    e.run_frames(10, false).unwrap();
+    let straight = e.session().save_state().unwrap();
+
+    text(e.run_to_frame(13));
+    let r = text(e.read_memory(0, RAM, 3));
+    assert!(r.starts_with("$400000  01 02 FF"), "{r}");
+    assert!(e.session().save_state().unwrap() == straight);
+
+    // Before the frame it was logged at, the poke has not happened yet.
+    text(e.run_to_frame(2));
+    let r = text(e.read_memory(0, RAM, 3));
+    assert!(r.starts_with("$400000  00 00 00"), "{r}");
+}
+
+#[test]
+fn an_unknown_control_is_an_error_and_is_not_logged() {
+    let mut e = bare();
+    let err = e.input("nonexistent", true, None).unwrap_err();
+    assert!(err.contains("p1_start"), "lists the real ones: {err}");
+    let s = text(e.status());
+    assert!(s.contains("replay log: 0 event(s)"), "{s}");
+}
+
+/// The program's word write lands on the even address; a watch with len 2
+/// over the pair sees it, and one on the odd byte alone would not.
+#[test]
+fn watch_covers_a_range_and_reports_hits() {
+    let mut e = bare();
+    load_program(&mut e);
+    // A reset leaves D0 alone, so match the low byte rather than a value.
+    let s = text(e.watch(
+        0,
+        RAM,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Bits {
+            mask: 0xFF,
+            expected: 0x05,
+        },
+    ));
+    assert!(
+        s.contains("#1 cpu0 write $400000-$400001 when value & $FF == $5"),
+        "{s}"
+    );
+    let r = text(e.run_frames(1, false));
+    let hit = r
+        .lines()
+        .find(|l| l.contains("cpu0 W $400000 = $"))
+        .unwrap_or_else(|| panic!("no hit: {r}"));
+    assert!(hit.contains("05  pc $000"), "{hit}");
+
+    let s = text(e.unwatch(Some(1)));
+    assert!(s.contains("none"), "{s}");
+    let r = text(e.run_frames(1, false));
+    assert!(!r.contains("watchpoint hits"), "{r}");
+}
+
+/// Watches survive a rebuild, so a hunt can go back and still see them.
+#[test]
+fn watches_are_rearmed_after_run_to_frame() {
+    let mut e = bare();
+    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
+        .unwrap();
+    e.run_to_frame(0).unwrap();
+    load_program(&mut e);
+    let r = text(e.run_frames(1, false));
+    assert!(r.contains("cpu0 W $400000"), "{r}");
+}
+
+/// The program writes RAM thousands of times a frame, far past the cap.
+#[test]
+fn watchpoint_hits_are_capped_and_say_so() {
+    let mut e = bare();
+    load_program(&mut e);
+    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
+        .unwrap();
+    let r = text(e.run_frames(12, false));
+    let shown = r.lines().filter(|l| l.contains("cpu0 W $")).count();
+    assert_eq!(shown, MAX_HITS, "{r}");
+    assert!(r.contains("truncated"), "{r}");
+}
+
+#[test]
+fn disassemble_marks_the_pc() {
+    let mut e = bare();
+    let d = text(e.disassemble(0, None, 4));
+    assert_eq!(d.lines().count(), 4, "{d}");
+    assert!(d.lines().next().unwrap().starts_with('>'), "{d}");
+}
+
+#[test]
+fn cpu_state_lists_registers() {
+    let mut e = bare();
+    let s = text(e.cpu_state(0));
+    assert!(s.contains("pc $"), "{s}");
+    assert!(s.lines().count() > 4, "{s}");
+}
+
+#[test]
+fn screenshot_is_a_png() {
+    let mut e = bare();
+    let outs = e.screenshot().unwrap();
+    let png = outs
+        .iter()
+        .find_map(|o| match o {
+            Out::Png(b) => Some(b),
+            Out::Text(_) => None,
+        })
+        .expect("an image");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+}
