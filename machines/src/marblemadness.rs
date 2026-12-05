@@ -7,24 +7,25 @@
 //! `WilliamsBoard`). It adds only Marble's cartridge ROM manifest, its slapstic
 //! chip (137412-103), and its 45°-mounted **trackball** input at `0xF20000`.
 //!
-//! The wrapper's [`Bus`] intercepts the trackball (and the unused joystick/ADC
-//! window) and forwards every other access to the board.
+//! The machine itself is the System 1 wrapper every cartridge shares
+//! (`atari_system1_machine`); this module supplies the cartridge: its ROMs and
+//! [`MarbleTrackballs`], the ports that intercept the trackball (and the unused
+//! joystick/ADC window) ahead of the board. Skyhook uses the same ports.
 
-use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::input::{DrainPolicy, RelativeCounter};
 use phosphor_core::core::machine::{
-    AnalogAxisKind, DefaultBinding, Direction, InputConfigurable, InputControl, InputEvent,
-    InputId, InputKind, MachineCore, MouseControl, Nvram, Profilable, SaveState,
+    AnalogAxisKind, DefaultBinding, Direction, InputControl, InputEvent, InputId, InputKind,
+    MouseControl,
 };
-use phosphor_core::core::{Bus, Bus16, BusMaster, BusSignals, select_byte};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::state::M68000State;
+use phosphor_core::core::{BusMaster, select_byte};
 
-use crate::atari_system1::{self, AtariSystem1Board, AtariSystem1Bus};
+use crate::atari_system1::AtariSystem1Board;
+use crate::atari_system1_machine::{
+    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1Cartridge, System1Ports,
+    system1_machine,
+};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::set_bit_active_low;
-use phosphor_core::cpu::m68000::M68000;
 
 // ---------------------------------------------------------------------------
 // ROM manifest ("marble" parent set, TTL Rev 2 motherboard BIOS)
@@ -289,12 +290,9 @@ fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
 // Input IDs
 // ---------------------------------------------------------------------------
 
-pub const INPUT_START1: u8 = 0;
-pub const INPUT_START2: u8 = 1;
-/// Service / self-test switch (F60000 bit 6, active-low `PORT_SERVICE`).
-pub const INPUT_SERVICE: u8 = 2;
-/// Coin insert (sound port 0x1820 bit 0, active-low).
-pub const INPUT_COIN: u8 = 3;
+// Start 1 and 2, service and coin are the motherboard's, shared by every
+// System 1 cartridge: see `atari_system1_machine`.
+
 /// P1 trackball direction keys (the keyboard way to roll the ball).
 pub const INPUT_P1_TRACK_LEFT: u8 = 4;
 pub const INPUT_P1_TRACK_RIGHT: u8 = 5;
@@ -304,19 +302,19 @@ pub const INPUT_P1_TRACK_DOWN: u8 = 7;
 /// Counter step per frame for a held trackball direction key — a gentle roll
 /// in the range of a normal mouse motion (the marble accelerates from sustained
 /// input, so a small constant is plenty).
-const TRACK_KEY_STEP: i32 = 6;
+pub(crate) const TRACK_KEY_STEP: i32 = 6;
 /// Max counter change applied per frame, so a fast flick can't alias the 8-bit
 /// counter (the game reads the delta as a signed byte, valid to ±127).
 const TRACK_MAX_STEP: i32 = 100;
 
 /// Typed control ids for the analog trackball axes — a separate `InputId`
 /// namespace from the digital buttons above.
-const CTRL_P1_TRACK_X: InputId = InputId(10);
-const CTRL_P1_TRACK_Y: InputId = InputId(11);
-const CTRL_P2_TRACK_X: InputId = InputId(12);
-const CTRL_P2_TRACK_Y: InputId = InputId(13);
+pub(crate) const CTRL_P1_TRACK_X: InputId = InputId(10);
+pub(crate) const CTRL_P1_TRACK_Y: InputId = InputId(11);
+pub(crate) const CTRL_P2_TRACK_X: InputId = InputId(12);
+pub(crate) const CTRL_P2_TRACK_Y: InputId = InputId(13);
 
-const MARBLE_CONTROLS: &[InputControl] = &[
+pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
     InputControl {
         id: InputId(INPUT_COIN as u16),
         stable_name: "coin",
@@ -435,208 +433,78 @@ const MARBLE_CONTROLS: &[InputControl] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// MarbleSystem — Atari System 1 board configured for Marble Madness
+// The cartridge: Marble's ROMs on slapstic 103, and the trackball ports
 // ---------------------------------------------------------------------------
 
-/// Atari Marble Madness (System 1) — the shared board plus Marble's trackballs.
-#[derive(phosphor_macros::BusDebug, phosphor_macros::Saveable)]
-#[save_version(1)]
-#[save_tlv]
-pub struct MarbleSystem {
-    /// The 68010 is held beside the bus view over the board.
-    #[debug_cpu("M68010")]
-    #[save(id = 1)]
-    pub cpu: M68000,
+/// The Marble Madness cartridge.
+pub(crate) struct Marble;
 
-    #[debug_bus]
-    #[save(id = 2)]
-    pub board: AtariSystem1Board,
+impl System1Cartridge for Marble {
+    type Ports = MarbleTrackballs;
+    const MACHINE_ID: &'static str = "marblemadness";
+    const CONTROLS: &'static [InputControl] = MARBLE_CONTROLS;
 
-    /// Trackball counters [p1x, p1y, p2x, p2y] — free-running 8-bit counters,
-    /// the trackball motion the game samples at 0xF20000.
-    #[save(id = 3)]
-    trackball: [RelativeCounter; 4],
-    /// Per-player 45°-rotated counter pair, latched on the even (X) read so the
-    /// paired odd (Y) read sees the same snapshot — see [`Self::trackball_read`].
-    #[save(id = 4)]
-    trackball_cur: [[u8; 2]; 2],
-}
-
-/// The four trackball counters (P1 X, P1 Y, P2 X, P2 Y). Motion is rate-limited
-/// but never discarded, so a fast flick keeps rolling after the input stops —
-/// the ball has momentum, which is what distinguishes ClampCarry from the
-/// ClampDrop spinners. The X axes negate at apply time to match the cabinet's
-/// PORT_REVERSE wiring.
-fn new_trackball() -> [RelativeCounter; 4] {
-    std::array::from_fn(|axis| {
-        RelativeCounter::new(
-            0xFF,
-            TRACK_KEY_STEP,
-            axis % 2 == 0,
-            DrainPolicy::ClampCarry {
-                max_step: TRACK_MAX_STEP,
-            },
-        )
-    })
-}
-
-impl MarbleSystem {
-    pub fn new() -> Self {
-        Self {
-            cpu: AtariSystem1Board::new_cpu(),
-            board: AtariSystem1Board::new(103, false),
-            trackball: new_trackball(),
-            trackball_cur: [[0; 2]; 2],
-        }
+    /// Slapstic 137412-103, no speech, no scanline-interrupt circuit.
+    fn new_board() -> AtariSystem1Board {
+        AtariSystem1Board::new(103, false)
     }
 
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
+    fn load_rom_set(board: &mut AtariSystem1Board, rom_set: &RomSet) -> Result<(), RomLoadError> {
         let image = load_maincpu_image(rom_set)?;
-        self.board.load_program(&image);
+        board.load_program(&image);
 
         // Alpha (text/HUD) font tiles.
         let alpha = MARBLE_ALPHA_ROM.load(rom_set)?;
-        self.board.load_alpha(&alpha);
+        board.load_alpha(&alpha);
 
         // Playfield + motion-object tile banks and PROM remap. The tiles region
         // is ROMREGION_INVERT | ROMREGION_ERASEFF: erase to 0xFF, place the
-        // chips, then invert the whole buffer — so gaps become 0x00 and chip
-        // data is inverted. (Gaps matter: bank 2 has no plane-3 chip, and a 0x00
-        // plane 3 keeps its sprite pens in 0-7 — an 0xFF gap would force pen bit
-        // 3 and render the marble black.)
+        // chips, then invert the whole buffer, so gaps become 0x00 and chip
+        // data is inverted. (Gaps matter: bank 2 has no plane-3 chip, and a
+        // 0x00 plane 3 keeps its sprite pens in 0-7; an 0xFF gap would force
+        // pen bit 3 and render the marble black.)
         let mut tiles = MARBLE_TILE_ROM.load_erased(rom_set, 0xFF)?;
         for b in tiles.iter_mut() {
             *b = !*b;
         }
         let prom = MARBLE_PROM.load(rom_set)?;
-        self.board.load_gfx(&prom, &tiles);
+        board.load_gfx(&prom, &tiles);
 
         // M6502 sound program.
         let sound_image = MARBLE_SOUND_ROM.load(rom_set)?;
-        self.board.load_sound(&sound_image);
+        board.load_sound(&sound_image);
         Ok(())
     }
-
-    // -- Bring-up diagnostics (forwarded to the board) -----------------------
-
-    pub fn get_cpu_state(&self) -> M68000State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.cpu.snapshot()
-    }
-
-    pub fn clock(&self) -> u64 {
-        self.board.clock()
-    }
-
-    pub fn sound_debug(&self) -> (bool, u64, bool, bool) {
-        self.board.sound_debug()
-    }
-
-    pub fn eeprom_debug(&self) -> (usize, u64) {
-        self.board.eeprom_debug()
-    }
-
-    pub fn video_ram_stats(&self) -> (usize, usize, usize) {
-        self.board.video_ram_stats()
-    }
-
-    // -- Trackball (Marble-specific input) -----------------------------------
-
-    /// Trackball read (0xF20000-0xF20007: four byte ports). Marble's trackballs
-    /// are mounted at 45°, so the hardware returns rotated counter pairs: the X
-    /// port yields `x + y`, the paired Y port `x - y`. The even (X) read latches
-    /// both from the live counters so the odd (Y) read sees the same snapshot.
-    /// Advance the trackball counters once per frame from pending input: held P1
-    /// direction keys add a fixed step, then each axis drains a capped amount of
-    /// its accumulator (mouse + keys) into the 8-bit counter. The X axes are
-    /// reversed to match the cabinet's PORT_REVERSE wiring.
-    /// Borrow the CPU and the bus it drives as two disjoint pieces.
-    #[inline]
-    fn split(&mut self) -> (&mut M68000, MarbleBus<'_>) {
-        (
-            &mut self.cpu,
-            MarbleBus {
-                board: &mut self.board,
-                trackball_cur: &mut self.trackball_cur,
-                trackball: &mut self.trackball,
-            },
-        )
-    }
-
-    /// One CPU cycle, returning the instruction-boundary mask the debugger steps
-    /// instructions with: bit 0 the 68010, bit 1 the sound board's 6502.
-    pub fn step_cycle(&mut self) -> u32 {
-        let (cpu, mut bus) = self.split();
-        atari_system1::tick(cpu, &mut bus);
-        let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
-        if self.board.at_frame_start() {
-            self.end_frame();
-        }
-        mask
-    }
-
-    /// The work that closes a frame: the watchdog counts the VBLANK and may
-    /// reset the machine, and the frame's audio is flushed. Shared by
-    /// `run_frame` and `step_cycle`, so a frame the debugger steps through
-    /// ends exactly as one run whole, at the same cycle.
-    fn end_frame(&mut self) {
-        // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
-        if self.board.advance_watchdog() {
-            MachineCore::reset(self);
-        }
-        self.board.end_frame_audio();
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u32) -> u16 {
-        self.split().1.read(master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u32, data: u16) {
-        self.split().1.write(master, addr, data);
-    }
 }
 
-impl Default for MarbleSystem {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Marble's 45°-mounted trackball ports at F20000, and the unused
+/// joystick/ADC window at F40000. Skyhook runs on the same cartridge
+/// hardware and uses these ports as they are.
+#[derive(phosphor_macros::Saveable)]
+#[save_version(1)]
+#[save_tlv]
+pub(crate) struct MarbleTrackballs {
+    /// Trackball counters [p1x, p1y, p2x, p2y]: free-running 8-bit counters,
+    /// the trackball motion the game samples at 0xF20000. Motion is
+    /// rate-limited but never discarded, so a fast flick keeps rolling after
+    /// the input stops: the ball has momentum, which is what distinguishes
+    /// ClampCarry from the ClampDrop spinners. The X axes negate at apply
+    /// time to match the cabinet's PORT_REVERSE wiring.
+    #[save(id = 1)]
+    pub(crate) trackball: [RelativeCounter; 4],
+    /// Per-player 45°-rotated counter pair, latched on the even (X) read so
+    /// the paired odd (Y) read sees the same snapshot (see
+    /// [`Self::trackball_read`]).
+    #[save(id = 2)]
+    pub(crate) trackball_cur: [[u8; 2]; 2],
 }
 
-// ---------------------------------------------------------------------------
-// Bus — Marble ports intercepted, everything else forwarded to the board
-// ---------------------------------------------------------------------------
-
-/// The Marble Madness bus: the shared board plus this game's trackballs.
-struct MarbleBus<'a> {
-    board: &'a mut AtariSystem1Board,
-    trackball_cur: &'a mut [[u8; 2]; 2],
-    trackball: &'a mut [RelativeCounter; 4],
-}
-
-impl AtariSystem1Bus for MarbleBus<'_> {
-    #[inline]
-    fn board(&mut self) -> &mut AtariSystem1Board {
-        self.board
-    }
-
-    /// Fold this frame's trackball input into the counters the game samples.
-    /// Here rather than in `run_frame` so the debugger's tick path folds it
-    /// too; there it never happened, and a game stepped by the debugger saw
-    /// the ball stand still.
-    fn begin_frame(&mut self) {
-        for counter in self.trackball.iter_mut() {
-            counter.update();
-        }
-    }
-}
-
-impl MarbleBus<'_> {
-    /// Read one of the four rotated trackball counters. The even (X) read
-    /// latches both axes so the paired odd (Y) read sees the same snapshot.
-    fn trackball_read(&mut self, addr: u32) -> u16 {
+impl MarbleTrackballs {
+    /// Read one of the four rotated trackball counters. The trackballs are
+    /// mounted at 45°, so the X port yields `x + y` and the paired Y port
+    /// `x - y`. The even (X) read latches both from the live counters so the
+    /// odd (Y) read sees the same snapshot.
+    pub(crate) fn trackball_read(&mut self, addr: u32) -> u16 {
         let offset = ((addr >> 1) & 3) as usize;
         let player = (offset >> 1) & 1;
         let which = offset & 1;
@@ -652,115 +520,77 @@ impl MarbleBus<'_> {
     }
 }
 
-impl Bus for MarbleBus<'_> {
-    type Address = u32;
-    type Data = u16;
-
-    fn is_halted_for(&self, master: BusMaster) -> bool {
-        self.board.bus_is_halted_for(master)
-    }
-
-    fn observe_bus_cycle(&mut self, master: BusMaster, addr: u32, signals: BusSignals) {
-        self.board.bus_observe_cycle(master, addr, signals);
-    }
-
-    fn read(&mut self, master: BusMaster, addr: u32) -> u16 {
-        match addr {
-            0xF2_0000..=0xF2_0007 => {
-                let v = self.trackball_read(addr);
-                self.board.note_read(master, addr, v);
-                v
-            }
-            // Joystick/ADC window is unused by Marble; the port reads 0x00FF.
-            0xF4_0000..=0xF4_001F => {
-                self.board.note_read(master, addr, 0x00FF);
-                0x00FF
-            }
-            _ => self.board.bus_read(master, addr),
+impl System1Ports for MarbleTrackballs {
+    fn new() -> Self {
+        Self {
+            trackball: std::array::from_fn(|axis| {
+                RelativeCounter::new(
+                    0xFF,
+                    TRACK_KEY_STEP,
+                    axis % 2 == 0,
+                    DrainPolicy::ClampCarry {
+                        max_step: TRACK_MAX_STEP,
+                    },
+                )
+            }),
+            trackball_cur: [[0; 2]; 2],
         }
     }
 
-    fn write(&mut self, master: BusMaster, addr: u32, data: u16) {
-        self.board.bus_write(master, addr, data);
+    /// Fold this frame's trackball input into the counters the game samples:
+    /// held P1 direction keys add a fixed step, then each axis drains a
+    /// capped amount of its accumulator (mouse plus keys) into the 8-bit
+    /// counter. At the frame's start rather than in `run_frame`, so the
+    /// debugger's tick path folds it too.
+    fn begin_frame(&mut self) {
+        for counter in self.trackball.iter_mut() {
+            counter.update();
+        }
     }
 
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        self.board.bus_check_interrupts(target)
+    fn read(&mut self, board: &mut AtariSystem1Board, master: BusMaster, addr: u32) -> Option<u16> {
+        match addr {
+            0xF2_0000..=0xF2_0007 => {
+                let v = self.trackball_read(addr);
+                board.note_read(master, addr, v);
+                Some(v)
+            }
+            // The joystick/ADC window is unused; the port reads 0x00FF.
+            0xF4_0000..=0xF4_001F => {
+                board.note_read(master, addr, 0x00FF);
+                Some(0x00FF)
+            }
+            _ => None,
+        }
     }
-}
 
-impl Bus16 for MarbleBus<'_> {
-    fn read_byte(&mut self, master: BusMaster, addr: u32) -> u8 {
+    fn read_byte(
+        &mut self,
+        board: &mut AtariSystem1Board,
+        master: BusMaster,
+        addr: u32,
+    ) -> Option<u8> {
         match addr {
             // The trackball counters are a word-wide port: the bus carries the
             // whole word and the strobe picks a half.
             0xF2_0000..=0xF2_0007 => {
                 let v = self.trackball_read(addr & !1);
-                self.board.note_read(master, addr, v);
-                select_byte(v, addr)
+                board.note_read(master, addr, v);
+                Some(select_byte(v, addr))
             }
-            // Marble has no ADC; the window reads as an open lower half.
+            // No ADC; the window reads as an open lower half.
             0xF4_0000..=0xF4_001F => {
-                self.board.note_read(master, addr, 0x00FF);
-                0xFF
+                board.note_read(master, addr, 0x00FF);
+                Some(0xFF)
             }
-            _ => self.board.bus_read_byte(master, addr),
+            _ => None,
         }
-    }
-
-    fn write_byte(&mut self, master: BusMaster, addr: u32, data: u8) {
-        self.board.bus_write_byte(master, addr, data);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Capability traits
-// ---------------------------------------------------------------------------
-
-// Renderable / AudioSource / MachineDebug delegate to the board (24-bit,
-// 16-bit-data bus).
-crate::impl_board_delegation!(MarbleSystem, board, atari_system1::TIMING);
-
-impl MachineCore for MarbleSystem {
-    crate::machine_core_metadata!(
-        "marblemadness",
-        atari_system1::TIMING,
-        atari_system1::clock_tree
-    );
-
-    fn run_frame(&mut self) {
-        // The trackball fold happens at scanline 0, in `MarbleBus::begin_frame`.
-        {
-            let (cpu, mut bus) = self.split();
-            atari_system1::run_frame(cpu, &mut bus);
-        }
-        self.end_frame();
-    }
-
-    fn reset(&mut self) {
-        self.board.reset();
-        self.trackball = new_trackball();
-        self.trackball_cur = [[0; 2]; 2];
-
-        let (cpu, mut bus) = self.split();
-        cpu.reset(&mut bus, BusMaster::Cpu(0));
-    }
-}
-
-impl InputConfigurable for MarbleSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        MARBLE_CONTROLS
     }
 
     fn handle_input(&mut self, event: InputEvent) {
         match event {
             InputEvent::Button { id, pressed } => match id.0 as u8 {
-                INPUT_START1 => set_bit_active_low(&mut self.board.f60000_buttons, 0, pressed),
-                INPUT_START2 => set_bit_active_low(&mut self.board.f60000_buttons, 1, pressed),
-                INPUT_SERVICE => set_bit_active_low(&mut self.board.f60000_buttons, 6, pressed),
-                // Coins are read on the sound board's 0x1820 port.
-                INPUT_COIN => self.board.sound.set_coin(0, pressed),
-                // P1 keyboard trackball roll — held direction keys.
+                // P1 keyboard trackball roll: held direction keys.
                 INPUT_P1_TRACK_LEFT => self.trackball[0].set_held(false, pressed),
                 INPUT_P1_TRACK_RIGHT => self.trackball[0].set_held(true, pressed),
                 INPUT_P1_TRACK_UP => self.trackball[1].set_held(false, pressed),
@@ -768,7 +598,8 @@ impl InputConfigurable for MarbleSystem {
                 _ => {}
             },
             InputEvent::Relative { id, delta } => {
-                // Mouse motion → pending sub-counter movement, drained per frame.
+                // Mouse motion → pending sub-counter movement, drained per
+                // frame, in whole counts.
                 let d = delta as i32;
                 if id == CTRL_P1_TRACK_X {
                     self.trackball[0].add_delta(d as f32);
@@ -784,39 +615,19 @@ impl InputConfigurable for MarbleSystem {
         }
     }
 
-    /// Also clears conditioned analog state: the digital releases above cannot
-    /// reach accumulated motion or a held deflection.
-    fn release_all_inputs(&mut self) {
-        phosphor_core::core::machine::release_all_controls(self);
+    fn release_all(&mut self) {
         for c in &mut self.trackball {
             c.release_all();
         }
     }
 }
 
-impl SaveState for MarbleSystem {
-    crate::machine_save_state!();
-}
-
-// The 2804 EEPROM is the machine's battery-backed store; the frontend persists
-// it through the Nvram trait (high scores, config, the boot game-id byte).
-impl Nvram for MarbleSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.nvram())
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        self.board.load_nvram(data);
-    }
-}
-
-// No sub-span profiling, no event tracing.
-impl Profilable for MarbleSystem {}
-crate::impl_map_debug_trace!(MarbleSystem, board.map);
-
-// Marble Madness has no operator DIP switches — coinage and game options live
-// in the EEPROM and the sound-board config. The all-default trait exposes no banks.
-impl phosphor_core::core::machine::DipSwitches for MarbleSystem {}
+system1_machine!(
+    /// Atari Marble Madness (System 1): the shared board plus Marble's
+    /// trackballs.
+    MarbleSystem,
+    Marble
+);
 
 // ---------------------------------------------------------------------------
 // Registry + disassembly
@@ -857,8 +668,13 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_system1::{GfxBank, Region, VBLANK_SCANLINE, build_tile_gfx, irgb4444_to_rgb};
-    use phosphor_core::core::machine::Renderable;
+    use crate::atari_system1::{
+        self, GfxBank, Region, VBLANK_SCANLINE, build_tile_gfx, irgb4444_to_rgb,
+    };
+    use phosphor_core::core::machine::{
+        InputConfigurable, MachineCore, Nvram, Renderable, SaveState,
+    };
+    use phosphor_core::core::{Bus, BusSignals};
     use phosphor_core::cpu::m68000::M68kVariant;
     use phosphor_core::gfx::decode::GfxCache;
 
@@ -1055,22 +871,22 @@ mod tests {
             id: CTRL_P1_TRACK_Y,
             delta: 3.0,
         });
-        sys.split().1.begin_frame();
+        sys.ports.begin_frame();
         assert_eq!(
-            sys.trackball.each_ref().map(|c| c.counter()),
+            sys.ports.trackball.each_ref().map(|c| c.counter()),
             [246, 3, 0, 0]
         );
 
         // The 45° rotation: X port = x+y, Y port = x-y. The even read latches
         // both, so the odd read sees the same snapshot.
-        let xport = sys.split().1.trackball_read(0xF2_0000); // P1 X
-        let yport = sys.split().1.trackball_read(0xF2_0002); // P1 Y
+        let xport = sys.ports.trackball_read(0xF2_0000); // P1 X
+        let yport = sys.ports.trackball_read(0xF2_0002); // P1 Y
         assert_eq!(xport, 246u16.wrapping_add(3) & 0xFF);
         assert_eq!(yport, 246u16.wrapping_sub(3) & 0xFF);
 
         // P2 ports are independent and idle at zero.
-        assert_eq!(sys.split().1.trackball_read(0xF2_0004), 0);
-        assert_eq!(sys.split().1.trackball_read(0xF2_0006), 0);
+        assert_eq!(sys.ports.trackball_read(0xF2_0004), 0);
+        assert_eq!(sys.ports.trackball_read(0xF2_0006), 0);
     }
 
     /// A frame stepped one cycle at a time folds trackball motion exactly as
@@ -1093,7 +909,7 @@ mod tests {
         roll(&mut stepped);
         stepped.step_cycle();
         assert_eq!(
-            stepped.trackball[1].counter(),
+            stepped.ports.trackball[1].counter(),
             3,
             "folded on the frame's first cycle"
         );
@@ -1101,8 +917,8 @@ mod tests {
             stepped.step_cycle();
         }
         assert_eq!(
-            stepped.trackball.each_ref().map(|c| c.counter()),
-            whole.trackball.each_ref().map(|c| c.counter())
+            stepped.ports.trackball.each_ref().map(|c| c.counter()),
+            whole.ports.trackball.each_ref().map(|c| c.counter())
         );
     }
 
@@ -1114,18 +930,28 @@ mod tests {
             id: InputId(INPUT_P1_TRACK_RIGHT as u16),
             pressed: true,
         });
-        sys.split().1.begin_frame();
-        assert_eq!(sys.trackball[0].counter(), (256 - TRACK_KEY_STEP) as u8);
-        sys.split().1.begin_frame();
-        assert_eq!(sys.trackball[0].counter(), (256 - 2 * TRACK_KEY_STEP) as u8);
+        sys.ports.begin_frame();
+        assert_eq!(
+            sys.ports.trackball[0].counter(),
+            (256 - TRACK_KEY_STEP) as u8
+        );
+        sys.ports.begin_frame();
+        assert_eq!(
+            sys.ports.trackball[0].counter(),
+            (256 - 2 * TRACK_KEY_STEP) as u8
+        );
         // Releasing stops the roll.
         sys.handle_input(InputEvent::Button {
             id: InputId(INPUT_P1_TRACK_RIGHT as u16),
             pressed: false,
         });
-        let held = sys.trackball[0].counter();
-        sys.split().1.begin_frame();
-        assert_eq!(sys.trackball[0].counter(), held, "no motion once released");
+        let held = sys.ports.trackball[0].counter();
+        sys.ports.begin_frame();
+        assert_eq!(
+            sys.ports.trackball[0].counter(),
+            held,
+            "no motion once released"
+        );
     }
 
     #[test]
@@ -1137,10 +963,10 @@ mod tests {
             id: CTRL_P1_TRACK_Y,
             delta: 500.0,
         });
-        sys.split().1.begin_frame();
-        assert_eq!(sys.trackball[1].counter(), TRACK_MAX_STEP as u8);
-        sys.split().1.begin_frame();
-        assert_eq!(sys.trackball[1].counter(), (2 * TRACK_MAX_STEP) as u8);
+        sys.ports.begin_frame();
+        assert_eq!(sys.ports.trackball[1].counter(), TRACK_MAX_STEP as u8);
+        sys.ports.begin_frame();
+        assert_eq!(sys.ports.trackball[1].counter(), (2 * TRACK_MAX_STEP) as u8);
     }
 
     /// Boot a hand-assembled 68010 program on the full board and prove the core

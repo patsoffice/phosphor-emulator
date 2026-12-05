@@ -1,34 +1,32 @@
 //! Atari Road Runner (1985) — the second game on the Atari System 1 board.
 //!
 //! Road Runner shares all of the System 1 hardware in [`AtariSystem1Board`] with
-//! Marble Madness; this module is the thin game wrapper (repo board-wrapper
-//! pattern). It contributes Road Runner's cartridge ROM manifest, its slapstic
-//! chip (137412-108), and the fact that its sound board carries speech (a
-//! TMS5220 behind a VIA6522, currently stubbed).
+//! Marble Madness, and the machine around it is the wrapper every System 1
+//! cartridge shares (`atari_system1_machine`). This module contributes the
+//! cartridge: Road Runner's ROM manifest, its slapstic chip (137412-108), the
+//! fact that its sound board carries speech (a TMS5220 behind a VIA6522,
+//! currently stubbed), and its joystick ports.
 //!
-//! Its analog "Hall-effect" joystick is an ADC0809 mapped at `0xF40000`: the
-//! wrapper feeds the X/Y channels from input and raises IRQ2 on each conversion
-//! (gated by the joystick-IRQ enable), which is also what drives the attract
-//! demo. Otherwise the wrapper forwards the bus to the shared board and handles
-//! the digital coin/start/service switches.
+//! Its analog "Hall-effect" joystick is an ADC0809 mapped at `0xF40000`
+//! ([`RoadRunnerStick`]): the ports feed the X/Y channels from input and raise
+//! IRQ2 on each conversion (gated by the joystick-IRQ enable), which is also
+//! what drives the attract demo.
 
-use phosphor_core::core::bus::InterruptState;
+use phosphor_core::core::BusMaster;
 use phosphor_core::core::input::{AnalogAxis, AxisRange};
 use phosphor_core::core::machine::{
-    AnalogAxisKind, DefaultBinding, Direction, InputConfigurable, InputControl, InputEvent,
-    InputId, InputKind, MachineCore, MouseControl, Nvram, Profilable, SaveState,
+    AnalogAxisKind, DefaultBinding, Direction, InputControl, InputEvent, InputId, InputKind,
+    MouseControl,
 };
-
-use phosphor_core::core::{Bus, Bus16, BusMaster, BusSignals};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::state::M68000State;
 use phosphor_core::device::adc0809::Adc0809;
 
-use crate::atari_system1::{self, AtariSystem1Board, AtariSystem1Bus};
+use crate::atari_system1::AtariSystem1Board;
+use crate::atari_system1_machine::{
+    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1Cartridge, System1Ports,
+    system1_machine,
+};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::set_bit_active_low;
-use phosphor_core::cpu::m68000::M68000;
 
 // ---------------------------------------------------------------------------
 // ROM manifest ("roadrunn" parent set — Road Runner rev 2)
@@ -376,14 +374,10 @@ fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
 // Input IDs (digital switches; the analog joystick is a follow-up)
 // ---------------------------------------------------------------------------
 
-/// F60000 bit 0 — "Left Hop / P1 Start" (active-low).
-pub const INPUT_START1: u8 = 0;
-/// F60000 bit 1 — "Right Hop / P2 Start" (active-low).
-pub const INPUT_START2: u8 = 1;
-/// Service / self-test switch (F60000 bit 6, active-low).
-pub const INPUT_SERVICE: u8 = 2;
-/// Coin insert (sound port 0x1820 bit 0, active-low).
-pub const INPUT_COIN: u8 = 3;
+// Start 1 and 2, service and coin are the motherboard's, shared by every
+// System 1 cartridge (see `atari_system1_machine`). On Road Runner the two
+// start buttons double as Left Hop and Right Hop in play.
+
 /// Analog-joystick direction keys (keyboard fallback for the Hall-effect stick).
 pub const INPUT_JOY_UP: u8 = 4;
 pub const INPUT_JOY_DOWN: u8 = 5;
@@ -504,36 +498,67 @@ const ROADRUNNER_CONTROLS: &[InputControl] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// RoadRunnerSystem — Atari System 1 board configured for Road Runner
+// The cartridge: Road Runner's ROMs on slapstic 108, and the joystick ADC
 // ---------------------------------------------------------------------------
 
-/// Atari Road Runner (System 1). Slapstic 108, speech-equipped sound board,
-/// Hall-effect analog joystick on an ADC0809 (IRQ2).
-#[derive(phosphor_macros::BusDebug, phosphor_macros::Saveable)]
+/// The Road Runner cartridge.
+pub(crate) struct RoadRunner;
+
+impl System1Cartridge for RoadRunner {
+    type Ports = RoadRunnerStick;
+    const MACHINE_ID: &'static str = "roadrunner";
+    const CONTROLS: &'static [InputControl] = ROADRUNNER_CONTROLS;
+
+    /// Slapstic 137412-108 and a speech-equipped sound board. Road Runner
+    /// ships on an LSI cartridge that carries the motion-object
+    /// scanline-interrupt circuit, so a timer entry in the display list raises
+    /// IRQ3. Marble Madness's cartridge does not, and leaves the flag off.
+    fn new_board() -> AtariSystem1Board {
+        AtariSystem1Board::new(108, true).with_scanline_interrupt()
+    }
+
+    fn load_rom_set(board: &mut AtariSystem1Board, rom_set: &RomSet) -> Result<(), RomLoadError> {
+        let image = load_maincpu_image(rom_set)?;
+        board.load_program(&image);
+
+        // Alpha (text/HUD) font tiles (motherboard, shared with Marble).
+        let alpha = ROADRUNNER_ALPHA_ROM.load(rom_set)?;
+        board.load_alpha(&alpha);
+
+        // Playfield + motion-object tiles. The region is ROMREGION_INVERT |
+        // ROMREGION_ERASEFF: erase to 0xFF, place the chips, then invert, so
+        // absent planes read 0 and chip data is inverted.
+        let mut tiles = ROADRUNNER_TILE_ROM.load_erased(rom_set, 0xFF)?;
+        for b in tiles.iter_mut() {
+            *b = !*b;
+        }
+        let prom = ROADRUNNER_PROM.load(rom_set)?;
+        board.load_gfx(&prom, &tiles);
+
+        // M6502 sound program.
+        let sound_image = ROADRUNNER_SOUND_ROM.load(rom_set)?;
+        board.load_sound(&sound_image);
+        Ok(())
+    }
+}
+
+/// Road Runner's Hall-effect analog joystick: an ADC0809 at F40000 whose
+/// end-of-conversion raises IRQ2 (gated by the joystick-interrupt enable).
+#[derive(phosphor_macros::Saveable)]
 #[save_version(1)]
 #[save_tlv]
-pub struct RoadRunnerSystem {
-    /// The 68010 is held beside the bus view over the board.
-    #[debug_cpu("M68010")]
-    #[save(id = 1)]
-    pub cpu: M68000,
-
-    #[debug_bus]
-    #[save(id = 2)]
-    pub board: AtariSystem1Board,
-
+pub(crate) struct RoadRunnerStick {
     /// The joystick ADC (channels 6 = Y, 7 = X, X reversed like the cabinet).
-    #[save(id = 3)]
-    adc: Adc0809,
+    #[save(id = 1)]
+    pub(crate) adc: Adc0809,
     /// Joystick-interrupt enable (the ADC address A4 bit): true once the game
     /// arms IRQ2 by starting a conversion with A4 low.
-    #[save(id = 4)]
-    adc_irq_enabled: bool,
-    /// Main-CPU clock at the last conversion start; end-of-conversion (and thus
+    #[save(id = 2)]
+    pub(crate) adc_irq_enabled: bool,
+    /// Main-CPU clock at the last conversion start; end-of-conversion (and so
     /// IRQ2) is asserted `ADC_CONVERSION_CYCLES` later.
-    #[save(id = 5)]
-    adc_start_clock: u64,
-
+    #[save(id = 3)]
+    pub(crate) adc_start_clock: u64,
     /// Self-centering analog stick [x, y] fed to the ADC channels: held
     /// direction keys deflect fully, mouse motion nudges within the range.
     ///
@@ -543,81 +568,10 @@ pub struct RoadRunnerSystem {
     stick: [AnalogAxis; 2],
 }
 
-/// The stick's electrical range. Held keys drive it to an extreme and release
-/// springs it back to center; the ADC digitizes whatever position it lands on.
-fn new_stick() -> [AnalogAxis; 2] {
-    std::array::from_fn(|_| AnalogAxis::new(AxisRange::new(STICK_MIN, STICK_CENTER, STICK_MAX)))
-}
-
-impl RoadRunnerSystem {
-    pub fn new() -> Self {
-        let mut sys = Self {
-            cpu: AtariSystem1Board::new_cpu(),
-            // Road Runner ships on an LSI cartridge that carries the
-            // motion-object scanline-interrupt circuit, so a timer entry in the
-            // display list raises IRQ3. Marble Madness's cartridge does not, and
-            // leaves the flag off.
-            board: AtariSystem1Board::new(108, true).with_scanline_interrupt(),
-            adc: Adc0809::new(),
-            adc_irq_enabled: false,
-            adc_start_clock: 0,
-            stick: new_stick(),
-        };
-        sys.push_stick();
-        sys
-    }
-
+impl RoadRunnerStick {
     /// Feed the current stick position to the ADC channels. Y (channel 6) is
-    /// direct; X (channel 7) is reversed, matching the cabinet's `PORT_REVERSE`.
-    /// Borrow the CPU and the bus it drives as two disjoint pieces.
-    #[inline]
-    fn split(&mut self) -> (&mut M68000, RoadRunnerBus<'_>) {
-        (
-            &mut self.cpu,
-            RoadRunnerBus {
-                board: &mut self.board,
-                adc: &mut self.adc,
-                adc_irq_enabled: &mut self.adc_irq_enabled,
-                adc_start_clock: &mut self.adc_start_clock,
-            },
-        )
-    }
-
-    /// One CPU cycle, returning the instruction-boundary mask the debugger steps
-    /// instructions with: bit 0 the 68010, bit 1 the sound board's 6502.
-    pub fn step_cycle(&mut self) -> u32 {
-        let (cpu, mut bus) = self.split();
-        atari_system1::tick(cpu, &mut bus);
-        let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
-        if self.board.at_frame_start() {
-            self.end_frame();
-        }
-        mask
-    }
-
-    /// The work that closes a frame: the watchdog counts the VBLANK and may
-    /// reset the machine, and the frame's audio is flushed. Shared by
-    /// `run_frame` and `step_cycle`, so a frame the debugger steps through
-    /// ends exactly as one run whole, at the same cycle.
-    fn end_frame(&mut self) {
-        // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
-        if self.board.advance_watchdog() {
-            MachineCore::reset(self);
-        }
-        self.board.end_frame_audio();
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u32) -> u16 {
-        self.split().1.read(master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u32, data: u16) {
-        self.split().1.write(master, addr, data);
-    }
-
+    /// direct; X (channel 7) is reversed, matching the cabinet's
+    /// `PORT_REVERSE`.
     fn push_stick(&mut self) {
         self.adc
             .set_input(ADC_Y_CH as usize, self.stick[1].position() as u8);
@@ -625,242 +579,137 @@ impl RoadRunnerSystem {
             .set_input(ADC_X_CH as usize, (0xFF - self.stick[0].position()) as u8);
     }
 
-    /// Recompute the stick from the held direction keys (full deflection while
-    /// held, spring-centered when released), then push it to the ADC.
-    fn update_dir_keys(&mut self) {
-        self.push_stick();
-    }
-
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
-        let image = load_maincpu_image(rom_set)?;
-        self.board.load_program(&image);
-
-        // Alpha (text/HUD) font tiles (motherboard, shared with Marble).
-        let alpha = ROADRUNNER_ALPHA_ROM.load(rom_set)?;
-        self.board.load_alpha(&alpha);
-
-        // Playfield + motion-object tiles. The region is ROMREGION_INVERT |
-        // ROMREGION_ERASEFF: erase to 0xFF, place the chips, then invert — so
-        // absent planes read 0 and chip data is inverted.
-        let mut tiles = ROADRUNNER_TILE_ROM.load_erased(rom_set, 0xFF)?;
-        for b in tiles.iter_mut() {
-            *b = !*b;
-        }
-        let prom = ROADRUNNER_PROM.load(rom_set)?;
-        self.board.load_gfx(&prom, &tiles);
-
-        // M6502 sound program.
-        let sound_image = ROADRUNNER_SOUND_ROM.load(rom_set)?;
-        self.board.load_sound(&sound_image);
-        Ok(())
-    }
-
-    // -- Bring-up diagnostics (forwarded to the board) -----------------------
-
-    pub fn get_cpu_state(&self) -> M68000State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.cpu.snapshot()
-    }
-
-    pub fn clock(&self) -> u64 {
-        self.board.clock()
-    }
-
-    pub fn sound_debug(&self) -> (bool, u64, bool, bool) {
-        self.board.sound_debug()
-    }
-
-    pub fn eeprom_debug(&self) -> (usize, u64) {
-        self.board.eeprom_debug()
-    }
-
-    pub fn video_ram_stats(&self) -> (usize, usize, usize) {
-        self.board.video_ram_stats()
-    }
-}
-
-impl Default for RoadRunnerSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bus — the analog-joystick ADC at 0xF40000, everything else to the board
-// ---------------------------------------------------------------------------
-
-/// The Road Runner bus: the shared board plus this game's joystick ADC.
-struct RoadRunnerBus<'a> {
-    board: &'a mut AtariSystem1Board,
-    adc: &'a mut Adc0809,
-    adc_irq_enabled: &'a mut bool,
-    adc_start_clock: &'a mut u64,
-}
-
-impl AtariSystem1Bus for RoadRunnerBus<'_> {
-    #[inline]
-    fn board(&mut self) -> &mut AtariSystem1Board {
-        self.board
-    }
-}
-
-impl RoadRunnerBus<'_> {
     /// Start an ADC conversion on `offset`, latching the clock so
     /// end-of-conversion (and IRQ2) can be timed from it.
-    fn adc_start(&mut self, offset: u16) {
+    fn adc_start(&mut self, clock: u64, offset: u16) {
         self.adc.address_offset_start_w(offset & 0x07);
-        *self.adc_start_clock = self.board.clock();
+        self.adc_start_clock = clock;
         // A4 (offset bit 3) low enables the analog-joystick interrupt.
-        *self.adc_irq_enabled = offset & 0x08 == 0;
+        self.adc_irq_enabled = offset & 0x08 == 0;
     }
 
     /// IRQ2 line: asserted while joystick interrupts are enabled and a
-    /// conversion has completed (end-of-conversion). Reading the ADC restarts a
-    /// conversion, which drops EOC and clears IRQ2 until the next one finishes.
-    fn adc_irq(&self) -> bool {
-        *self.adc_irq_enabled
-            && self.board.clock().wrapping_sub(*self.adc_start_clock) >= ADC_CONVERSION_CYCLES
+    /// conversion has completed (end-of-conversion). Reading the ADC restarts
+    /// a conversion, which drops EOC and clears IRQ2 until the next one
+    /// finishes.
+    pub(crate) fn adc_irq(&self, clock: u64) -> bool {
+        self.adc_irq_enabled && clock.wrapping_sub(self.adc_start_clock) >= ADC_CONVERSION_CYCLES
     }
 }
 
-impl Bus for RoadRunnerBus<'_> {
-    type Address = u32;
-    type Data = u16;
-
-    fn is_halted_for(&self, master: BusMaster) -> bool {
-        self.board.bus_is_halted_for(master)
-    }
-
-    fn observe_bus_cycle(&mut self, master: BusMaster, addr: u32, signals: BusSignals) {
-        self.board.bus_observe_cycle(master, addr, signals);
-    }
-
-    fn read(&mut self, master: BusMaster, addr: u32) -> u16 {
-        // ADC data read (0xF40000-0xF4001F, low byte). Reading also restarts a
-        // conversion on the same channel (mirrors MAME `adc_r`), which drops EOC
-        // and so clears IRQ2 until the next conversion completes.
-        if (0xF4_0000..=0xF4_001F).contains(&addr) {
-            let value = self.adc.data_r();
-            self.adc_start(((addr >> 1) & 0x0F) as u16);
-            let v = 0xFF00 | value as u16;
-            self.board.note_read(master, addr, v);
-            return v;
-        }
-        self.board.bus_read(master, addr)
-    }
-
-    fn write(&mut self, master: BusMaster, addr: u32, data: u16) {
-        // ADC channel select + conversion start (also latches the IRQ enable).
-        if (0xF4_0000..=0xF4_001F).contains(&addr) {
-            self.adc_start(((addr >> 1) & 0x0F) as u16);
-        }
-        // Forward for the watchpoint hook; the board treats F40000 as a no-op.
-        self.board.bus_write(master, addr, data);
-    }
-
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        // Drive the board's IRQ2 line from the ADC before it resolves priority.
-        self.board.set_int2(self.adc_irq());
-        self.board.bus_check_interrupts(target)
-    }
+/// The stick's electrical range. Held keys drive it to an extreme and release
+/// springs it back to center; the ADC digitizes whatever position it lands on.
+fn new_stick() -> [AnalogAxis; 2] {
+    std::array::from_fn(|_| AnalogAxis::new(AxisRange::new(STICK_MIN, STICK_CENTER, STICK_MAX)))
 }
 
-impl Bus16 for RoadRunnerBus<'_> {
-    fn read_byte(&mut self, master: BusMaster, addr: u32) -> u8 {
-        // The ADC hangs off D0-D7, so only LDS selects it. An upper-half
-        // transfer neither returns data nor restarts a conversion, which is
-        // the side effect that matters: the read is what drops EOC.
-        if (0xF4_0000..=0xF4_001F).contains(&addr) {
-            if addr & 1 == 0 {
-                return 0xFF;
-            }
-            let value = self.adc.data_r();
-            self.adc_start(((addr >> 1) & 0x0F) as u16);
-            self.board.note_read(master, addr, 0xFF00 | value as u16);
-            return value;
-        }
-        self.board.bus_read_byte(master, addr)
-    }
-
-    fn write_byte(&mut self, master: BusMaster, addr: u32, data: u8) {
-        // Same gating on the write side: LDS selects the channel latch, and an
-        // upper-half transfer starts no conversion.
-        if (0xF4_0000..=0xF4_001F).contains(&addr) {
-            if addr & 1 == 0 {
-                return;
-            }
-            self.adc_start(((addr >> 1) & 0x0F) as u16);
-        }
-        self.board.bus_write_byte(master, addr, data);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Capability traits
-// ---------------------------------------------------------------------------
-
-crate::impl_board_delegation!(RoadRunnerSystem, board, atari_system1::TIMING);
-
-impl MachineCore for RoadRunnerSystem {
-    crate::machine_core_metadata!(
-        "roadrunner",
-        atari_system1::TIMING,
-        atari_system1::clock_tree
-    );
-
-    fn run_frame(&mut self) {
-        {
-            let (cpu, mut bus) = self.split();
-            atari_system1::run_frame(cpu, &mut bus);
-        }
-        self.end_frame();
+impl System1Ports for RoadRunnerStick {
+    fn new() -> Self {
+        let mut ports = Self {
+            adc: Adc0809::new(),
+            adc_irq_enabled: false,
+            adc_start_clock: 0,
+            stick: new_stick(),
+        };
+        ports.push_stick();
+        ports
     }
 
     fn reset(&mut self) {
-        self.board.reset();
         self.adc.reset();
         self.adc_irq_enabled = false;
         self.adc_start_clock = 0;
         self.stick = new_stick();
         self.push_stick();
-        let (cpu, mut bus) = self.split();
-        cpu.reset(&mut bus, BusMaster::Cpu(0));
     }
-}
 
-impl InputConfigurable for RoadRunnerSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        ROADRUNNER_CONTROLS
+    fn read(&mut self, board: &mut AtariSystem1Board, master: BusMaster, addr: u32) -> Option<u16> {
+        // ADC data read (0xF40000-0xF4001F, low byte). Reading also restarts
+        // a conversion on the same channel, which drops EOC and so clears IRQ2
+        // until the next conversion completes.
+        if !(0xF4_0000..=0xF4_001F).contains(&addr) {
+            return None;
+        }
+        let value = self.adc.data_r();
+        self.adc_start(board.clock(), ((addr >> 1) & 0x0F) as u16);
+        let v = 0xFF00 | value as u16;
+        board.note_read(master, addr, v);
+        Some(v)
+    }
+
+    fn read_byte(
+        &mut self,
+        board: &mut AtariSystem1Board,
+        master: BusMaster,
+        addr: u32,
+    ) -> Option<u8> {
+        // The ADC hangs off D0-D7, so only LDS selects it. An upper-half
+        // transfer neither returns data nor restarts a conversion, which is
+        // the side effect that matters: the read is what drops EOC.
+        if !(0xF4_0000..=0xF4_001F).contains(&addr) {
+            return None;
+        }
+        if addr & 1 == 0 {
+            return Some(0xFF);
+        }
+        let value = self.adc.data_r();
+        self.adc_start(board.clock(), ((addr >> 1) & 0x0F) as u16);
+        board.note_read(master, addr, 0xFF00 | value as u16);
+        Some(value)
+    }
+
+    fn write(
+        &mut self,
+        board: &mut AtariSystem1Board,
+        _master: BusMaster,
+        addr: u32,
+        _data: u16,
+    ) -> bool {
+        // ADC channel select + conversion start (also latches the IRQ
+        // enable). The board still sees the write, for the watchpoint hook;
+        // it treats F40000 as a no-op.
+        if (0xF4_0000..=0xF4_001F).contains(&addr) {
+            self.adc_start(board.clock(), ((addr >> 1) & 0x0F) as u16);
+        }
+        true
+    }
+
+    fn write_byte(
+        &mut self,
+        board: &mut AtariSystem1Board,
+        _master: BusMaster,
+        addr: u32,
+        _data: u8,
+    ) -> bool {
+        // Same gating on the write side: LDS selects the channel latch, and an
+        // upper-half transfer starts no conversion and reaches nothing.
+        if (0xF4_0000..=0xF4_001F).contains(&addr) {
+            if addr & 1 == 0 {
+                return false;
+            }
+            self.adc_start(board.clock(), ((addr >> 1) & 0x0F) as u16);
+        }
+        true
+    }
+
+    /// Drive the board's IRQ2 line from the ADC before it resolves priority.
+    fn update_interrupts(&mut self, board: &mut AtariSystem1Board) {
+        board.set_int2(self.adc_irq(board.clock()));
     }
 
     fn handle_input(&mut self, event: InputEvent) {
         match event {
-            InputEvent::Button { id, pressed } => match id.0 as u8 {
-                // Bits 0/1 double as "Left/Right Hop" in-game and P1/P2 Start.
-                INPUT_START1 => set_bit_active_low(&mut self.board.f60000_buttons, 0, pressed),
-                INPUT_START2 => set_bit_active_low(&mut self.board.f60000_buttons, 1, pressed),
-                INPUT_SERVICE => set_bit_active_low(&mut self.board.f60000_buttons, 6, pressed),
-                // Coins are read on the sound board's 0x1820 port.
-                INPUT_COIN => self.board.sound.set_coin(0, pressed),
-                // Digital joystick fallback → full stick deflection.
-                INPUT_JOY_UP => {
-                    self.stick[1].set_held(false, pressed);
-                    self.update_dir_keys();
+            // Digital joystick fallback → full stick deflection.
+            InputEvent::Button { id, pressed } => {
+                match id.0 as u8 {
+                    INPUT_JOY_UP => self.stick[1].set_held(false, pressed),
+                    INPUT_JOY_DOWN => self.stick[1].set_held(true, pressed),
+                    INPUT_JOY_LEFT => self.stick[0].set_held(false, pressed),
+                    INPUT_JOY_RIGHT => self.stick[0].set_held(true, pressed),
+                    _ => return,
                 }
-                INPUT_JOY_DOWN => {
-                    self.stick[1].set_held(true, pressed);
-                    self.update_dir_keys();
-                }
-                INPUT_JOY_LEFT => {
-                    self.stick[0].set_held(false, pressed);
-                    self.update_dir_keys();
-                }
-                INPUT_JOY_RIGHT => {
-                    self.stick[0].set_held(true, pressed);
-                    self.update_dir_keys();
-                }
-                _ => {}
-            },
+                self.push_stick();
+            }
             // Mouse motion accumulates into the stick position (clamped to the
             // stick's electrical range).
             InputEvent::Relative { id, delta } => {
@@ -877,37 +726,19 @@ impl InputConfigurable for RoadRunnerSystem {
         }
     }
 
-    /// Also clears conditioned analog state: the digital releases above cannot
-    /// reach accumulated motion or a held deflection.
-    fn release_all_inputs(&mut self) {
-        phosphor_core::core::machine::release_all_controls(self);
+    fn release_all(&mut self) {
         for c in &mut self.stick {
             c.release_all();
         }
     }
 }
 
-impl SaveState for RoadRunnerSystem {
-    crate::machine_save_state!();
-}
-
-// The 2804 EEPROM is the machine's battery-backed store.
-impl Nvram for RoadRunnerSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.nvram())
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        self.board.load_nvram(data);
-    }
-}
-
-impl Profilable for RoadRunnerSystem {}
-crate::impl_map_debug_trace!(RoadRunnerSystem, board.map);
-
-// Road Runner has no operator DIP switches — coinage and game options live in
-// the EEPROM and the sound-board config.
-impl phosphor_core::core::machine::DipSwitches for RoadRunnerSystem {}
+system1_machine!(
+    /// Atari Road Runner (System 1). Slapstic 108, speech-equipped sound
+    /// board, Hall-effect analog joystick on an ADC0809 (IRQ2).
+    RoadRunnerSystem,
+    RoadRunner
+);
 
 // ---------------------------------------------------------------------------
 // Registry + disassembly
@@ -945,6 +776,8 @@ inventory::submit! {
 mod tests {
     use super::*;
     use crate::atari_system1::Region;
+    use phosphor_core::core::Bus;
+    use phosphor_core::core::machine::{InputConfigurable, MachineCore, SaveState};
     use phosphor_core::cpu::m68000::M68kVariant;
 
     #[test]
@@ -1057,28 +890,31 @@ mod tests {
     #[test]
     fn adc_irq2_gated_by_enable_and_conversion_time() {
         let mut sys = RoadRunnerSystem::new();
-        assert!(!sys.split().1.adc_irq(), "disabled out of reset");
+        assert!(
+            !sys.ports.adc_irq(sys.board.clock()),
+            "disabled out of reset"
+        );
         // A conversion start with A4 low (word offset 6, byte 0xF4000C) enables
         // the joystick interrupt.
         sys.bus_write(M, 0xF4_000C, 0);
-        assert!(sys.adc_irq_enabled);
+        assert!(sys.ports.adc_irq_enabled);
         // Just started: end-of-conversion not reached (clock hasn't advanced).
         assert!(
-            !sys.split().1.adc_irq(),
+            !sys.ports.adc_irq(sys.board.clock()),
             "no IRQ2 before the conversion completes"
         );
         // Simulate the conversion time elapsing.
-        sys.adc_start_clock = sys.board.clock().wrapping_sub(ADC_CONVERSION_CYCLES);
+        sys.ports.adc_start_clock = sys.board.clock().wrapping_sub(ADC_CONVERSION_CYCLES);
         assert!(
-            sys.split().1.adc_irq(),
+            sys.ports.adc_irq(sys.board.clock()),
             "IRQ2 asserts after end-of-conversion"
         );
         // check_interrupts drives the board's IRQ2 line (nothing higher pending).
         assert_eq!(sys.split().1.check_interrupts(M).irq_level, 2);
         // A start with A4 high (word offset 0xE, byte 0xF4001C) disables it.
         sys.bus_write(M, 0xF4_001C, 0);
-        assert!(!sys.adc_irq_enabled);
-        assert!(!sys.split().1.adc_irq());
+        assert!(!sys.ports.adc_irq_enabled);
+        assert!(!sys.ports.adc_irq(sys.board.clock()));
     }
 
     /// End-to-end check on the real ROM set. Opt-in: set `ROADRUNNER_ROM_DIR` to
@@ -1123,7 +959,7 @@ mod tests {
         let data = SaveState::save_state(&sys).expect("save");
         let mut sys2 = RoadRunnerSystem::new();
         SaveState::load_state(&mut sys2, &data).unwrap();
-        assert!(sys2.adc_irq_enabled, "ADC enable survives save/load");
+        assert!(sys2.ports.adc_irq_enabled, "ADC enable survives save/load");
         assert_eq!(sys2.board.map.region_data(Region::Ram)[0x40], 0x5A);
     }
 }
