@@ -215,9 +215,12 @@ pub(crate) struct AudioPlayer {
     scratch: Vec<i16>,
 }
 
-impl AudioCallback<i16> for AudioPlayer {
-    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
-        let n = requested.max(0) as usize;
+impl AudioPlayer {
+    /// Render `n` samples of output into the scratch buffer: pop the ring,
+    /// hold the last sample on underrun, and apply the fade in/out ramps.
+    /// Pure DSP over the ring: no SDL types, so unit tests drive it directly
+    /// and read the scratch back.
+    fn render_into(&mut self, n: usize) {
         if self.scratch.len() < n {
             self.scratch.resize(n, 0);
         }
@@ -249,6 +252,14 @@ impl AudioCallback<i16> for AudioPlayer {
                 *sample = raw;
             }
         }
+    }
+}
+
+impl AudioCallback<i16> for AudioPlayer {
+    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
+        let n = requested.max(0) as usize;
+        self.render_into(n);
+        let out = &self.scratch[..n];
         // put_data_i16 only fails on a dead stream, in which case there is no
         // one left to hear anything.
         let _ = stream.put_data_i16(out);
@@ -593,5 +604,79 @@ mod tests {
         // the counter is short writes, not lost audio, and only equals lost
         // audio for a caller that does not retry (the emulator).
         assert_eq!(ring.dropped(), retried);
+    }
+
+    /// A player whose ring already holds `samples`, with fading done, so
+    /// tests start from steady state and opt into fades explicitly.
+    fn player_with(samples: &[i16]) -> AudioPlayer {
+        let ring = Arc::new(SpscRing::new(samples.len().max(2)));
+        assert_eq!(ring.push_slice(samples), samples.len());
+        AudioPlayer {
+            ring,
+            last_sample: 0,
+            fade_in_pos: FADE_FRAMES,
+            fade_samples: FADE_FRAMES,
+            fading_out: Arc::new(AtomicBool::new(false)),
+            fade_out_pos: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rendered_samples_come_straight_from_the_ring() {
+        let mut player = player_with(&[100, 200, 300]);
+        player.render_into(3);
+        assert_eq!(&player.scratch[..3], &[100, 200, 300]);
+        assert_eq!(player.last_sample, 300);
+    }
+
+    #[test]
+    fn underrun_holds_the_last_sample_instead_of_dropping_to_zero() {
+        let mut player = player_with(&[1000]);
+        player.render_into(4);
+        assert_eq!(&player.scratch[..4], &[1000, 1000, 1000, 1000]);
+        assert_eq!(player.last_sample, 1000);
+    }
+
+    #[test]
+    fn fade_in_ramps_from_silence() {
+        let mut player = player_with(&[10_000, 10_000, 10_000]);
+        player.fade_in_pos = 0;
+        player.render_into(3);
+        // First sample silent, then ramping: gain is pos / FADE_FRAMES.
+        assert_eq!(player.scratch[0], 0);
+        assert_eq!(player.scratch[1], (10_000.0 / FADE_FRAMES as f32) as i16);
+        assert_eq!(player.fade_in_pos, 3);
+        // Once past the ramp the ring value passes through.
+        player.fade_in_pos = FADE_FRAMES;
+        player.render_into(1);
+        assert_eq!(player.scratch[0], 10_000);
+    }
+
+    #[test]
+    fn fade_out_ramps_down_then_mutes() {
+        let mut player = player_with(&vec![8000; FADE_FRAMES as usize + 2]);
+        player.fading_out.store(true, Ordering::Relaxed);
+        player.render_into(FADE_FRAMES as usize + 2);
+        let out = &player.scratch[..FADE_FRAMES as usize + 2];
+        assert_eq!(out[0], 8000, "fade starts at full gain");
+        assert!(
+            out[1] < 8000 && out[1] > 0,
+            "mid-ramp is attenuated but nonzero: {}",
+            out[1]
+        );
+        assert_eq!(out[FADE_FRAMES as usize], 0);
+        assert_eq!(out[FADE_FRAMES as usize + 1], 0);
+    }
+
+    #[test]
+    fn scratch_is_reused_across_calls() {
+        let mut player = player_with(&[1, 2, 3, 4]);
+        player.render_into(4);
+        assert_eq!(player.scratch.len(), 4);
+        player.render_into(2);
+        assert_eq!(player.scratch.len(), 4, "no shrink means no realloc churn");
+        // The ring is spent, so the held sample carries over.
+        assert_eq!(&player.scratch[..2], &[4, 4]);
     }
 }

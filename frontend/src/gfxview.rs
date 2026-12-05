@@ -11,10 +11,12 @@
 //! Colors come from the machine's own palette, indexed at pen group 0 — per-tile
 //! color attributes aren't known without live video RAM.
 
-use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::Keycode;
-use sdl2::pixels::{Color, PixelFormatEnum};
-use sdl2::rect::Rect;
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::Keycode;
+use sdl3::pixels::{Color, PixelFormat};
+use sdl3::rect::Rect;
+use sdl3::render::{ScaleMode, Texture, TextureCreator, WindowCanvas};
+use sdl3::video::WindowContext;
 
 use phosphor_core::core::machine::{FrontendMachine, GfxSheet};
 use phosphor_core::gfx::{SheetConfig, render_sheet};
@@ -51,10 +53,8 @@ pub fn run(
         .and_then(|name| sheets.iter().position(|s| s.name == name))
         .unwrap_or(0);
 
-    let sdl = sdl2::init()?;
-    let video = sdl.video()?;
-    // Nearest-neighbor when SDL scales the texture (crisp pixels, not blur).
-    sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "0");
+    let sdl = sdl3::init().map_err(|e| e.to_string())?;
+    let video = sdl.video().map_err(|e| e.to_string())?;
 
     let window = video
         .window(
@@ -66,9 +66,9 @@ pub fn run(
         .resizable()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
+    let mut canvas = window.into_canvas();
     let tc = canvas.texture_creator();
-    let mut pump = sdl.event_pump()?;
+    let mut pump = sdl.event_pump().map_err(|e| e.to_string())?;
 
     let mut zoom = fit_zoom(&sheets[current], INITIAL_WIN_W, INITIAL_WIN_H);
     let mut dirty = true;
@@ -107,7 +107,7 @@ pub fn run(
                         zoom = zoom.saturating_sub(1).max(1);
                         dirty = true;
                     }
-                    Keycode::Num0 => {
+                    Keycode::_0 => {
                         let (w, h) = win_size(&canvas);
                         zoom = fit_zoom(&sheets[current], w, h);
                         dirty = true;
@@ -116,7 +116,7 @@ pub fn run(
                 },
 
                 Event::Window {
-                    win_event: WindowEvent::SizeChanged(..) | WindowEvent::Resized(..),
+                    win_event: WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..),
                     ..
                 } => dirty = true,
 
@@ -150,7 +150,9 @@ pub fn run(
         );
         canvas.set_draw_color(Color::RGB(20, 20, 24));
         canvas.clear();
-        canvas.copy(&texture, None, Some(dst))?;
+        canvas
+            .copy(&texture, None, dst)
+            .map_err(|e| e.to_string())?;
         canvas.present();
 
         std::thread::sleep(std::time::Duration::from_millis(16));
@@ -182,17 +184,21 @@ fn fit_zoom(sheet: &GfxSheet<'_>, win_w: u32, win_h: u32) -> usize {
         .clamp(1, MAX_ZOOM)
 }
 
-fn win_size(canvas: &sdl2::render::WindowCanvas) -> (u32, u32) {
+fn win_size(canvas: &WindowCanvas) -> (u32, u32) {
     canvas.window().size()
 }
 
 fn make_texture<'a>(
-    tc: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    tc: &'a TextureCreator<WindowContext>,
     sheet: &phosphor_core::gfx::Sheet,
-) -> Result<sdl2::render::Texture<'a>, String> {
+) -> Result<Texture<'a>, String> {
     let mut tex = tc
-        .create_texture_streaming(PixelFormatEnum::RGB24, sheet.width, sheet.height)
+        .create_texture_streaming(PixelFormat::RGB24, sheet.width, sheet.height)
         .map_err(|e| e.to_string())?;
+    // Nearest-neighbor when SDL scales the texture (crisp pixels, not blur).
+    // SDL3 removed the global scale-quality hint and defaults textures to
+    // linear filtering, so the sampling is set per texture instead.
+    tex.set_scale_mode(ScaleMode::Nearest);
     tex.update(None, &sheet.rgb, sheet.width as usize * 3)
         .map_err(|e| e.to_string())?;
     Ok(tex)

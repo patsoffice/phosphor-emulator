@@ -1142,7 +1142,7 @@ pub fn run(
                 }
 
                 Event::GamepadRemoved { which, .. } => {
-                    controllers.retain(|c| c.id().map_or(true, |id| id != which));
+                    controllers.retain(|c| c.id() != Ok(which));
                     log::info!("Controller disconnected");
                     // An unplugged pad sends no button-up for whatever it was
                     // holding. Clear everything, then re-assert from the pads

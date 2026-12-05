@@ -525,10 +525,10 @@ mod tests {
         let b = HostBindings::default();
         for sc in [
             Scancode::P,
-            Scancode::Num7,
-            Scancode::Num8,
-            Scancode::Num9,
-            Scancode::Num0,
+            Scancode::_7,
+            Scancode::_8,
+            Scancode::_9,
+            Scancode::_0,
         ] {
             assert_eq!(
                 b.action_for(HostChord::bare(sc)),
@@ -816,7 +816,7 @@ mod tests {
     fn key_labels_print_the_key_cap_not_the_scancode_name() {
         assert_eq!(key_label(Scancode::Slash), "? /");
         assert_eq!(key_label(Scancode::Grave), "`");
-        assert_eq!(key_label(Scancode::Num7), "7");
+        assert_eq!(key_label(Scancode::_7), "7");
         // Keys with a readable Debug name pass through unchanged.
         assert_eq!(key_label(Scancode::F5), "F5");
         assert_eq!(key_label(Scancode::Tab), "Tab");
@@ -843,7 +843,7 @@ mod tests {
         ] {
             assert!(is_modifier(sc), "{sc:?} must not be capturable");
         }
-        for sc in [Scancode::F5, Scancode::A, Scancode::Num7, Scancode::Escape] {
+        for sc in [Scancode::F5, Scancode::A, Scancode::_7, Scancode::Escape] {
             assert!(!is_modifier(sc), "{sc:?} must be capturable");
         }
     }
@@ -854,10 +854,10 @@ mod tests {
         // panel: 7/8/9/0 stepped the CPU, `/` opened the legend, `` ` `` the DIP
         // panel, P paused and Tab opened the settings panel.
         for sc in [
-            Scancode::Num7,
-            Scancode::Num8,
-            Scancode::Num9,
-            Scancode::Num0,
+            Scancode::_7,
+            Scancode::_8,
+            Scancode::_9,
+            Scancode::_0,
             Scancode::Slash,
             Scancode::Grave,
             Scancode::P,

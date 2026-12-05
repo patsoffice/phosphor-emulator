@@ -964,8 +964,8 @@ mod tests {
             which: 0,
             mouse_btn: btn,
             clicks: 1,
-            x: 0,
-            y: 0,
+            x: 0.0,
+            y: 0.0,
         }
     }
 
@@ -1074,10 +1074,10 @@ mod tests {
             window_id: 0,
             which: 0,
             mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
-            x: 0,
-            y: 0,
-            xrel: 4,
-            yrel: 0,
+            x: 0.0,
+            y: 0.0,
+            xrel: 4.0,
+            yrel: 0.0,
         };
 
         let mut rec = Recorder::default();
@@ -1176,9 +1176,9 @@ mod tests {
 
         let mut rec = Recorder::default();
         dispatch(
-            &Event::ControllerAxisMotion {
+            &Event::GamepadAxisMotion {
                 timestamp: 0,
-                which: 0,
+                which: JoystickId::new(0),
                 axis: Axis::LeftX,
                 value: -32_768,
             },
@@ -1236,10 +1236,10 @@ mod tests {
         let set = BindingSet::from_controls(controls);
 
         // The full-axis binding is reachable through the analog lookup only.
-        assert_eq!(
-            ids(set.pad_axis_targets(Axis::LeftX, None).map(|(id, ..)| id)),
-            []
-        );
+        // (Spelled as `is_empty`, not `== []`: sdl3-sys implements
+        // `PartialEq` for `u16` against several of its own types, which leaves
+        // the empty array's element type ambiguous.)
+        assert!(ids(set.pad_axis_targets(Axis::LeftX, None).map(|(id, ..)| id)).is_empty());
         assert_eq!(
             ids(set.pad_analog_targets(Axis::LeftX, None).map(|(id, ..)| id)),
             [2]
@@ -1327,9 +1327,9 @@ mod tests {
         // Now the stick jitters around center, well inside the deadzone.
         for value in [80, -140, 200, -60, 15] {
             dispatch(
-                &Event::ControllerAxisMotion {
+                &Event::GamepadAxisMotion {
                     timestamp: 0,
-                    which: 0,
+                    which: JoystickId::new(0),
                     axis: Axis::LeftX,
                     value,
                 },
@@ -1539,7 +1539,7 @@ mod tests {
             },
         ];
         let set = BindingSet::from_controls(controls);
-        let a = PhysicalInput::PadButton(Button::A);
+        let a = PhysicalInput::PadButton(Button::South);
 
         // Pad A on slot 1 reaches only player 1; on slot 2 only player 2.
         assert_eq!(ids(set.digital_targets(a, Some(1))), [1]);
@@ -1743,8 +1743,8 @@ mod tests {
     fn physical_input_token_round_trips() {
         let cases = [
             PhysicalInput::Key(Scancode::Left),
-            PhysicalInput::Key(Scancode::Num5),
-            PhysicalInput::PadButton(Button::A),
+            PhysicalInput::Key(Scancode::_5),
+            PhysicalInput::PadButton(Button::South),
             PhysicalInput::PadButton(Button::DPadLeft),
             PhysicalInput::PadAxis(Axis::LeftX, AxisDir::Negative),
             PhysicalInput::PadAxis(Axis::LeftY, AxisDir::Positive),
@@ -1793,7 +1793,7 @@ mod tests {
         }));
         assert!(ser.contains(&SerializedBinding {
             control: "coin".to_string(),
-            input: PhysicalInput::Key(Scancode::Num5).to_token(),
+            input: PhysicalInput::Key(Scancode::_5).to_token(),
             scale: None,
             deadzone: None,
         }));
@@ -1819,7 +1819,7 @@ mod tests {
         assert!(ids(set.digital_targets(PhysicalInput::Key(Scancode::Space), None)).is_empty());
         // coin default preserved.
         assert_eq!(
-            ids(set.digital_targets(PhysicalInput::Key(Scancode::Num5), None)),
+            ids(set.digital_targets(PhysicalInput::Key(Scancode::_5), None)),
             vec![1]
         );
     }
@@ -1883,7 +1883,7 @@ mod tests {
             vec![5]
         );
         assert_eq!(
-            ids(set.digital_targets(PhysicalInput::PadButton(Button::A), None)),
+            ids(set.digital_targets(PhysicalInput::PadButton(Button::South), None)),
             vec![5]
         );
     }
@@ -1908,7 +1908,7 @@ mod tests {
             vec![7]
         );
         assert_eq!(
-            ids(set.digital_targets(PhysicalInput::PadButton(Button::A), None)),
+            ids(set.digital_targets(PhysicalInput::PadButton(Button::South), None)),
             vec![7]
         );
         // Primary moves Fire off Space — the legacy default must be gone.
@@ -1939,7 +1939,7 @@ mod tests {
         );
 
         // Pad A reaches this control from slot 2 only; slot 1 is player 1's.
-        let a = PhysicalInput::PadButton(Button::A);
+        let a = PhysicalInput::PadButton(Button::South);
         assert_eq!(ids(set.digital_targets(a, Some(2))), vec![8]);
         assert!(ids(set.digital_targets(a, Some(1))).is_empty());
 
