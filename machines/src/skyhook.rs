@@ -9,7 +9,7 @@
 //! slapstic chip (137412-103), and its 45-degree-mounted **trackball** ports at
 //! `0xF20000`, which are [`MarbleTrackballs`] itself rather than a copy.
 //!
-//! # ROM contract (the Skyhook build emits all four files)
+//! # ROM contract (the Skyhook build emits all of these files)
 //!
 //! * `game.bin` (131072 bytes): the cartridge image at `$10000`, covering
 //!   `$10000-$2FFFF` with a Marble-compatible `$10080` checksum directory.
@@ -20,10 +20,12 @@
 //!   only. When the ROM set also carries the real Marble motherboard BIOS
 //!   dumps (`136032.205.l13` / `136032.206.l12`), those win; the game binary
 //!   is identical whichever BIOS boots it, so there are no game variants.
-//! * `saucer_gfx.bin` (262144 bytes): tile ROM for one 4bpp bank (bank 1):
-//!   four planes 64KB apart in MAME chip order (non-inverted), exactly the
-//!   geometry Marble's bank 1 uses. The wrapper inverts on load, like the
-//!   Marble tiles.
+//! * `gfx_b1_p0_lo.bin` to `gfx_b1_p3_hi.bin` and `gfx_b2_p0.bin` to
+//!   `gfx_b2_p2.bin` (16384 bytes each): the tile ROMs as Marble's chips lay
+//!   them out, in MAME chip order (non-inverted). Bank 1 has four planes, each
+//!   a lo and a hi half; bank 2 has planes 0-2, upper half only, since the
+//!   board has no bank-2 plane-3 chip. The wrapper inverts on load, like the
+//!   Marble tiles. See [`SKYHOOK_TILE_ROM`] for the offsets.
 //! * `saucer_prom.bin` (1024 bytes): the two 512-byte graphics-mapping PROMs
 //!   back to back (prom1, then prom2), pinning every playfield and
 //!   motion-object entry to bank 1, 4bpp, colour 0, offset 0, so a
@@ -104,16 +106,84 @@ pub static SKYHOOK_PROGRAM_ROM: RomRegion = RomRegion {
     }],
 };
 
-/// Saucer tile bank (one 4bpp bank: four planes 64KB apart) in MAME chip
-/// order. Loaded by filename with checksums skipped: tiles change with the art.
+/// Saucer tile bank + PROM remap. Same INVERT convention as the Marble
+/// tiles: the build emits MAME-order (non-inverted) plane data and the
+/// wrapper inverts on load. Gaps load as 0x00, so the invert turns them
+/// to 0xFF: bank 1 covers its bank exactly, but bank 2 ships no
+/// plane-3 chip, and that window would set pen bit 3 on every bank-2
+/// pixel. The stock board reads no plane there, so clear it back.
 pub static SKYHOOK_TILE_ROM: RomRegion = RomRegion {
-    size: 0x40000,
-    entries: &[RomEntry {
-        name: "saucer_gfx.bin",
-        size: 0x40000,
-        offset: 0x0000,
-        crc32: &[],
-    }],
+    size: 0xC0000,
+    entries: &[
+        // Bank 1, planes 0-3, lo/hi halves (tiles 0-2047 / 2048-4095).
+        RomEntry {
+            name: "gfx_b1_p0_lo.bin",
+            size: 0x4000,
+            offset: 0x00000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p0_hi.bin",
+            size: 0x4000,
+            offset: 0x04000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p1_lo.bin",
+            size: 0x4000,
+            offset: 0x10000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p1_hi.bin",
+            size: 0x4000,
+            offset: 0x14000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p2_lo.bin",
+            size: 0x4000,
+            offset: 0x20000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p2_hi.bin",
+            size: 0x4000,
+            offset: 0x24000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p3_lo.bin",
+            size: 0x4000,
+            offset: 0x30000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b1_p3_hi.bin",
+            size: 0x4000,
+            offset: 0x34000,
+            crc32: &[],
+        },
+        // Bank 2, planes 0-2, upper half only (no plane-3 chip on the board).
+        RomEntry {
+            name: "gfx_b2_p0.bin",
+            size: 0x4000,
+            offset: 0x84000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b2_p1.bin",
+            size: 0x4000,
+            offset: 0x94000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "gfx_b2_p2.bin",
+            size: 0x4000,
+            offset: 0xA4000,
+            crc32: &[],
+        },
+    ],
 };
 
 /// Graphics-mapping PROMs (prom1 then prom2, 0x200 each). Loaded by filename
@@ -193,14 +263,16 @@ impl System1Cartridge for Skyhook {
             Err(other) => return Err(other),
         }
 
-        // Saucer tile bank + PROM remap. Same INVERT convention as the Marble
-        // tiles: the build emits MAME-order (non-inverted) plane data and the
-        // wrapper inverts on load. The file covers the bank exactly, so there
-        // are no 0xFF gaps to neutralize.
+        // Saucer tile banks + PROM remap. Same INVERT convention as the
+        // Marble tiles: the build emits MAME-order (non-inverted) plane data
+        // and the wrapper inverts on load. The absent bank-2 plane-3 window
+        // inverts to 0xFF, which would set pen bit 3 on every bank-2 pixel, so
+        // it is cleared back (see [`SKYHOOK_TILE_ROM`]).
         let mut tiles = SKYHOOK_TILE_ROM.load_skip_checksums(rom_set)?;
         for b in tiles.iter_mut() {
             *b = !*b;
         }
+        tiles[0xB0000..0xC0000].fill(0x00);
         let prom = SKYHOOK_PROM.load_skip_checksums(rom_set)?;
         board.load_gfx(&prom, &tiles);
 
