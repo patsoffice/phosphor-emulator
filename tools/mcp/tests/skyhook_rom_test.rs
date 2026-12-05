@@ -50,3 +50,64 @@ fn screenshot_and_run_to_frame_match_a_straight_run() {
         "replay reached a different machine state"
     );
 }
+
+fn text(r: phosphor_mcp::ToolResult) -> String {
+    r.expect("tool succeeded")
+        .into_iter()
+        .filter_map(|o| match o {
+            Out::Text(t) => Some(t),
+            Out::Png(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The ELF files the build leaves beside the zip name the game's code: the
+/// VBLANK handler's counter is labeled where the handler stores it, and the
+/// running CPU's PC lands in a named function.
+#[test]
+fn the_build_elf_files_name_the_game() {
+    let Ok(zip) = std::env::var("PHOSPHOR_SKYHOOK_ZIP") else {
+        eprintln!("skipping: PHOSPHOR_SKYHOOK_ZIP is not set");
+        return;
+    };
+    let dir = std::path::Path::new(&zip)
+        .parent()
+        .expect("the zip has a directory")
+        .to_path_buf();
+    let elfs: Vec<_> = ["game.elf", "bios.elf"]
+        .iter()
+        .map(|f| dir.join(f))
+        .filter(|p| p.exists())
+        .collect();
+    if !elfs.iter().any(|p| p.ends_with("game.elf")) {
+        eprintln!("skipping: no game.elf beside {zip}");
+        return;
+    }
+    let mut e = Engine::new(
+        Boot::Rom {
+            machine: "skyhook".to_string(),
+            rom_path: zip,
+        },
+        elfs,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("skyhook boots with its ELF files");
+    e.run_frames(FRAMES, false).unwrap();
+
+    let vblank = e
+        .addr_arg(0, &phosphor_mcp::args::Num::from("_vblank"), "addr")
+        .expect("_vblank is a symbol");
+    let d = text(e.disassemble(0, Some(vblank), 4));
+    eprintln!("{d}");
+    assert!(d.starts_with("_vblank:"), "{d}");
+    assert!(d.contains("; vblank_count"), "{d}");
+
+    let s = text(e.cpu_state(0));
+    eprintln!("{s}");
+    assert!(s.lines().nth(1).is_some_and(|l| l.contains('<')), "{s}");
+
+    let v = text(e.read_var(0, "vblank_count"));
+    eprintln!("{v}");
+    assert!(v.contains("2 byte(s)"), "{v}");
+}

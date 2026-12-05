@@ -124,7 +124,8 @@ One machine per server process.
   `0x` or `$` and is hex. A bare digit string is rejected as ambiguous, with
   an error saying so. This is finding 3 turned into a rule: a tool that
   silently reads `"880001"` as decimal is worse than one that refuses.
-  Symbols join these forms in `.3`.
+  Where an address is wanted, a string that starts with a letter, `_` or `.`
+  is a symbol (`.3`).
 - **Default CPU** is 0 for every tool that takes one.
 - **Results are inline.** A screenshot is MCP image content (PNG). Memory is a
   hexdump, disassembly is text lines. No tool writes to a client-chosen path
@@ -198,8 +199,8 @@ lines, and loads the saved state back. The session stays on its frame
 boundary, so later `run_frames` calls count whole frames. This also sidesteps
 finding 2: the trace never needs to account for watchdog time, because it is
 discarded. A trace that wants to see far into a frame uses `skip`. Each line
-carries the frame, the cycle within the frame, the PC, the instruction, and
-(with `.3`) a `symbol+offset` label.
+carries the frame, the cycle within the frame, the PC with its
+`symbol+offset` label, and the instruction.
 
 **Hang reports separate a CPU that never started.** Finding 4: a CPU whose
 PC has not changed once since the machine was built is reported as "never
@@ -210,15 +211,45 @@ report's PC samples.
 
 Read ELF symbol tables with the `object` crate (ELF and read features only).
 
-- Labels as `name+0xoff` in `cpu_state`, `disassemble`, `trace` and the
-  watchdog report.
+- Labels as `$addr <name+$off>` in `cpu_state` (the PC and address
+  registers), `disassemble`, `trace`, watchpoint hits, watches and the
+  watchdog report. The `$` offset matches every other hex number the tools
+  print.
 - Address arguments accept `symbol` and `symbol+offset`.
 - `symbols {filter}` lists matches; `read_var {name}` reads a data symbol
   using its ELF size.
-- Loaded at launch from `--elf`, reloaded on every `reload`.
+- Loaded with `open` (or the `--elf` launch flag), reloaded on every
+  `reload`.
 
 The loader starts in `phosphor-mcp`. If the frontend debugger wants labels
 too, it moves into `phosphor-script` beside `DebugSession`.
+
+Decisions made while building it, each forced by Skyhook's own ELF:
+
+- **A label only applies inside its symbol.** A sized symbol covers its
+  size, an unsized one (an assembly label) runs to the end of its section.
+  Past either, the address is unlabeled instead of being blamed on the last
+  symbol below it.
+- **The most specific name wins an address.** Sized beats unsized, a
+  function or object beats a bare label, global beats local, and fewer
+  leading underscores win. Skyhook has four symbols at `$400010`:
+  `vblank_count` and the linker's `_bss_start`, `_data_start` and
+  `_data_end`.
+- **Absolute symbols resolve but never label.** `_stack_top` is a linker
+  constant, not a place, and labeling `$401F00` with it would mislead.
+- **Symbols apply by architecture.** `game.elf` is an M68k file, so it names
+  addresses on the 68010 and never on the 6502. A file whose architecture is
+  not in the table names CPU 0 only.
+- **Operand addresses are found in the text.** The 68000 disassembler
+  reports a target only for branches and jumps, so a store such as
+  `ADDQ.W #1,$00400010.L` would go unnamed. The tool also reads the
+  disassembler's absolute forms (`$hex.L`, `$hex.W`, `$hex(PC)`) out of the
+  operand string, leaving core untouched.
+- **Offsets follow the number rule.** `main+0x1A` and `main+$1A` are hex; a
+  single bare digit is accepted because it reads the same in both bases;
+  `main+16` is refused as ambiguous.
+- **Zero is never labeled in a register.** `bios.elf` puts `_vectors` at
+  `$0`, and every null address register would otherwise point at it.
 
 ## Later slices
 
@@ -268,8 +299,10 @@ Each has its own beads child with the details.
   protocol frames. A ROM-gated test boots Skyhook from
   `PHOSPHOR_SKYHOOK_ZIP` if set, screenshots, and checks `run_to_frame`
   reproduces the same PC as a straight run.
-- **`.3`:** symbol lookup against a small checked-in ELF fixture built once
-  from a few lines of C, so the test does not depend on the game's build.
+- **`.3`:** symbol lookup against an ELF fixture the tests assemble byte by
+  byte (`tools/mcp/tests/common/elf.rs`), so neither a cross compiler nor a
+  checked-in binary is needed. The ROM-gated Skyhook test also opens the
+  build's own `game.elf` and `bios.elf` when they sit beside the zip.
 - **Gates:** `cargo fmt`, the exact CI clippy line, `cargo test -p
   phosphor-machines`, `cargo test -p phosphor-mcp`. `.1` touches a machine,
   so also the golden frame suite with ROMs; the expected result is no change,

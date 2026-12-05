@@ -6,6 +6,8 @@
 //! - [`args`]: the number rule (decimal JSON numbers, `0x`/`$` hex strings,
 //!   bare digit strings refused).
 //! - [`engine`]: every tool as a synchronous method on one booted machine.
+//! - [`symbols`]: names from the game's ELF files, for labels and address
+//!   arguments.
 //! - [`worker`]: the thread the machine lives on, behind a channel.
 //! - [`server`]: the rmcp tool router.
 //!
@@ -15,6 +17,7 @@
 pub mod args;
 pub mod engine;
 pub mod server;
+pub mod symbols;
 pub mod worker;
 
 pub use engine::{Boot, Engine, Out, ToolResult};

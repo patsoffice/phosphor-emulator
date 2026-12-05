@@ -31,9 +31,12 @@ use phosphor_machines::registry;
 use phosphor_script::DebugSession;
 
 use crate::args::Num;
+use crate::symbols::{Kind, Symbols};
 
 /// Largest `read_memory` result, in bytes.
 pub const MAX_READ: usize = 4096;
+/// Most lines one `symbols` listing returns.
+pub const MAX_SYMBOLS: usize = 500;
 /// Most instruction lines one `trace` returns.
 pub const MAX_TRACE: usize = 2000;
 /// Most watchpoint hits one run reports.
@@ -251,7 +254,9 @@ struct Watch {
 }
 
 impl Watch {
-    fn describe(&self) -> String {
+    /// One line for the watch list; `label` names its first address.
+    fn describe(&self, label: Option<String>) -> String {
+        let label = label.map_or_else(String::new, |l| format!(" <{l}>"));
         let range = if self.len == 1 {
             format!("${:06X}", self.addr)
         } else {
@@ -270,7 +275,7 @@ impl Watch {
             WatchpointCondition::Changed => " when the value changes".to_string(),
         };
         format!(
-            "#{} cpu{} {} {range}{cond}",
+            "#{} cpu{} {} {range}{label}{cond}",
             self.id,
             self.cpu,
             self.kind.label()
@@ -315,6 +320,9 @@ pub struct RunReport {
 pub struct Engine {
     boot: Boot,
     elfs: Vec<PathBuf>,
+    /// Read from `elfs` on `open` and on every `reload`, which is when a
+    /// rebuilt game brings new addresses.
+    symbols: Symbols,
     session: DebugSession,
     log: Vec<(u64, Logged)>,
     /// Index of the first logged input not yet delivered.
@@ -334,6 +342,7 @@ impl Engine {
     /// Build the machine. `cancel` is the flag a running `run_frames` checks
     /// once per frame.
     pub fn new(boot: Boot, elfs: Vec<PathBuf>, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        let symbols = Symbols::load(&elfs)?;
         let session = boot.build()?;
         if let Some(warning) = boot.staleness(&elfs) {
             log::warn!("{warning}");
@@ -341,6 +350,7 @@ impl Engine {
         let mut engine = Self {
             boot,
             elfs,
+            symbols,
             session,
             log: Vec::new(),
             cursor: 0,
@@ -484,6 +494,43 @@ impl Engine {
             .join(", ")
     }
 
+    /// The symbol name of `addr` on `cpu`, if the ELF files give it one.
+    fn label(&self, cpu: usize, addr: u32) -> Option<String> {
+        self.symbols.label(cpu, self.cpu_name(cpu), addr)
+    }
+
+    /// `addr` on `cpu` as `$XXXXXX`, with its symbol name in angle brackets
+    /// when it has one: `$0100FC <_vblank>`.
+    fn at(&self, cpu: usize, addr: u32) -> String {
+        match self.label(cpu, addr) {
+            Some(l) => format!("${addr:06X} <{l}>"),
+            None => format!("${addr:06X}"),
+        }
+    }
+
+    /// Resolve an address argument for `cpu`: a number by the number rule,
+    /// or a string that starts like a name (`main`, `vblank_count+1`) by the
+    /// symbol table.
+    pub fn addr_arg(&self, cpu: usize, n: &Num, what: &str) -> Result<u32, String> {
+        let Num::Str(s) = n else {
+            return n.addr(what);
+        };
+        let t = s.trim();
+        if !t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') {
+            return n.addr(what);
+        }
+        self.symbols
+            .resolve(cpu, self.cpu_name(cpu), t)
+            .map_err(|e| {
+                // "FF" reads as a name; say how to write it as a number.
+                if t.chars().all(|c| c.is_ascii_hexdigit()) {
+                    format!("{what}: {e}; for the hex number write \"0x{t}\"")
+                } else {
+                    format!("{what}: {e}")
+                }
+            })
+    }
+
     // ----- tools -------------------------------------------------------------
 
     /// `status`: what is booted and where it stands.
@@ -535,16 +582,29 @@ impl Engine {
                 );
             }
         }
-        if self.elfs.is_empty() {
-            let _ = writeln!(s, "elf: none");
+        if self.symbols.is_empty() {
+            let _ = writeln!(s, "elf: none (addresses are not labeled)");
         } else {
-            let paths: Vec<String> = self.elfs.iter().map(|p| p.display().to_string()).collect();
-            let _ = writeln!(
-                s,
-                "elf: {} (recorded only: this server does not read symbols yet, so \
-                 addresses are not labeled)",
-                paths.join(", ")
-            );
+            let _ = writeln!(s, "elf (read at the last open or reload):");
+            for (i, f) in self.symbols.files().iter().enumerate() {
+                let cpus: Vec<String> = (0..self.cpus.len())
+                    .filter(|&c| self.symbols.applies(i, c, self.cpu_name(c)))
+                    .map(|c| format!("{c} ({})", self.cpu_name(c)))
+                    .collect();
+                let labels = if cpus.is_empty() {
+                    "labels no CPU on this machine".to_string()
+                } else {
+                    format!("labels cpu {}", cpus.join(", "))
+                };
+                let _ = writeln!(
+                    s,
+                    "  {}: {:?} {}-endian, {} symbol(s), {labels}",
+                    f.path.display(),
+                    f.arch,
+                    if f.little_endian { "little" } else { "big" },
+                    f.symbols
+                );
+            }
         }
         let pending = self.log.len() - self.cursor;
         let _ = writeln!(
@@ -559,7 +619,7 @@ impl Engine {
             let lines: Vec<String> = self
                 .watches
                 .iter()
-                .map(|w| format!("  {}", w.describe()))
+                .map(|w| format!("  {}", self.describe_watch(w)))
                 .collect();
             let _ = write!(s, "{}", lines.join("\n"));
         }
@@ -567,8 +627,13 @@ impl Engine {
     }
 
     /// `reload`: a fresh build from the same ROM path, with the replay log
-    /// cleared. Watches stay armed.
+    /// cleared and the ELF files read again. Watches stay armed, at the
+    /// addresses they were armed at: a symbol that moved in the rebuild does
+    /// not take its watch with it.
     pub fn reload(&mut self) -> ToolResult {
+        // Read the symbols first: if an ELF file is mid-write or gone, the
+        // machine and the old names stay as they were.
+        self.symbols = Symbols::load(&self.elfs)?;
         self.log.clear();
         self.rebuild()?;
         self.status()
@@ -640,7 +705,7 @@ impl Engine {
                 Stop::Canceled => "canceled",
             }
         );
-        render_hits(&mut s, &hits);
+        self.render_hits(&mut s, &hits);
         if let Some(report) = fire_report {
             if fires_seen > 1 {
                 let _ = writeln!(
@@ -723,7 +788,7 @@ impl Engine {
         {
             let cols: Vec<String> = live
                 .iter()
-                .filter_map(|&i| pcs.get(i).map(|pc| format!("cpu{i} ${pc:06X}")))
+                .filter_map(|&i| pcs.get(i).map(|&pc| format!("cpu{i} {}", self.at(i, pc))))
                 .collect();
             let note = if *f == frame {
                 "  (after the reset)"
@@ -747,9 +812,10 @@ impl Engine {
         self.check_cpu(cpu)?;
         let pc = self.session.pc(cpu).unwrap_or(0);
         let mut s = format!(
-            "cpu {cpu} {}  frame {}\npc ${pc:06X}",
+            "cpu {cpu} {}  frame {}\npc {}",
             self.cpu_name(cpu),
-            self.frame()
+            self.frame(),
+            self.at(cpu, pc)
         );
         if let Some(line) = self.disasm_line(cpu, pc) {
             let _ = write!(s, "  {}", line.text);
@@ -769,12 +835,23 @@ impl Engine {
             None => Vec::new(),
         };
         for (name, value, width) in regs {
-            let v = if width == 0 {
+            let mut v = if width == 0 {
                 value.to_string()
             } else {
                 let digits = usize::from(width).div_ceil(4);
                 format!("${value:0digits$X}")
             };
+            // Name what address registers point at. Data registers are left
+            // alone: a small count would be named after whatever sits near
+            // $0. So is a zero address register, which is a null pointer far
+            // more often than a pointer to the vector table at $0.
+            if is_address_register(&name)
+                && let Ok(addr) = u32::try_from(value)
+                && addr != 0
+                && let Some(l) = self.label(cpu, addr)
+            {
+                let _ = write!(v, " <{l}>");
+            }
             let _ = writeln!(s, "{name:>4} {v}");
         }
         text(s.trim_end().to_string())
@@ -795,11 +872,24 @@ impl Engine {
             .iter()
             .map(|b| format!("{b:02X}"))
             .collect();
-        let text = if insn.operands.is_empty() {
+        let mut text = if insn.operands.is_empty() {
             insn.mnemonic.to_string()
         } else {
             format!("{} {}", insn.mnemonic, insn.operands)
         };
+        // Name the addresses an instruction refers to (a branch target, an
+        // absolute or PC-relative operand) in a trailing comment, keeping
+        // the hex.
+        let mut addrs: Vec<u32> = insn.target_addr.into_iter().collect();
+        for a in operand_addrs(&insn.operands) {
+            if !addrs.contains(&a) {
+                addrs.push(a);
+            }
+        }
+        let labels: Vec<String> = addrs.iter().filter_map(|&a| self.label(cpu, a)).collect();
+        if !labels.is_empty() {
+            let _ = write!(text, "  ; {}", labels.join(", "));
+        }
         Some(DisasmLine { len, raw, text })
     }
 
@@ -810,10 +900,23 @@ impl Engine {
         let mut at = addr.unwrap_or(pc);
         let shown = count.clamp(1, MAX_DISASM);
         let mut s = String::new();
+        // Start mid-symbol with a header saying where; every symbol start
+        // after that gets its own `name:` line, as an assembler listing has.
+        if let Some(l) = self.label(cpu, at)
+            && self
+                .symbols
+                .starting_at(cpu, self.cpu_name(cpu), at)
+                .is_none()
+        {
+            let _ = writeln!(s, "{l}:");
+        }
         for _ in 0..shown {
             let Some(line) = self.disasm_line(cpu, at) else {
                 break;
             };
+            if let Some(sym) = self.symbols.starting_at(cpu, self.cpu_name(cpu), at) {
+                let _ = writeln!(s, "{}:", sym.name);
+            }
             let mark = if at == pc { ">" } else { " " };
             let _ = writeln!(s, "{mark} ${at:06X}  {:<20}  {}", line.raw, line.text);
             at = at.wrapping_add(u32::from(line.len));
@@ -958,7 +1061,7 @@ impl Engine {
                 }
             }
         }
-        let line = w.describe();
+        let line = self.describe_watch(&w);
         self.watches.push(w);
         text(format!("armed {line}\n{}", self.watch_list()))
     }
@@ -986,9 +1089,13 @@ impl Engine {
         let lines: Vec<String> = self
             .watches
             .iter()
-            .map(|w| format!("  {}", w.describe()))
+            .map(|w| format!("  {}", self.describe_watch(w)))
             .collect();
         format!("active watches:\n{}", lines.join("\n"))
+    }
+
+    fn describe_watch(&self, w: &Watch) -> String {
+        w.describe(self.label(w.cpu, w.addr))
     }
 
     /// Log `recs` starting now: the first is delivered at once, later ones
@@ -1152,7 +1259,8 @@ impl Engine {
                 && !self.servicing_interrupt(cpu)
             {
                 if let Some(line) = line {
-                    let _ = writeln!(s, "{}", trace_line(frame, cpf, at, pc, &line));
+                    let pc = self.at(cpu, pc);
+                    let _ = writeln!(s, "{}", trace_line(frame, cpf, at, &pc, &line));
                     shown += 1;
                 }
                 seen += 1;
@@ -1178,7 +1286,7 @@ impl Engine {
                     let _ = writeln!(
                         s,
                         "  ! {}",
-                        hit_line(frame + 1 + tick / cpf, &hit, Some(tick % cpf))
+                        self.hit_line(frame + 1 + tick / cpf, &hit, Some(tick % cpf))
                     );
                 }
             }
@@ -1220,66 +1328,209 @@ struct DisasmLine {
     text: String,
 }
 
-fn trace_line(frame: u64, cpf: u64, tick: u64, pc: u32, insn: &str) -> String {
+/// Symbol tools and the formatting that names addresses.
+impl Engine {
+    /// `symbols`: the loaded symbols whose name contains `filter`.
+    pub fn symbols(&self, filter: &str) -> ToolResult {
+        if self.symbols.is_empty() {
+            return Err("no ELF files are loaded: open with elf [...] to read symbols".to_string());
+        }
+        let (mut s, matched) = self.symbols.listing(filter, MAX_SYMBOLS);
+        if matched == 0 {
+            return text(format!("no symbol name contains {filter:?}"));
+        }
+        let header = format!(
+            "{matched} symbol(s){}\ncolumns: address, size, kind, name (scope, file)\n",
+            if filter.is_empty() {
+                String::new()
+            } else {
+                format!(" matching {filter:?}")
+            }
+        );
+        if matched > MAX_SYMBOLS {
+            let _ = writeln!(
+                s,
+                "(truncated: {matched} matched, {MAX_SYMBOLS} shown; narrow the filter)"
+            );
+        }
+        text(format!("{header}{}", s.trim_end()))
+    }
+
+    /// `read_var`: a variable's bytes, `size` of them from its symbol. One,
+    /// two and four byte variables are also shown as a number in the ELF
+    /// file's byte order, and a four-byte value that lands on a symbol is
+    /// named, since it is usually a pointer.
+    pub fn read_var(&mut self, cpu: usize, name: &str) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let sym = self.symbols.find(cpu, self.cpu_name(cpu), name)?.clone();
+        if sym.size == 0 {
+            return Err(format!(
+                "{name} has no size (it is an assembly label or a linker symbol), so \
+                 read_var cannot tell how much to read; use read_memory {{addr: \"{name}\", \
+                 len: ...}}"
+            ));
+        }
+        let scope = match (&sym.source, sym.global) {
+            (_, true) => "global".to_string(),
+            (Some(src), false) => format!("local to {src}"),
+            (None, false) => "local".to_string(),
+        };
+        let kind = match sym.kind {
+            Kind::Func => "function",
+            Kind::Object => "variable",
+            Kind::Label => "label",
+            Kind::Absolute => "constant",
+        };
+        let mut s = format!(
+            "{name} at ${:06X}: {kind}, {} byte(s), {scope}\n",
+            sym.addr, sym.size
+        );
+        let bytes: Option<Vec<u8>> = (0..sym.size.min(4))
+            .map(|i| self.session.read(cpu, sym.addr.wrapping_add(i)))
+            .collect();
+        match (sym.size, bytes) {
+            (1 | 2 | 4, Some(bytes)) => {
+                let le = self.symbols.little_endian(sym.file);
+                let value = if le {
+                    bytes.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
+                } else {
+                    bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b))
+                };
+                let bits = sym.size * 8;
+                let signed = if value >> (bits - 1) & 1 == 1 {
+                    value as i64 - (1i64 << bits)
+                } else {
+                    value as i64
+                };
+                let digits = sym.size as usize * 2;
+                let _ = write!(
+                    s,
+                    "= ${value:0digits$X} (unsigned {value}, signed {signed}; {}-endian)",
+                    if le { "little" } else { "big" }
+                );
+                if sym.size == 4
+                    && let Some(l) = self.label(cpu, value as u32)
+                {
+                    let _ = write!(s, "\nas a pointer: <{l}>");
+                }
+                text(s)
+            }
+            _ => {
+                let outs = self.read_memory(cpu, sym.addr, sym.size as usize)?;
+                for o in outs {
+                    if let Out::Text(t) = o {
+                        s.push_str(&t);
+                    }
+                }
+                text(s)
+            }
+        }
+    }
+
+    fn hit_line(&self, frame: u64, hit: &WatchpointHit, cycle: Option<u64>) -> String {
+        let kind = match hit.kind {
+            WatchpointKind::Read => "R",
+            WatchpointKind::Write => "W",
+        };
+        let digits = usize::from(hit.width.max(1)) * 2;
+        let mask = if hit.width >= 4 {
+            u32::MAX
+        } else {
+            (1u32 << (u32::from(hit.width.max(1)) * 8)) - 1
+        };
+        let mut s = format!(
+            "frame {frame:>6}  cpu{} {kind} {} = ${:0digits$X}",
+            hit.cpu_index,
+            self.at(hit.cpu_index, hit.addr),
+            hit.value & mask
+        );
+        if let Some(c) = cycle {
+            let _ = write!(s, "  cycle +{c}");
+        }
+        if let Some(pc) = hit.pc {
+            let _ = write!(s, "  pc {}", self.at(hit.cpu_index, pc));
+        }
+        if let Some(r) = hit.region {
+            let _ = write!(s, "  [{r}]");
+        }
+        if hit.dropped_after > 0 {
+            let _ = write!(
+                s,
+                "  ({} more dropped: the machine's hit queue filled within one frame)",
+                hit.dropped_after
+            );
+        }
+        s
+    }
+
+    fn render_hits(&self, s: &mut String, hits: &[(u64, WatchpointHit)]) {
+        if hits.is_empty() {
+            return;
+        }
+        let _ = writeln!(s, "watchpoint hits: {}", hits.len());
+        for (frame, hit) in hits.iter().take(MAX_HITS) {
+            let _ = writeln!(s, "  {}", self.hit_line(*frame, hit, None));
+        }
+        if hits.len() > MAX_HITS {
+            let _ = writeln!(
+                s,
+                "  (truncated: {} hits, {MAX_HITS} shown, {} dropped; narrow the watch with len or a condition, or run fewer frames)",
+                hits.len(),
+                hits.len() - MAX_HITS
+            );
+        }
+    }
+}
+
+/// The absolute addresses in an operand string, in the forms the 68000
+/// disassembler writes them: `$00400010.L`, `$8000.W` (sign-extended, as
+/// the CPU extends it) and `$0100FC(PC)` (a PC-relative operand, already
+/// resolved). The disassembler only reports a target for branches and
+/// jumps, so without this a `MOVE.W D0,$00400010.L` would go unnamed.
+/// Immediates (`#$1A`) and displacements (`$10(A0)`) match none of the
+/// forms.
+fn operand_addrs(operands: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let b = operands.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' || (i > 0 && b[i - 1] == b'#') {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < b.len() && b[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        let rest = &operands[end..];
+        if let Ok(v) = u32::from_str_radix(&operands[start..end], 16) {
+            if rest.starts_with(".L") || rest.starts_with("(PC)") {
+                out.push(v);
+            } else if rest.starts_with(".W") {
+                out.push(v as u16 as i16 as i32 as u32);
+            }
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// Registers whose value is an address, by the names CPUs report them
+/// under: the 68000's A0 to A7 and stack pointers, and any CPU's SP.
+fn is_address_register(name: &str) -> bool {
+    let b = name.as_bytes();
+    matches!(name, "SP" | "USP" | "SSP" | "ISP" | "MSP")
+        || (b.len() == 2 && b[0] == b'A' && (b'0'..=b'7').contains(&b[1]))
+}
+
+/// `pc` is the address as [`Engine::at`] writes it, label included.
+fn trace_line(frame: u64, cpf: u64, tick: u64, pc: &str, insn: &str) -> String {
     format!(
-        "frame {:>6} +{:>7}  ${pc:06X}  {insn}",
+        "frame {:>6} +{:>7}  {pc}  {insn}",
         frame + 1 + tick / cpf,
         tick % cpf
     )
-}
-
-fn hit_line(frame: u64, hit: &WatchpointHit, cycle: Option<u64>) -> String {
-    let kind = match hit.kind {
-        WatchpointKind::Read => "R",
-        WatchpointKind::Write => "W",
-    };
-    let digits = usize::from(hit.width.max(1)) * 2;
-    let mask = if hit.width >= 4 {
-        u32::MAX
-    } else {
-        (1u32 << (u32::from(hit.width.max(1)) * 8)) - 1
-    };
-    let mut s = format!(
-        "frame {frame:>6}  cpu{} {kind} ${:06X} = ${:0digits$X}",
-        hit.cpu_index,
-        hit.addr,
-        hit.value & mask
-    );
-    if let Some(c) = cycle {
-        let _ = write!(s, "  cycle +{c}");
-    }
-    if let Some(pc) = hit.pc {
-        let _ = write!(s, "  pc ${pc:06X}");
-    }
-    if let Some(r) = hit.region {
-        let _ = write!(s, "  [{r}]");
-    }
-    if hit.dropped_after > 0 {
-        let _ = write!(
-            s,
-            "  ({} more dropped: the machine's hit queue filled within one frame)",
-            hit.dropped_after
-        );
-    }
-    s
-}
-
-fn render_hits(s: &mut String, hits: &[(u64, WatchpointHit)]) {
-    if hits.is_empty() {
-        return;
-    }
-    let _ = writeln!(s, "watchpoint hits: {}", hits.len());
-    for (frame, hit) in hits.iter().take(MAX_HITS) {
-        let _ = writeln!(s, "  {}", hit_line(*frame, hit, None));
-    }
-    if hits.len() > MAX_HITS {
-        let _ = writeln!(
-            s,
-            "  (truncated: {} hits, {MAX_HITS} shown, {} dropped; narrow the watch with len or a condition, or run fewer frames)",
-            hits.len(),
-            hits.len() - MAX_HITS
-        );
-    }
 }
 
 fn note_dropped(s: &mut String, dropped: usize) {
@@ -1365,6 +1616,20 @@ mod tests {
             "a directory's time says nothing about its files"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operand_addresses_are_the_absolute_forms_only() {
+        assert_eq!(operand_addrs("D0,$00400010.L"), vec![0x400010]);
+        assert_eq!(operand_addrs("$8000.W,D1"), vec![0xFFFF_8000]);
+        assert_eq!(operand_addrs("$0100FC(PC),A0"), vec![0x100FC]);
+        assert_eq!(
+            operand_addrs("$00400010.L,$00400012.L"),
+            vec![0x400010, 0x400012]
+        );
+        assert!(operand_addrs("#$0001,$10(A0)").is_empty());
+        assert!(operand_addrs("#$00400010,D0").is_empty());
+        assert!(operand_addrs("$4(A0,D0.W),D1").is_empty());
     }
 
     #[test]

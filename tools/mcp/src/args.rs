@@ -10,13 +10,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 /// An address or value as a tool argument: a decimal JSON number, or a hex
-/// string with a `0x` or `$` prefix.
+/// string with a `0x` or `$` prefix. Where an address is wanted, a string
+/// that starts with a letter, `_` or `.` is a symbol instead, resolved by
+/// the engine against the loaded ELF files.
 #[derive(Debug, Clone, Deserialize, JsonSchema, PartialEq)]
 #[serde(untagged)]
 pub enum Num {
     /// A JSON number, read as decimal.
     Int(u64),
-    /// A string: `0x880000` or `$880000`, read as hex.
+    /// A string: `0x880000` or `$880000`, read as hex. For an address, also
+    /// a symbol from the ELF files: `main`, `main+0x1A`, `vblank_count+1`.
     Str(String),
 }
 

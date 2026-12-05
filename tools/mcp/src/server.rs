@@ -25,7 +25,9 @@ the client chooses); after rebuilding the ROM zip, call reload. The machine alwa
 rests on a frame boundary; \
 frame N means after N frames have run. Numbers: a JSON number is decimal, a string \
 must start with 0x or $ and is hex, and a bare digit string such as \"880001\" is \
-refused as ambiguous. Default cpu is 0. Inputs and memory writes you send are logged \
+refused as ambiguous. With ELF files open, an address can also be a symbol, such as \
+\"main\" or \"vblank_count+1\" (offsets are hex with 0x or $, or a single digit), and \
+output names addresses as $0100FC <_vblank+$4>. Default cpu is 0. Inputs and memory writes you send are logged \
 against the frame they arrive on, and run_to_frame rebuilds the machine and replays that log: it is \
 the way back in time. trace never moves the machine.";
 
@@ -36,8 +38,10 @@ pub struct OpenArgs {
     /// Absolute path to the ROM set: a zip or a directory. Omit it to build
     /// the machine with no ROMs (blank memory, for exploring the board).
     pub rom_path: Option<String>,
-    /// Absolute paths to ELF files for the loaded code. When one is newer
-    /// than the ROM zip, status warns that the zip may be stale.
+    /// Absolute paths to ELF files for the loaded code. Their symbols name
+    /// addresses in every tool's output and can be given as addresses; they
+    /// are read again on every reload. When one is newer than the ROM zip,
+    /// status warns that the zip may be stale.
     #[serde(default)]
     pub elf: Vec<String>,
 }
@@ -136,6 +140,22 @@ pub struct WatchArgs {
 pub struct UnwatchArgs {
     /// Watch id from watch or status. Omit to remove every watch.
     pub id: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymbolsArgs {
+    /// Case-insensitive substring of the name. Omit to list every symbol.
+    #[serde(default)]
+    pub filter: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadVarArgs {
+    /// CPU whose address space to read. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// A sized symbol: a C variable or table, e.g. "vblank_count".
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -264,7 +284,7 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Fresh cold boot from the same ROM path (picks up a rebuilt zip). Clears the replay log; watches stay armed."
+        description = "Fresh cold boot from the same ROM path (picks up a rebuilt zip), and the ELF files read again. Clears the replay log; watches stay armed at their addresses."
     )]
     async fn reload(&self) -> Result<CallToolResult, ErrorData> {
         self.call(|s| s.engine()?.reload()).await
@@ -308,8 +328,13 @@ impl PhosphorServer {
         Parameters(a): Parameters<DisassembleArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| {
-            let addr = a.addr.as_ref().map(|n| n.addr("addr")).transpose()?;
-            s.engine()?.disassemble(a.cpu, addr, a.count.unwrap_or(16))
+            let e = s.engine()?;
+            let addr = a
+                .addr
+                .as_ref()
+                .map(|n| e.addr_arg(a.cpu, n, "addr"))
+                .transpose()?;
+            e.disassemble(a.cpu, addr, a.count.unwrap_or(16))
         })
         .await
     }
@@ -322,8 +347,9 @@ impl PhosphorServer {
         Parameters(a): Parameters<ReadMemoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| {
-            let addr = a.addr.addr("addr")?;
-            s.engine()?.read_memory(a.cpu, addr, a.len.unwrap_or(64))
+            let e = s.engine()?;
+            let addr = e.addr_arg(a.cpu, &a.addr, "addr")?;
+            e.read_memory(a.cpu, addr, a.len.unwrap_or(64))
         })
         .await
     }
@@ -336,14 +362,15 @@ impl PhosphorServer {
         Parameters(a): Parameters<WriteMemoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| {
-            let addr = a.addr.addr("addr")?;
+            let e = s.engine()?;
+            let addr = e.addr_arg(a.cpu, &a.addr, "addr")?;
             let bytes = a
                 .bytes
                 .iter()
                 .enumerate()
                 .map(|(i, b)| b.byte(&format!("bytes[{i}]")))
                 .collect::<Result<Vec<u8>, String>>()?;
-            s.engine()?.write_memory(a.cpu, addr, &bytes)
+            e.write_memory(a.cpu, addr, &bytes)
         })
         .await
     }
@@ -367,11 +394,11 @@ impl PhosphorServer {
         Parameters(a): Parameters<WatchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| {
-            let addr = a.addr.addr("addr")?;
+            let e = s.engine()?;
+            let addr = e.addr_arg(a.cpu, &a.addr, "addr")?;
             let kind = WatchKind::parse(a.kind.as_deref().unwrap_or("write"))?;
             let cond = engine::condition(a.equals.as_ref(), a.mask.as_ref(), a.changed)?;
-            s.engine()?
-                .watch(a.cpu, addr, a.len.unwrap_or(1), kind, cond)
+            e.watch(a.cpu, addr, a.len.unwrap_or(1), kind, cond)
         })
         .await
     }
@@ -412,6 +439,27 @@ impl PhosphorServer {
     #[tool(description = "The current frame as a PNG image, oriented as the cabinet shows it.")]
     async fn screenshot(&self) -> Result<CallToolResult, ErrorData> {
         self.call(|s| s.engine()?.screenshot()).await
+    }
+
+    #[tool(
+        description = "List symbols from the loaded ELF files whose name contains filter: address, size, kind, name, scope and file. At most 500."
+    )]
+    async fn symbols(
+        &self,
+        Parameters(a): Parameters<SymbolsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.symbols(&a.filter)).await
+    }
+
+    #[tool(
+        description = "Read a C variable by name, using its symbol's size. 1, 2 and 4 byte variables are shown as a number in the ELF's byte order (and a 4-byte one as a pointer when it lands on a symbol); larger ones as a hexdump."
+    )]
+    async fn read_var(
+        &self,
+        Parameters(a): Parameters<ReadVarArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.read_var(a.cpu, &a.name))
+            .await
     }
 }
 

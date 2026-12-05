@@ -9,8 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use phosphor_core::core::watchpoint::WatchpointCondition;
+use phosphor_mcp::args::Num;
 use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, WatchKind};
 use phosphor_mcp::{Boot, Engine, Out};
+
+#[path = "common/elf.rs"]
+mod elf;
+
+use elf::Sym;
 
 /// Work RAM on the System 1 main CPU.
 const RAM: u32 = 0x40_0000;
@@ -381,4 +387,181 @@ fn screenshot_is_a_png() {
         })
         .expect("an image");
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+// ----- symbols ---------------------------------------------------------------
+
+/// Symbols for the program [`poke_program`] writes: the ten-byte loop at
+/// `$100` as a C function, an assembly label sharing its address, and the
+/// word it stores to as a variable.
+fn program_symbols() -> Vec<Sym> {
+    vec![
+        Sym::label("_start", 0x100, 1, true),
+        Sym::func("spin", 0x100, 10, 1),
+        Sym::object("counter", RAM, 2, 2, true),
+    ]
+}
+
+fn with_symbols(test: &str) -> Engine {
+    Engine::new(
+        Boot::Bare {
+            machine: "skyhook".to_string(),
+        },
+        vec![elf::write_temp(test, &program_symbols())],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bare skyhook builds with the test ELF")
+}
+
+fn addr(e: &Engine, s: &str) -> Result<u32, String> {
+    e.addr_arg(0, &Num::from(s), "addr")
+}
+
+#[test]
+fn status_lists_the_elf_and_the_cpus_it_labels() {
+    let mut e = with_symbols("status");
+    let s = text(e.status());
+    assert!(
+        s.contains("M68k big-endian, 3 symbol(s), labels cpu 0 (M68010)"),
+        "the 6502 is not labeled from a 68000 file: {s}"
+    );
+}
+
+#[test]
+fn disassembly_names_symbols_and_the_addresses_operands_use() {
+    let mut e = with_symbols("disasm");
+    poke_program(&mut e, false);
+    let at = addr(&e, "spin").unwrap();
+    assert_eq!(at, 0x100);
+    let d = text(e.disassemble(0, Some(at), 3));
+    let lines: Vec<&str> = d.lines().collect();
+    // spin wins the header over _start: sized beats an assembly label.
+    assert_eq!(lines[0], "spin:", "{d}");
+    assert!(lines[1].ends_with("$00400000.L  ; counter"), "{d}");
+    assert!(lines[3].ends_with("; spin"), "the BRA back to the top: {d}");
+
+    let d = text(e.disassemble(0, Some(addr(&e, "spin+6").unwrap()), 1));
+    assert!(d.starts_with("spin+$6:\n"), "starting mid-symbol: {d}");
+}
+
+#[test]
+fn run_output_names_pcs_and_watched_variables() {
+    let mut e = with_symbols("run");
+    load_program(&mut e);
+
+    let s = text(e.cpu_state(0));
+    assert!(s.contains("<spin"), "{s}");
+    let t = text(e.trace(0, 3, 0));
+    assert!(t.contains("<spin"), "{t}");
+
+    let at = addr(&e, "counter").unwrap();
+    let s = text(e.watch(0, at, 2, WatchKind::Write, WatchpointCondition::Always));
+    assert!(s.contains("$400000-$400001 <counter>"), "{s}");
+    let r = text(e.run_frames(1, false));
+    let hit = r
+        .lines()
+        .find(|l| l.contains("W $400000 <counter> = $"))
+        .unwrap_or_else(|| panic!("no named hit: {r}"));
+    assert!(hit.contains("<spin"), "the writing PC is named: {hit}");
+
+    e.unwatch(None).unwrap();
+    let fired = e.run(100, true).unwrap();
+    assert_eq!(fired.stop, Stop::Watchdog, "{}", fired.text);
+    assert!(
+        fired.text.contains("cpu0 $00010") && fired.text.contains("<spin"),
+        "the watchdog report names the PCs: {}",
+        fired.text
+    );
+}
+
+#[test]
+fn read_var_uses_the_symbol_size_and_byte_order() {
+    let mut e = with_symbols("read_var");
+    e.write_memory(0, RAM, &[0x12, 0x34]).unwrap();
+    let v = text(e.read_var(0, "counter"));
+    assert!(
+        v.contains("counter at $400000: variable, 2 byte(s), global"),
+        "{v}"
+    );
+    assert!(
+        v.contains("= $1234 (unsigned 4660, signed 4660; big-endian)"),
+        "{v}"
+    );
+
+    let err = e.read_var(0, "_start").unwrap_err();
+    assert!(
+        err.contains("no size") && err.contains("read_memory"),
+        "{err}"
+    );
+}
+
+#[test]
+fn symbols_lists_matches_and_needs_an_elf() {
+    let e = with_symbols("listing");
+    let s = text(e.symbols("SPIN"));
+    assert!(s.starts_with("1 symbol(s) matching \"SPIN\""), "{s}");
+    assert!(s.contains("$000100") && s.contains("func"), "{s}");
+
+    let err = bare().symbols("").unwrap_err();
+    assert!(err.contains("no ELF files"), "{err}");
+}
+
+#[test]
+fn address_arguments_take_symbols_and_say_what_went_wrong() {
+    let e = with_symbols("args");
+    assert_eq!(addr(&e, "counter+1"), Ok(RAM + 1));
+    assert_eq!(addr(&e, "0x880000"), Ok(0x88_0000));
+    let err = addr(&e, "nope").unwrap_err();
+    assert!(err.contains("no symbol \"nope\""), "{err}");
+    assert!(addr(&e, "880000").unwrap_err().contains("ambiguous"));
+
+    let e = bare();
+    let err = addr(&e, "main").unwrap_err();
+    assert!(err.contains("no ELF files"), "{err}");
+    let err = addr(&e, "FF").unwrap_err();
+    assert!(
+        err.contains("\"0xFF\""),
+        "a hex-looking name gets a hint: {err}"
+    );
+}
+
+#[test]
+fn reload_reads_the_elf_files_again() {
+    let path = elf::write_temp("reload", &[Sym::func("spin", 0x100, 10, 1)]);
+    let mut e = Engine::new(
+        Boot::Bare {
+            machine: "skyhook".to_string(),
+        },
+        vec![path.clone()],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(addr(&e, "spin"), Ok(0x100));
+
+    std::fs::write(&path, elf::build(&[Sym::func("spin", 0x200, 10, 1)])).unwrap();
+    e.reload().unwrap();
+    assert_eq!(addr(&e, "spin"), Ok(0x200), "the rebuilt game's address");
+
+    // A file caught mid-write fails the reload and keeps the old names.
+    std::fs::write(&path, b"not an ELF file").unwrap();
+    assert!(e.reload().is_err());
+    assert_eq!(addr(&e, "spin"), Ok(0x200));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn open_refuses_a_file_that_is_not_elf() {
+    let path = std::env::temp_dir().join(format!("phosphor-mcp-{}-bin.elf", std::process::id()));
+    std::fs::write(&path, [0u8; 64]).unwrap();
+    let err = Engine::new(
+        Boot::Bare {
+            machine: "skyhook".to_string(),
+        },
+        vec![path.clone()],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .err()
+    .expect("refused");
+    assert!(err.contains("not an ELF file"), "{err}");
+    let _ = std::fs::remove_file(&path);
 }

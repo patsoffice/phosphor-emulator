@@ -57,9 +57,7 @@ A project's own instructions (`CLAUDE.md`, `AGENTS.md`) are the place to tell
 the agent which machine and paths to open, and that `make` must run first.
 
 stdout carries protocol frames only. Diagnostics go to stderr, and `RUST_LOG`
-widens or silences them. ELF files are recorded and listed by `status`;
-reading their symbols is the next slice of work
-(`phosphor-emulator-mcp-server-uim2.3`).
+widens or silences them.
 
 ### Launch flags
 
@@ -76,7 +74,9 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 - **Numbers.** A JSON number is decimal. A string must start with `0x` or `$`
   and is hex. A bare digit string such as `"880001"` is refused as ambiguous:
   a tool that silently read it as decimal once armed a watchpoint at the
-  wrong address and reported zero hits.
+  wrong address and reported zero hits. With ELF files open, an address can
+  also be a symbol: `"main"`, `"main+0x1A"`, `"vblank_count+1"` (see
+  [Symbols](#symbols)).
 - **Frames.** The machine always rests on a frame boundary. "Frame N" means
   after N frames have run, everywhere: `status`, the replay log, watchpoint
   hits and the watchdog report.
@@ -106,6 +106,49 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `input` | `name`, `pressed`, `frames` | Press or release a control; `frames` logs the opposite edge later |
 | `trackball` | `axis`, `delta`, `frames` | One relative delta per frame |
 | `screenshot` | | The current frame as PNG image content |
+| `symbols` | `filter` | Symbols from the ELF files whose name contains `filter` |
+| `read_var` | `cpu`, `name` | A C variable by name, sized from its symbol, shown as a number |
+
+### Symbols
+
+The ELF files given to `open` are read for their symbol tables when the
+machine is opened and again on every `reload`, so a rebuilt game brings its
+new addresses. A file that cannot be read fails the call; on `reload` the
+machine and the old names are left as they were.
+
+Every address a tool prints is then named where a symbol covers it, in angle
+brackets after the hex: `pc $010380 <main+$260>`, a watchpoint hit's address
+and PC, each PC in the watchdog report, and address registers in `cpu_state`.
+Disassembly puts a `name:` line at each symbol start and names the addresses
+an instruction refers to in a trailing comment:
+
+```text
+_vblank:
+  $0100FC  527900400010          ADDQ.W #1,$00400010.L  ; vblank_count
+  $010102  4279008A0000          CLR.W $008A0000.L
+  $010108  4E73                  RTE
+```
+
+An address is named after the nearest symbol at or below it, but only inside
+that symbol: a C function or variable covers its size, an assembly label runs
+to the end of its section. Where several symbols share an address the most
+specific wins (sized over unsized, a function or variable over a label,
+global over local), so `$400010` is `vblank_count`, not the linker's
+`_bss_start`. Linker constants such as `_stack_top` can be given as addresses
+but never name one, and neither does a zero address register.
+
+A file's symbols apply to the CPUs of its architecture: `game.elf` names
+68000 addresses, never the sound CPU's. `status` says which CPUs each file
+labels.
+
+In an address argument, a name may carry an offset: `main+0x1A`, `main-$4`,
+or a single digit (`vblank_count+1`), which reads the same in both bases.
+Longer bare digits are refused, by the same rule as every other number. A
+name defined in more than one place (a `static` in two files) resolves to its
+one global definition, or is refused with the candidates listed.
+
+Watches keep the address they were armed at across a `reload`: a variable
+that moved in the rebuild does not take its watch with it.
 
 ### Going back
 
