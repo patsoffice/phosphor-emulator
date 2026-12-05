@@ -14,13 +14,15 @@
 //!
 //! `run_frame()` also does frame housekeeping that per-cycle stepping
 //! deliberately does not: advancing and mixing sound, watchdog accounting,
-//! clearing NMI edges, servicing pending sound-CPU resets. Those live in
-//! `run_frame` by design (stepping one cycle must not mix a frame of audio
-//! or pet the watchdog), so `save_state()` bytes and the drained audio
-//! legitimately differ between the paths. The suite still measures both
-//! diffs and prints them per machine, so a change in the scaffolding shows
-//! up as a changed count; but only a program-counter divergence or a
-//! nondeterministic control fails the run.
+//! clearing NMI edges, servicing pending sound-CPU resets. On most boards
+//! those live in `run_frame` (stepping one cycle must not mix a frame of
+//! audio or pet the watchdog), so `save_state()` bytes and the drained audio
+//! legitimately differ between the paths. The Atari System 1 games instead do
+//! that work on the cycle that ends the frame, on both paths, and report zero
+//! of either: the MCP server's breakpoints depend on it. The suite still
+//! measures both diffs and prints them per machine, so a change in the
+//! scaffolding shows up as a changed count; but only a program-counter
+//! divergence or a nondeterministic control fails the run.
 //!
 //! A control mismatch (the two `run_frame` runs disagree) means the machine
 //! is nondeterministic over this window, which fails loudly: re-running

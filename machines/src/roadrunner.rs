@@ -588,7 +588,23 @@ impl RoadRunnerSystem {
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
         atari_system1::tick(cpu, &mut bus);
-        AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound)
+        let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
+        if self.board.at_frame_start() {
+            self.end_frame();
+        }
+        mask
+    }
+
+    /// The work that closes a frame: the watchdog counts the VBLANK and may
+    /// reset the machine, and the frame's audio is flushed. Shared by
+    /// `run_frame` and `step_cycle`, so a frame the debugger steps through
+    /// ends exactly as one run whole, at the same cycle.
+    fn end_frame(&mut self) {
+        // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
+        if self.board.advance_watchdog() {
+            MachineCore::reset(self);
+        }
+        self.board.end_frame_audio();
     }
 
     /// Read the CPU-facing bus, side effects and all. Distinct from the
@@ -797,14 +813,7 @@ impl MachineCore for RoadRunnerSystem {
             let (cpu, mut bus) = self.split();
             atari_system1::run_frame(cpu, &mut bus);
         }
-
-        // Watchdog: System 1 reboots after 8 VBLANKs without a strobe to
-        // 0x880001.
-        if self.board.advance_watchdog() {
-            self.reset();
-        }
-
-        self.board.end_frame_audio();
+        self.end_frame();
     }
 
     fn reset(&mut self) {

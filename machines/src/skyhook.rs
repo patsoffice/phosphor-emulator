@@ -455,7 +455,23 @@ impl SkyhookSystem {
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
         atari_system1::tick(cpu, &mut bus);
-        AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound)
+        let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
+        if self.board.at_frame_start() {
+            self.end_frame();
+        }
+        mask
+    }
+
+    /// The work that closes a frame: the watchdog counts the VBLANK and may
+    /// reset the machine, and the frame's audio is flushed. Shared by
+    /// `run_frame` and `step_cycle`, so a frame the debugger steps through
+    /// ends exactly as one run whole, at the same cycle.
+    fn end_frame(&mut self) {
+        // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
+        if self.board.advance_watchdog() {
+            MachineCore::reset(self);
+        }
+        self.board.end_frame_audio();
     }
 
     /// Read the CPU-facing bus, side effects and all. Distinct from the
@@ -467,12 +483,6 @@ impl SkyhookSystem {
     /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
     pub fn bus_write(&mut self, master: BusMaster, addr: u32, data: u16) {
         self.split().1.write(master, addr, data);
-    }
-
-    fn update_trackball(&mut self) {
-        for counter in &mut self.trackball {
-            counter.update();
-        }
     }
 }
 
@@ -497,6 +507,16 @@ impl AtariSystem1Bus for SkyhookBus<'_> {
     #[inline]
     fn board(&mut self) -> &mut AtariSystem1Board {
         self.board
+    }
+
+    /// Fold this frame's trackball input into the counters the game samples.
+    /// Here rather than in `run_frame` so the debugger's tick path folds it
+    /// too; there it never happened, and a game stepped by the debugger saw
+    /// the ball stand still.
+    fn begin_frame(&mut self) {
+        for counter in self.trackball.iter_mut() {
+            counter.update();
+        }
     }
 }
 
@@ -593,21 +613,12 @@ impl MachineCore for SkyhookSystem {
     crate::machine_core_metadata!("skyhook", atari_system1::TIMING, atari_system1::clock_tree);
 
     fn run_frame(&mut self) {
-        // Fold this frame's trackball input into the counters the game samples.
-        self.update_trackball();
-
+        // The trackball fold happens at scanline 0, in `SkyhookBus::begin_frame`.
         {
             let (cpu, mut bus) = self.split();
             atari_system1::run_frame(cpu, &mut bus);
         }
-
-        // Watchdog: System 1 reboots after 8 VBLANKs without a strobe to
-        // 0x880001. The game kicks it every frame; if it stops, reset.
-        if self.board.advance_watchdog() {
-            self.reset();
-        }
-
-        self.board.end_frame_audio();
+        self.end_frame();
     }
 
     fn reset(&mut self) {
@@ -929,7 +940,7 @@ mod tests {
             id: CTRL_P1_TRACK_Y,
             delta: 3.0,
         });
-        sys.update_trackball();
+        sys.split().1.begin_frame();
         assert_eq!(
             sys.trackball.each_ref().map(|c| c.counter()),
             [246, 3, 0, 0]
@@ -945,6 +956,72 @@ mod tests {
         // P2 ports are independent and idle at zero.
         assert_eq!(sys.split().1.trackball_read(0xF2_0004), 0);
         assert_eq!(sys.split().1.trackball_read(0xF2_0006), 0);
+    }
+
+    /// A frame stepped one cycle at a time folds trackball motion exactly as
+    /// a frame run whole does, at the frame's first cycle. The fold used to
+    /// live in `run_frame`, so the debugger's path never made it and a
+    /// stepped game saw the ball stand still.
+    #[test]
+    fn the_tick_path_folds_the_trackball_like_run_frame() {
+        let roll = |sys: &mut SkyhookSystem| {
+            sys.handle_input(InputEvent::Relative {
+                id: CTRL_P1_TRACK_Y,
+                delta: 3.0,
+            });
+        };
+        let mut whole = loaded_dev_system();
+        roll(&mut whole);
+        whole.run_frame();
+
+        let mut stepped = loaded_dev_system();
+        roll(&mut stepped);
+        stepped.step_cycle();
+        assert_eq!(
+            stepped.trackball[1].counter(),
+            3,
+            "folded on the frame's first cycle"
+        );
+        for _ in 1..TIMING.cycles_per_frame() {
+            stepped.step_cycle();
+        }
+        assert_eq!(
+            stepped.trackball.each_ref().map(|c| c.counter()),
+            whole.trackball.each_ref().map(|c| c.counter())
+        );
+    }
+
+    /// Frames stepped one cycle at a time end on the same bytes as frames run
+    /// whole, across a watchdog fire: the tiny game never kicks, so the
+    /// watchdog resets the machine at the end of frame 8. The debugger's
+    /// breakpoints rest on this; a frame finished by ticks would otherwise
+    /// skip the watchdog and the audio flush and leave a machine a straight
+    /// run never reaches.
+    #[test]
+    fn a_stepped_frame_ends_exactly_like_run_frame() {
+        let mut whole = loaded_dev_system();
+        let mut stepped = loaded_dev_system();
+        MachineCore::reset(&mut whole);
+        MachineCore::reset(&mut stepped);
+        for frame in 1..=12 {
+            whole.run_frame();
+            for _ in 0..TIMING.cycles_per_frame() {
+                stepped.step_cycle();
+            }
+            assert!(
+                whole.save_state() == stepped.save_state(),
+                "frame {frame}: the stepped machine differs"
+            );
+        }
+        assert_eq!(whole.board.watchdog.fires(), 1, "the window spans a fire");
+        assert_eq!(stepped.board.watchdog.fires(), 1);
+        let (mut a, mut b) = ([0i16; 4096], [0i16; 4096]);
+        assert_eq!(
+            whole.board.fill_audio(&mut a),
+            stepped.board.fill_audio(&mut b),
+            "both paths flushed the same audio"
+        );
+        assert_eq!(a, b);
     }
 
     /// Boot the dev set on the full board: the shim BIOS vectors into the

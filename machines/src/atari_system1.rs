@@ -390,6 +390,14 @@ const VISIBLE_HEIGHT: usize = TIMING.display_height as usize; // 240
 /// entry.
 pub trait AtariSystem1Bus: Bus16 {
     fn board(&mut self) -> &mut AtariSystem1Board;
+
+    /// The cartridge's own frame-start work, before the first cycle of the
+    /// frame. Called by the drive at scanline 0, so a frame run whole and a
+    /// frame single-stepped by the debugger both do it at the same point:
+    /// work done in the wrapper's `run_frame` instead never reaches the
+    /// debugger's path.
+    #[inline]
+    fn begin_frame(&mut self) {}
 }
 
 /// One CPU cycle: board work, the 68010, then the sound board on its divider.
@@ -418,6 +426,9 @@ impl<B: AtariSystem1Bus> ScanlineDriven for Drive<'_, B> {
     }
 
     fn begin_scanline(&mut self, scanline: u64) {
+        if scanline == 0 {
+            self.bus.begin_frame();
+        }
         // This board counts its lines in a u16; the drive counts in the clock's
         // own width, and a frame is far short of either.
         self.bus.board().begin_scanline(scanline as u16);
@@ -832,6 +843,13 @@ impl AtariSystem1Board {
 
     pub fn clock(&self) -> u64 {
         self.clock
+    }
+
+    /// Whether the clock sits on a frame boundary: true right after the cycle
+    /// that ends a frame. The wrappers' `step_cycle` tests this to end a
+    /// frame the debugger steps through exactly where `run_frame` ends one.
+    pub fn at_frame_start(&self) -> bool {
+        self.clock.is_multiple_of(TIMING.cycles_per_frame())
     }
 
     /// Sound board state (held_reset, cycles, command_pending, response_pending).
