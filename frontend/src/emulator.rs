@@ -195,15 +195,32 @@ impl input::DeviceState for SdlDevices<'_> {
 /// a mouse does not renumber the rest (unlike pads, whose slots follow
 /// connection order), so a P2 bound to the second mouse keeps it across a
 /// reconnect of the first.
+///
+/// Ids that name no physical mouse get no slot and never take one: SDL's
+/// global id (0), which it stamps on the motion it synthesizes when the
+/// pointer enters the window and on all motion outside relative mode, and the
+/// touch and pen ids it uses for emulated mouse events. Letting the
+/// synthetic enter event claim slot 1 pushed the real mouse to slot 2, so it
+/// drove player 2 instead of player 1. Such an event still drives any-mouse
+/// bindings.
 fn event_mouse_slot(event: &Event, known: &mut Vec<u32>) -> Option<u8> {
+    /// SDL's `SDL_GLOBAL_MOUSE_ID`, private to SDL (`SDL_mouse_c.h`).
+    const GLOBAL_MOUSE_ID: u32 = 0;
     let which = match event {
         Event::MouseMotion { which, .. }
         | Event::MouseButtonDown { which, .. }
         | Event::MouseButtonUp { which, .. } => *which,
         _ => return None,
     };
+    if which == GLOBAL_MOUSE_ID
+        || which == sdl3::sys::touch::SDL_TOUCH_MOUSEID.0
+        || which == sdl3::sys::pen::SDL_PEN_MOUSEID.0
+    {
+        return None;
+    }
     let pos = known.iter().position(|&id| id == which).unwrap_or_else(|| {
         known.push(which);
+        log::debug!("new mouse id {which} assigned to slot {}", known.len());
         known.len() - 1
     });
     u8::try_from(pos + 1).ok()
@@ -1955,6 +1972,43 @@ fn overlay_stats_with_movie(stats: Option<String>, movie: Option<&str>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn motion_from(which: u32) -> Event {
+        Event::MouseMotion {
+            timestamp: 0,
+            window_id: 0,
+            which,
+            mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
+            x: 0.0,
+            y: 0.0,
+            xrel: 1.0,
+            yrel: 0.0,
+        }
+    }
+
+    #[test]
+    fn mouse_slots_follow_first_seen_order() {
+        let mut known = Vec::new();
+        assert_eq!(event_mouse_slot(&motion_from(7), &mut known), Some(1));
+        assert_eq!(event_mouse_slot(&motion_from(9), &mut known), Some(2));
+        assert_eq!(event_mouse_slot(&motion_from(7), &mut known), Some(1));
+    }
+
+    #[test]
+    fn synthetic_mouse_ids_take_no_slot() {
+        // Regression pin: on Wayland the window-enter motion arrives as SDL's
+        // global id 0 before the seat pointer's real id, and used to claim
+        // slot 1, so the only real mouse drove player 2.
+        let mut known = Vec::new();
+        for id in [
+            0,
+            sdl3::sys::touch::SDL_TOUCH_MOUSEID.0,
+            sdl3::sys::pen::SDL_PEN_MOUSEID.0,
+        ] {
+            assert_eq!(event_mouse_slot(&motion_from(id), &mut known), None);
+        }
+        assert_eq!(event_mouse_slot(&motion_from(7), &mut known), Some(1));
+    }
 
     #[test]
     fn square_pixels_when_no_hint() {

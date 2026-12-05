@@ -437,7 +437,10 @@ pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
         player: Some(2),
         default_bindings: crate::input_defaults::P2_DOWN,
     },
-    // Trackballs: P1 drives the mouse; P2 is rebindable (no mouse default).
+    // Trackballs: P1 drives the first mouse, P2 the second. P2 stays unbound
+    // while only one mouse is present, since no event ever carries its slot.
+    // (Before per-mouse slots, P2 deliberately had no mouse default so one
+    // mouse would not drive both players.)
     InputControl {
         id: CTRL_P1_TRACK_X,
         stable_name: "p1_trackball_x",
@@ -466,7 +469,7 @@ pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
             axis: AnalogAxisKind::X,
         },
         player: Some(2),
-        default_bindings: &[],
+        default_bindings: &[DefaultBinding::Mouse(MouseControl::AxisX)],
     },
     InputControl {
         id: CTRL_P2_TRACK_Y,
@@ -476,7 +479,7 @@ pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
             axis: AnalogAxisKind::Y,
         },
         player: Some(2),
-        default_bindings: &[],
+        default_bindings: &[DefaultBinding::Mouse(MouseControl::AxisY)],
     },
 ];
 
