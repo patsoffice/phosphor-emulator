@@ -1178,7 +1178,13 @@ pub fn run(
                     commands.submit(crate::session::SessionCommand::CaptureFrame);
                 }
 
-                // Controller hotplug
+                // Controller hotplug. SDL also sends this for every pad that
+                // was already connected when the gamepad subsystem started,
+                // which the startup scan above has opened; adding those again
+                // would list each pad twice, and a pad plugged in later would
+                // then land in slot 3 while the first pad's duplicate drove P2.
+                Event::GamepadAdded { which, .. }
+                    if controllers.iter().any(|c| c.id() == Ok(which)) => {}
                 Event::GamepadAdded { which, .. } => {
                     if let Ok(gc) = gamepad_subsystem.open(which) {
                         log::info!(
