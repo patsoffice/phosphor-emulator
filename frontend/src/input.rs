@@ -359,6 +359,7 @@ impl BindingSet {
 
     /// Build a binding set from a machine's typed controls' default bindings.
     pub fn from_controls(controls: &[InputControl]) -> Self {
+        let mouse_slots = mouse_axes_need_slots(controls);
         let mut set = BindingSet::new();
         for control in controls {
             // Action controls draw their physical defaults from the shared role
@@ -372,10 +373,14 @@ impl BindingSet {
                 let physical = match *binding {
                     DefaultBinding::Key(key) => PhysicalInput::Key(key_to_scancode(key)),
                     DefaultBinding::Pad(pad) => pad_to_physical(pad),
-                    // A mouse axis defaults to its player's mouse (P1 takes
-                    // the first, P2 the second, unbound while it is absent);
-                    // buttons stay any-mouse.
-                    DefaultBinding::Mouse(mouse) => mouse_to_physical(mouse, control.player),
+                    // Where two players each have a mouse axis, an axis
+                    // defaults to its player's mouse (P1 takes the first, P2
+                    // the second, unbound while it is absent). Otherwise it
+                    // takes any mouse, so a laptop's trackpad and mouse both
+                    // drive a one-trackball game. Buttons stay any-mouse.
+                    DefaultBinding::Mouse(mouse) => {
+                        mouse_to_physical(mouse, control.player.filter(|_| mouse_slots))
+                    }
                 };
                 set.bindings
                     .push(make_binding(physical, control.id, control.player));
@@ -820,6 +825,27 @@ fn pad_to_physical(pad: PadControl) -> PhysicalInput {
             },
         ),
     }
+}
+
+/// Whether default mouse axes should be tied to their player's mouse slot:
+/// only when mouse axes are defaulted for more than one player. Tying a
+/// one-player game's axis to slot 1 would leave every pointing device but
+/// the first to move unable to drive it.
+fn mouse_axes_need_slots(controls: &[InputControl]) -> bool {
+    let mut players = controls
+        .iter()
+        .filter(|c| {
+            c.default_bindings.iter().any(|b| {
+                matches!(
+                    b,
+                    DefaultBinding::Mouse(MouseControl::AxisX | MouseControl::AxisY)
+                )
+            })
+        })
+        .filter_map(|c| c.player);
+    players
+        .next()
+        .is_some_and(|first| players.any(|other| other != first))
 }
 
 fn mouse_to_physical(mouse: MouseControl, slot: Option<u8>) -> PhysicalInput {
@@ -1823,6 +1849,61 @@ mod tests {
                 "{name}: expected one event, got {events:?}"
             );
             assert_eq!(events[0].1, expected, "{name} resynced to the wrong state");
+        }
+    }
+
+    /// The default mouse-axis bindings `machine` builds, as
+    /// (control stable name, slot) pairs.
+    fn default_mouse_axis_slots(machine: &str) -> Vec<(&'static str, Option<u8>)> {
+        let entry = phosphor_machines::registry::find(machine).expect("machine is registered");
+        let set = BindingSet::from_controls(entry.controls);
+        set.all()
+            .filter_map(|b| match b.physical {
+                PhysicalInput::MouseAxis(_, slot) => Some((
+                    entry
+                        .controls
+                        .iter()
+                        .find(|c| c.id == b.target)
+                        .unwrap()
+                        .stable_name,
+                    slot,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_player_trackballs_default_to_their_players_mouse() {
+        for machine in ["marblemadness", "skyhook"] {
+            let slots = default_mouse_axis_slots(machine);
+            assert!(!slots.is_empty(), "{machine} has mouse-axis defaults");
+            for (name, slot) in slots {
+                let want = if name.starts_with("p1_") { 1 } else { 2 };
+                assert_eq!(slot, Some(want), "{machine} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_player_trackballs_take_any_mouse() {
+        // Regression pin: tying these to slot 1 left a laptop's second
+        // pointing device unable to drive the game wherever SDL reports each
+        // device separately (X11, Windows, macOS).
+        for machine in ["missilecommand", "tempest"] {
+            let slots = default_mouse_axis_slots(machine);
+            assert!(!slots.is_empty(), "{machine} has mouse-axis defaults");
+            for (name, slot) in slots {
+                assert_eq!(slot, None, "{machine} {name}");
+            }
+            let entry = phosphor_machines::registry::find(machine).unwrap();
+            let set = BindingSet::from_controls(entry.controls);
+            assert!(
+                set.mouse_axis_targets(MouseAxis::X, Some(2))
+                    .next()
+                    .is_some(),
+                "{machine}: a second mouse drives the axis"
+            );
         }
     }
 
