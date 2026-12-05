@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use phosphor_core::core::machine::Orientation;
-use sdl2::video::{GLContext, GLProfile, Window};
 use sdl3::mouse::MouseUtil;
+use sdl3::video::{GLContext, GLProfile, Window};
 
 pub struct Video {
     window: Window,
@@ -61,7 +61,7 @@ impl Video {
     /// aspect correction.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        sdl_video: &sdl2::VideoSubsystem,
+        sdl_video: &sdl3::VideoSubsystem,
         title: &str,
         native_width: u32,
         native_height: u32,
@@ -90,8 +90,10 @@ impl Video {
         // Desktop fullscreen: borderless at the display's native resolution. The
         // presentation letterbox (egui central panel + fit_aspect) fills it at
         // the correct aspect with black bars, so no window-size math is needed.
+        // SDL3's fullscreen flag is this mode (borderless); exclusive modes
+        // are a separate API the frontend does not use.
         if fullscreen {
-            builder.fullscreen_desktop();
+            builder.fullscreen();
         }
         let window = builder.build().expect("Failed to create window");
 
@@ -99,10 +101,18 @@ impl Video {
             .gl_create_context()
             .expect("Failed to create GL context");
 
-        gl::load_with(|name| sdl_video.gl_get_proc_address(name) as *const _);
+        gl::load_with(|name| {
+            sdl_video
+                .gl_get_proc_address(name)
+                .map(|f| f as *const _)
+                .unwrap_or(std::ptr::null())
+        });
         let gl = unsafe {
             Arc::new(egui_glow::glow::Context::from_loader_function(|name| {
-                sdl_video.gl_get_proc_address(name) as *const _
+                sdl_video
+                    .gl_get_proc_address(name)
+                    .map(|f| f as *const _)
+                    .unwrap_or(std::ptr::null())
             }))
         };
         let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
@@ -533,9 +543,8 @@ impl Video {
     /// puts the extra columns somewhere the user cannot reach, which is worse
     /// than letting the panel's own scrollbars handle the overflow.
     pub fn display_width(&self) -> Option<u32> {
-        let subsystem = self.window.subsystem();
-        let index = self.window.display_index().ok()?;
-        let bounds = subsystem.display_usable_bounds(index).ok()?;
+        let display = self.window.get_display().ok()?;
+        let bounds = display.get_usable_bounds().ok()?;
         Some(bounds.width())
     }
 
