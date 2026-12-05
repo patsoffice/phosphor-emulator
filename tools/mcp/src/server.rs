@@ -1,0 +1,424 @@
+//! The MCP surface: tool schemas, argument checks, and the hop to the
+//! session thread.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use base64::Engine as _;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+
+use crate::args::Num;
+use crate::engine::{self, Boot, Out, ToolResult, WatchKind};
+use crate::worker::{Slot, Worker};
+
+const INSTRUCTIONS: &str = "\
+Drive and debug one emulated machine. Start with open {machine, rom_path, elf}, using \
+absolute paths (a relative path resolves against the server's working directory, which \
+the client chooses); after rebuilding the ROM zip, call reload. The machine always \
+rests on a frame boundary; \
+frame N means after N frames have run. Numbers: a JSON number is decimal, a string \
+must start with 0x or $ and is hex, and a bare digit string such as \"880001\" is \
+refused as ambiguous. Default cpu is 0. Inputs and memory writes you send are logged \
+against the frame they arrive on, and run_to_frame rebuilds the machine and replays that log: it is \
+the way back in time. trace never moves the machine.";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenArgs {
+    /// Registered machine name, e.g. "skyhook".
+    pub machine: String,
+    /// Absolute path to the ROM set: a zip or a directory. Omit it to build
+    /// the machine with no ROMs (blank memory, for exploring the board).
+    pub rom_path: Option<String>,
+    /// Absolute paths to ELF files for the loaded code. When one is newer
+    /// than the ROM zip, status warns that the zip may be stale.
+    #[serde(default)]
+    pub elf: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunFramesArgs {
+    /// Frames to run.
+    pub n: u64,
+    /// Stop at the end of the frame in which the board's watchdog resets the
+    /// machine, and report where the CPUs were since the last kick.
+    #[serde(default)]
+    pub stop_on_watchdog: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunToFrameArgs {
+    /// Frame to stop at, counted from a cold boot.
+    pub n: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CpuArgs {
+    /// CPU index (see status). Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DisassembleArgs {
+    /// CPU index. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Start address. Default: the CPU's PC.
+    pub addr: Option<Num>,
+    /// Instructions to show. Default 16, at most 256.
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadMemoryArgs {
+    /// CPU whose address space to read. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Start address.
+    pub addr: Num,
+    /// Bytes to read. Default 64, at most 4096 per call.
+    pub len: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WriteMemoryArgs {
+    /// CPU whose address space to write. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Start address.
+    pub addr: Num,
+    /// Bytes to write, in order.
+    pub bytes: Vec<Num>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TraceArgs {
+    /// CPU to trace. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Instructions to return. Default 200, at most 2000.
+    pub count: Option<usize>,
+    /// Instructions to run, unreported, before the first one returned.
+    #[serde(default)]
+    pub skip: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WatchArgs {
+    /// CPU whose address space to watch. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// First address.
+    pub addr: Num,
+    /// Bytes covered from addr. Default 1. A word register at an even
+    /// address needs len 2 to see byte accesses to both halves.
+    pub len: Option<u32>,
+    /// "read", "write" or "rw". Default "write".
+    pub kind: Option<String>,
+    /// Fire only when the value equals this (with mask: when value & mask
+    /// equals it).
+    pub equals: Option<Num>,
+    /// Bit mask applied before comparing with equals.
+    pub mask: Option<Num>,
+    /// Fire only when the value differs from the last one seen.
+    #[serde(default)]
+    pub changed: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnwatchArgs {
+    /// Watch id from watch or status. Omit to remove every watch.
+    pub id: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InputArgs {
+    /// Control's stable name (status lists them), e.g. "coin", "p1_start".
+    pub name: String,
+    /// true to press, false to release.
+    pub pressed: bool,
+    /// If set, log the opposite edge this many frames later (a timed press).
+    pub frames: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrackballArgs {
+    /// Relative control's stable name, e.g. "p1_trackball_x".
+    pub axis: String,
+    /// Motion per frame, in device units; the sign is the direction.
+    pub delta: f32,
+    /// Frames to apply the delta on, starting now. Default 1.
+    pub frames: Option<u64>,
+}
+
+/// The MCP server.
+#[derive(Clone)]
+pub struct PhosphorServer {
+    worker: Arc<Worker>,
+    tool_router: ToolRouter<Self>,
+}
+
+/// Sets the cancel flag if the call is dropped or canceled before its reply
+/// arrives, so the session thread stops at the next frame.
+struct CancelGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn to_result(r: ToolResult) -> CallToolResult {
+    match r {
+        Ok(outs) => CallToolResult::success(
+            outs.into_iter()
+                .map(|o| match o {
+                    Out::Text(t) => ContentBlock::text(t),
+                    Out::Png(bytes) => ContentBlock::image(
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "image/png",
+                    ),
+                })
+                .collect(),
+        ),
+        Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+    }
+}
+
+impl PhosphorServer {
+    pub fn new(worker: Worker) -> Self {
+        Self {
+            worker: Arc::new(worker),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    async fn call(
+        &self,
+        job: impl FnOnce(&mut Slot) -> ToolResult + Send + 'static,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(to_result(self.worker.call(job).await))
+    }
+
+    /// A call that runs frames: a client cancel stops it at the next frame.
+    async fn call_cancelable(
+        &self,
+        ct: CancellationToken,
+        job: impl FnOnce(&mut Slot) -> ToolResult + Send + 'static,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut guard = CancelGuard {
+            flag: self.worker.cancel_flag(),
+            armed: true,
+        };
+        let fut = self.worker.call(job);
+        tokio::pin!(fut);
+        let r = tokio::select! {
+            r = &mut fut => r,
+            () = ct.cancelled() => {
+                guard.flag.store(true, Ordering::SeqCst);
+                fut.await
+            }
+        };
+        guard.armed = false;
+        Ok(to_result(r))
+    }
+}
+
+#[tool_router]
+impl PhosphorServer {
+    #[tool(
+        description = "Machine, ROM path, frame, CPUs (index, name, PC, whether started), input names, watchdog support, ELF files, replay log and watches."
+    )]
+    async fn status(&self) -> Result<CallToolResult, ErrorData> {
+        self.call(|s| s.engine()?.status()).await
+    }
+
+    #[tool(
+        description = "Boot a machine: the registered name, an absolute ROM zip or directory path (omit for no ROMs), and optional absolute ELF paths for the loaded code. Replaces any open machine and clears the replay log and watches. Returns status."
+    )]
+    async fn open(&self, Parameters(a): Parameters<OpenArgs>) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let boot = match a.rom_path {
+                Some(rom_path) => Boot::Rom {
+                    machine: a.machine,
+                    rom_path,
+                },
+                None => Boot::Bare { machine: a.machine },
+            };
+            s.open(boot, a.elf.into_iter().map(PathBuf::from).collect())?
+                .status()
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fresh cold boot from the same ROM path (picks up a rebuilt zip). Clears the replay log; watches stay armed."
+    )]
+    async fn reload(&self) -> Result<CallToolResult, ErrorData> {
+        self.call(|s| s.engine()?.reload()).await
+    }
+
+    #[tool(
+        description = "Run n frames. Reports watchpoint hits (at most 500) and, if the watchdog fires, the fire frame, the last kick and per-frame PCs between them. stop_on_watchdog stops at the fire."
+    )]
+    async fn run_frames(
+        &self,
+        Parameters(a): Parameters<RunFramesArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| s.engine()?.run_frames(a.n, a.stop_on_watchdog))
+            .await
+    }
+
+    #[tool(
+        description = "Rebuild the machine from a cold boot and replay the logged inputs and memory pokes up to frame n. This is how to go back: e.g. to a few frames before a watchdog fire, then trace."
+    )]
+    async fn run_to_frame(
+        &self,
+        Parameters(a): Parameters<RunToFrameArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| s.engine()?.run_to_frame(a.n))
+            .await
+    }
+
+    #[tool(description = "PC, the instruction there, and every register of one CPU.")]
+    async fn cpu_state(
+        &self,
+        Parameters(a): Parameters<CpuArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.cpu_state(a.cpu)).await
+    }
+
+    #[tool(description = "Disassemble from addr (default PC). The line at the PC is marked >.")]
+    async fn disassemble(
+        &self,
+        Parameters(a): Parameters<DisassembleArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let addr = a.addr.as_ref().map(|n| n.addr("addr")).transpose()?;
+            s.engine()?.disassemble(a.cpu, addr, a.count.unwrap_or(16))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Hexdump of memory as the CPU sees it, without side effects. Unmapped and I/O bytes show as --. At most 4096 bytes per call."
+    )]
+    async fn read_memory(
+        &self,
+        Parameters(a): Parameters<ReadMemoryArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let addr = a.addr.addr("addr")?;
+            s.engine()?.read_memory(a.cpu, addr, a.len.unwrap_or(64))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Poke bytes into memory as a debugger write (ROM included), then read them back; I/O ignores it. Logged for replay like an input, so run_to_frame repeats it, and like an input it drops anything logged for later frames."
+    )]
+    async fn write_memory(
+        &self,
+        Parameters(a): Parameters<WriteMemoryArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let addr = a.addr.addr("addr")?;
+            let bytes = a
+                .bytes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b.byte(&format!("bytes[{i}]")))
+                .collect::<Result<Vec<u8>, String>>()?;
+            s.engine()?.write_memory(a.cpu, addr, &bytes)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Instruction trace of one CPU from the current frame boundary: frame, cycle within the frame, PC, instruction, with watchpoint hits interleaved. Runs on a copy: the machine is restored afterwards. Use skip to see further into the frame. At most 2000 lines."
+    )]
+    async fn trace(
+        &self,
+        Parameters(a): Parameters<TraceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.trace(a.cpu, a.count.unwrap_or(200), a.skip))
+            .await
+    }
+
+    #[tool(
+        description = "Arm a watchpoint over len bytes from addr on one CPU. Hits are reported by run_frames and trace. Returns the active set."
+    )]
+    async fn watch(
+        &self,
+        Parameters(a): Parameters<WatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let addr = a.addr.addr("addr")?;
+            let kind = WatchKind::parse(a.kind.as_deref().unwrap_or("write"))?;
+            let cond = engine::condition(a.equals.as_ref(), a.mask.as_ref(), a.changed)?;
+            s.engine()?
+                .watch(a.cpu, addr, a.len.unwrap_or(1), kind, cond)
+        })
+        .await
+    }
+
+    #[tool(description = "Remove a watch by id, or every watch when id is omitted.")]
+    async fn unwatch(
+        &self,
+        Parameters(a): Parameters<UnwatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.unwatch(a.id)).await
+    }
+
+    #[tool(
+        description = "Press or release a control now, logged for replay. With frames, the opposite edge is logged that many frames later. Inputs logged after the current frame are dropped: the timeline branches."
+    )]
+    async fn input(
+        &self,
+        Parameters(a): Parameters<InputArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.input(&a.name, a.pressed, a.frames))
+            .await
+    }
+
+    #[tool(
+        description = "Feed a relative trackball or spinner delta, once per frame for frames frames starting now, logged for replay."
+    )]
+    async fn trackball(
+        &self,
+        Parameters(a): Parameters<TrackballArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            s.engine()?
+                .trackball(&a.axis, a.delta, a.frames.unwrap_or(1))
+        })
+        .await
+    }
+
+    #[tool(description = "The current frame as a PNG image, oriented as the cabinet shows it.")]
+    async fn screenshot(&self) -> Result<CallToolResult, ErrorData> {
+        self.call(|s| s.engine()?.screenshot()).await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for PhosphorServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(INSTRUCTIONS)
+    }
+}

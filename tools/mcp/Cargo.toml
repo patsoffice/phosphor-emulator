@@ -3,6 +3,10 @@ name = "phosphor-mcp"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "phosphor-mcp"
+path = "src/main.rs"
+
 [lib]
 name = "phosphor_mcp"
 path = "src/lib.rs"
@@ -11,8 +15,20 @@ path = "src/lib.rs"
 phosphor-core = { path = "../../core" }
 phosphor-machines = { path = "../../machines" }
 phosphor-script = { path = "../script" }
+# tokio, rmcp and their tree stay in this crate: nothing in core, machines,
+# harness or the frontend gains them.
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "macros",
+    "transport-io",
+] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "sync"] }
+tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
 schemars = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+env_logger.workspace = true
 log.workspace = true
 
 [dev-dependencies]
