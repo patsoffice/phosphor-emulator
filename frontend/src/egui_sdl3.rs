@@ -1,14 +1,18 @@
-//! SDL2 event translation for egui, vendored for the `egui_glow` migration.
+//! SDL3 event translation for egui, vendored for the `egui_glow` migration.
 //!
 //! Lifted near-verbatim from `egui_sdl2_gl` 0.33.2 (`src/lib.rs`), which is
 //! MIT licensed; the painter half of that crate is gone, this event half
-//! stays. Two bugs are fixed while lifting:
+//! stays. Ported to the sdl3 crate with the renames below (`SizeChanged` is
+//! `PixelSizeChanged`, digits are `_0` through `_9`, mouse deltas arrive as
+//! `f32`); the two local fixes carry over unchanged:
 //!
 //! - Upstream DPI scaling is a no-op: it computes
 //!   `dpi_scale * (1.0 / dpi_scale)`, which is always 1.0, so
 //!   [`DpiScaling::Default`] never scaled anything (upstream issue 51).
-//!   `Default` now means the display DPI over the 96 points-per-inch
-//!   baseline, and [`DpiScaling::Custom`] multiplies on top of that.
+//!   `Default` now means the display scale factor: display DPI over the
+//!   96 points-per-inch baseline on SDL2, display content scale on SDL3
+//!   (which no longer reports DPI). [`DpiScaling::Custom`] multiplies on
+//!   top of that.
 //! - Upstream never handles focus: SDL `FocusGained`/`FocusLost` now set
 //!   `RawInput.focused` and push `Event::WindowFocused`, so egui knows when
 //!   the window loses the keyboard.
@@ -18,7 +22,7 @@
 //! `cursor_icon` is identical to what 0.36 expects.
 
 use egui::{Modifiers, MouseWheelUnit, Pos2, RawInput, ViewportId, pos2, vec2};
-use sdl2::{
+use sdl3::{
     event::WindowEvent,
     keyboard::{Keycode, Mod},
     mouse::{Cursor, MouseButton, SystemCursor},
@@ -48,7 +52,7 @@ impl Default for FusedCursor {
 /// `Default` is wired up.
 #[allow(dead_code)]
 pub enum DpiScaling {
-    /// Scale by the display DPI over the 96 points-per-inch baseline.
+    /// Follow the display scale factor (1.0 on a standard display).
     Default,
     /// Multiply the default scale, e.g. 0.8, 1.5, 2.0 and so forth.
     Custom(f32),
@@ -63,17 +67,18 @@ pub struct EguiStateHandler {
 }
 
 impl EguiStateHandler {
-    pub fn new(window: &sdl2::video::Window, scale: DpiScaling) -> Self {
-        let standard_dpi = 96.0;
-        let display_dpi = window
-            .subsystem()
-            .display_dpi(0)
-            .map(|(ddpi, _, _)| ddpi)
-            .unwrap_or(standard_dpi);
-        let default_scale = display_dpi / standard_dpi;
+    pub fn new(window: &sdl3::video::Window, scale: DpiScaling) -> Self {
+        // SDL3 reports a scale factor rather than a DPI figure; 1.0 is a
+        // standard display, 2.0 a 200% one. That is the points-per-point
+        // number egui wants, where the old code divided DPI by 96.
+        let display_scale = window
+            .get_display()
+            .ok()
+            .and_then(|display| display.get_content_scale().ok())
+            .unwrap_or(1.0);
         let pixels_per_point = match scale {
-            DpiScaling::Default => default_scale,
-            DpiScaling::Custom(custom) => default_scale * custom,
+            DpiScaling::Default => display_scale,
+            DpiScaling::Custom(custom) => display_scale * custom,
         };
         let mut state = Self {
             fused_cursor: FusedCursor::default(),
@@ -95,19 +100,19 @@ impl EguiStateHandler {
         state
     }
 
-    fn update_screen_rect(&mut self, window: &sdl2::video::Window) {
-        let (width, height) = window.drawable_size();
+    fn update_screen_rect(&mut self, window: &sdl3::video::Window) {
+        let (width, height) = window.size_in_pixels();
         let rect = vec2(width as f32, height as f32) / self.pixels_per_point;
         self.input.screen_rect = Some(egui::Rect::from_min_size(Pos2::new(0f32, 0f32), rect));
     }
 
-    pub fn process_input(&mut self, window: &sdl2::video::Window, event: sdl2::event::Event) {
+    pub fn process_input(&mut self, window: &sdl3::video::Window, event: sdl3::event::Event) {
         input_to_egui(window, event, self);
     }
 
     pub fn process_output(
         &mut self,
-        window: &sdl2::video::Window,
+        window: &sdl3::video::Window,
         egui_output: &egui::PlatformOutput,
     ) {
         for command in &egui_output.commands {
@@ -128,20 +133,20 @@ impl EguiStateHandler {
 }
 
 pub fn input_to_egui(
-    window: &sdl2::video::Window,
-    event: sdl2::event::Event,
+    window: &sdl3::video::Window,
+    event: sdl3::event::Event,
     state: &mut EguiStateHandler,
 ) {
-    use sdl2::event::Event::*;
+    use sdl3::event::Event::*;
 
     let pixels_per_point = state.pixels_per_point;
     if event.get_window_id() != Some(window.id()) {
         return;
     }
     match event {
-        // Handle when window Resized and SizeChanged.
+        // Handle when window Resized and PixelSizeChanged.
         Window {
-            win_event: WindowEvent::Resized(_, _) | WindowEvent::SizeChanged(_, _),
+            win_event: WindowEvent::Resized(_, _) | WindowEvent::PixelSizeChanged(_, _),
             ..
         } => {
             state.update_screen_rect(window);
@@ -200,7 +205,7 @@ pub fn input_to_egui(
         }
 
         MouseMotion { x, y, .. } => {
-            state.pointer_pos = pos2(x as f32 / pixels_per_point, y as f32 / pixels_per_point);
+            state.pointer_pos = pos2(x / pixels_per_point, y / pixels_per_point);
             state
                 .input
                 .events
@@ -302,7 +307,7 @@ pub fn input_to_egui(
         }
 
         MouseWheel { x, y, .. } => {
-            let delta = vec2(x as f32 * 8.0, y as f32 * 8.0);
+            let delta = vec2(x * 8.0, y * 8.0);
             state.input.events.push(egui::Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
                 delta,
@@ -339,16 +344,16 @@ pub fn translate_virtual_key_code(key: Keycode) -> Option<egui::Key> {
         Keycode::PageDown => egui::Key::PageDown,
         Keycode::PageUp => egui::Key::PageUp,
 
-        Keycode::Kp0 | Keycode::Num0 => egui::Key::Num0,
-        Keycode::Kp1 | Keycode::Num1 => egui::Key::Num1,
-        Keycode::Kp2 | Keycode::Num2 => egui::Key::Num2,
-        Keycode::Kp3 | Keycode::Num3 => egui::Key::Num3,
-        Keycode::Kp4 | Keycode::Num4 => egui::Key::Num4,
-        Keycode::Kp5 | Keycode::Num5 => egui::Key::Num5,
-        Keycode::Kp6 | Keycode::Num6 => egui::Key::Num6,
-        Keycode::Kp7 | Keycode::Num7 => egui::Key::Num7,
-        Keycode::Kp8 | Keycode::Num8 => egui::Key::Num8,
-        Keycode::Kp9 | Keycode::Num9 => egui::Key::Num9,
+        Keycode::Kp0 | Keycode::_0 => egui::Key::Num0,
+        Keycode::Kp1 | Keycode::_1 => egui::Key::Num1,
+        Keycode::Kp2 | Keycode::_2 => egui::Key::Num2,
+        Keycode::Kp3 | Keycode::_3 => egui::Key::Num3,
+        Keycode::Kp4 | Keycode::_4 => egui::Key::Num4,
+        Keycode::Kp5 | Keycode::_5 => egui::Key::Num5,
+        Keycode::Kp6 | Keycode::_6 => egui::Key::Num6,
+        Keycode::Kp7 | Keycode::_7 => egui::Key::Num7,
+        Keycode::Kp8 | Keycode::_8 => egui::Key::Num8,
+        Keycode::Kp9 | Keycode::_9 => egui::Key::Num9,
 
         Keycode::A => egui::Key::A,
         Keycode::B => egui::Key::B,

@@ -11,7 +11,7 @@ pub struct Video {
     _gl_ctx: GLContext,
     gl: Arc<egui_glow::glow::Context>,
     painter: egui_glow::Painter,
-    egui_state: crate::egui_sdl2::EguiStateHandler,
+    egui_state: crate::egui_sdl3::EguiStateHandler,
     egui_ctx: egui::Context,
     game_texture_id: egui::TextureId,
     /// Raw GL name of the game texture, owned here rather than by the
@@ -118,7 +118,7 @@ impl Video {
         let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
             .expect("Failed to create egui painter");
         let egui_state =
-            crate::egui_sdl2::EguiStateHandler::new(&window, crate::egui_sdl2::DpiScaling::Default);
+            crate::egui_sdl3::EguiStateHandler::new(&window, crate::egui_sdl3::DpiScaling::Default);
         let egui_ctx = egui::Context::default();
 
         // Create initial game texture (black with full alpha)
@@ -394,8 +394,8 @@ impl Video {
         self.window.gl_swap_window();
     }
 
-    /// Forward an SDL2 event to egui for input processing.
-    pub fn process_event(&mut self, event: sdl2::event::Event) {
+    /// Forward an SDL event to egui for input processing.
+    pub fn process_event(&mut self, event: sdl3::event::Event) {
         self.egui_state.process_input(&self.window, event);
     }
 
