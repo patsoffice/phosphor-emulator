@@ -1,13 +1,13 @@
 # phosphor-frontend
 
-SDL2-based display, audio, and input handling. This is the only crate with external C dependencies.
+SDL3-based display, audio, and input handling. This is the only crate with external C dependencies.
 
 ## Structure
 
 - `main.rs` - Entry point, CLI arg parsing, machine instantiation, ROM/state management
 - `emulator.rs` - Main loop, frame timing, machine dispatch, SDL event handling
-- `video.rs` - SDL2 texture rendering, egui integration, GL context setup
-- `audio.rs` - SDL2 audio callback
+- `video.rs` - SDL3 texture rendering, egui integration, GL context setup
+- `audio.rs` - SDL3 audio callback
 - `input.rs` - Physical-input binding layer: `PhysicalInput`/`InputBinding`/`BindingSet`, built from each machine's typed `InputControl` default bindings; SDL events dispatch as `InputEvent`s to `machine.handle_input()`
 - `host_keys.rs` - Rebindable *emulator* hotkeys (as opposed to game input): `HostAction`/`HostBindings` plus the `DEFAULTS` table. `DEFAULTS` is the authority for which key does what — `emulator.rs` dispatches on `HostAction`, so a comment there naming a concrete key is only a hint and goes stale silently. The function-key layout follows MAME's, deliberately, since that is what an arcade emulator user already has in their fingers; `DEFAULTS` documents each deviation and why. `HostBindings` maps one `HostChord` per action: a scancode plus shift, matched on the *exact* modifier state so bare `F5` and `Shift+F5` are separate bindings. Ctrl and Alt are not modelled, so the console toggle (Ctrl+`` ` ``) stays hardcoded in `emulator.rs` and is not rebindable. Also reports hotkeys that shadow a machine's own controls (only bare chords can, since game input ignores modifiers)
 - `movie.rs` - Input-movie capture (`--record PATH`, or Shift+F12 mid-session): `Recording`, a tee over `InputConfigurable` that forwards each call to the machine and appends it to a `phosphor-harness` `MovieRecorder`. Deliberately a wrapper rather than a hook inside `input.rs`: `dispatch` and `resync` are unchanged and unaware, so an input path cannot be recorded incompletely without also bypassing the trait. Arming resets the machine, because a movie carries no save state and replays only from power-on. `--record` arms through the same deferred path as the hotkey before the first frame and writes on quit, so both recordings start from a rebuilt-from-ROM machine and neither depends on catching a keypress. Replay is `--movie`, `disasm replay` / `disasm movie check`
@@ -29,7 +29,7 @@ ROM path resolution (directory / ZIP / loose files) lives in the shared `phospho
 
 ## Dependencies
 
-- Requires SDL2. The Nix dev shell (`nix develop`) provides it and is the source of truth for the build environment; outside Nix on macOS, `brew install sdl2`
+- Requires SDL3. The Nix dev shell (`nix develop`) provides it and is the source of truth for the build environment; outside Nix on macOS, `brew install sdl3`
 - `.cargo/config.toml` configures the Homebrew library path for aarch64-apple-darwin
 - Uses egui/GL for debug UI panels and vector display rendering
 - ROM archive (ZIP) loading is handled by `phosphor-harness`

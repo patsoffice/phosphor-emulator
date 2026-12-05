@@ -38,7 +38,7 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.clang
-            pkgs.SDL2
+            pkgs.sdl3
             pkgs.pkg-config
             pkgs.libGL
             pkgs.ast-grep # structural (AST-aware) search/replace for code mods
@@ -78,7 +78,7 @@
           ] ++ linuxPkgs;
 
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ([
-            pkgs.SDL2
+            pkgs.sdl3
             pkgs.libGL
           ] ++ linuxLibs);
 

@@ -17,14 +17,14 @@ This is purely a project for fun and experimentation as a cycle-accurate emulato
 - Rust 1.85+ and Cargo. 1.85 is the floor the 2024 edition sets. CI builds and
   tests on **1.98.1** and again on current stable, so versions in between are
   untested rather than known-good.
-- SDL2, for the frontend only (`brew install sdl2` on macOS). The core and
+- SDL3, for the frontend only (`brew install sdl3` on macOS). The core and
   machines crates have no external C dependencies, so `cargo test -p
   phosphor-core` needs nothing installed.
 
-**Optional: a Nix dev shell.** `flake.nix` pins the toolchain, SDL2, clang,
+**Optional: a Nix dev shell.** `flake.nix` pins the toolchain, SDL3, clang,
 pkg-config, libGL and the other build tools, and provides the same 1.98.1 that
 CI pins, so a clean local `clippy` and a clean CI `clippy` mean the same thing.
-It is a convenience rather than a requirement; a system Rust and SDL2 work fine.
+It is a convenience rather than a requirement; a system Rust and SDL3 work fine.
 
 ```bash
 nix develop              # enter the shell
@@ -245,11 +245,11 @@ Proc macro crate providing `#[derive(BusDebug)]`, `#[derive(DebugTrace)]`, and `
 
 ### Frontend Crate (`phosphor-frontend`)
 
-SDL2 + egui windowed frontend — external dependencies: SDL2, zip, egui:
+SDL3 + egui windowed frontend (external dependencies: SDL3, zip, egui):
 
 - **Machine-agnostic** — operates entirely through the `FrontendMachine` trait object, no hardware-specific knowledge
 - **ROM path resolution** — loads from MAME ZIP files, rompath directories, or extracted loose files
-- SDL2 window with GPU-scaled texture rendering (VSync frame timing)
+- SDL3 window with GPU-scaled texture rendering (VSync frame timing)
 - **Debug panel** (F1 or `--debug`) — egui side panel showing all CPU and device registers, step/cycle/continue controls (works on both 16-bit and 24-bit-bus machines, including the MC68000 games Food Fight and Quantum)
 - Keyboard, game controller, and mouse input bound from each machine's typed `InputConfigurable` controls; rebindable in the settings panel (Shift + F1) and persisted per machine
 - **Display panel** (Shift+`` ` ``) — brightness, focus and halation, applied live while the picture is in front of you. 1.0 is what was measured off the tube rather than the middle of a slider; see [Vector Displays](#vector-displays)
@@ -358,7 +358,7 @@ claiming a comparison must have the scenarios to back it, and nothing may be
 
 Standalone command-line utilities built on the core crates.
 
-- **`phosphor-disasm`** (`tools/disasm`) — disassembles a ROM with any per-CPU disassembler, in three modes: a raw file, a member of a `.zip`/directory ROM set, or a machine's named code region (CPU + origin auto-resolved from the disasm registry). Depends only on `phosphor-core`/`phosphor-machines` (no SDL2). See [docs/disassembler.md](docs/disassembler.md).
+- **`phosphor-disasm`** (`tools/disasm`): disassembles a ROM with any per-CPU disassembler, in three modes: a raw file, a member of a `.zip`/directory ROM set, or a machine's named code region (CPU + origin auto-resolved from the disasm registry). Depends only on `phosphor-core`/`phosphor-machines` (no SDL). See [docs/disassembler.md](docs/disassembler.md).
 - **`phosphor-script`** (`tools/script`) — Rhai scripting over a booted machine (`DebugSession`), shared by the frontend's interactive console and the headless script runner.
 - **`phosphor-bench`** (`tools/bench`) — headless throughput benchmark: boots a machine, runs a fixed number of frames with no window and no throttle, and reports per-frame cost split into emulation, render, and audio. Exists so performance changes are measurable rather than asserted.
 - **`phosphor-sound-compare`** (`tools/sound-compare`, binary `sndcmp`): drives one discrete-audio voice through a scenario and captures it, so a board's analog path can be compared against a reference or against its own previous revision. Owns `targets.toml`, the coverage catalog above, and the per-voice scenarios; `disasm audiodiff` owns the metrics.
@@ -400,7 +400,7 @@ phosphor-emulator/
 │   └── src/                     #   Shared boards (Williams, TKG-04, Namco Pac, MCR II, Gottlieb)
 │                                #   + per-game wiring (Joust, Robotron, Pac-Man, DK, Q*Bert, ...)
 ├── macros/                      # phosphor-macros — #[derive(BusDebug)], #[derive(MemoryRegion)]
-├── frontend/                    # phosphor-frontend — SDL2 + egui windowed emulator
+├── frontend/                    # phosphor-frontend: SDL3 + egui windowed emulator
 │   └── src/                     #   Main loop, video, audio, input, debug panel, overlay
 ├── cpu-validation/              # phosphor-cpu-validation — test vector generation & validation
 │   ├── src/bin/                 #   Test generators (M6809, M6800, I8035, MB88xx)
@@ -514,7 +514,7 @@ assert_eq!(bus.memory[0x10], 0x42);
  
 ### Frontend
 
-- Migrate from SDL2 to SDL3
+- Complete the frontend SDL3 port (in progress)
 
 ## License
 

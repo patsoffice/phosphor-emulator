@@ -10,7 +10,7 @@ resolver = "2"
 [workspace.dependencies]
 # Diagnostics go through the `log` facade rather than `eprintln!`, so that a
 # library crate can report without deciding where the report goes and a user
-# can widen or silence it with RUST_LOG. `log` is already in the tree via SDL2
+# can widen or silence it with RUST_LOG. `log` is already in the tree via SDL3
 # and egui, so the facade itself costs nothing new.
 #
 # `release_max_level_debug` compiles `trace!` out of release builds entirely,

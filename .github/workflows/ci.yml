@@ -52,14 +52,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install SDL2 and GL headers
+      - name: Install SDL3 and GL headers
         # phosphor-frontend is the only crate with system dependencies, but
         # `--workspace` builds it, so the whole job needs them. The flake pins
-        # the same set (SDL2, libGL, pkg-config) for local development.
+        # the same set (SDL3, libGL, pkg-config) for local development.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libsdl2-dev libgl1-mesa-dev pkg-config
+            libsdl3-dev libgl1-mesa-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@1.99.1
         # Pinned to the rustc the flake provides, so a clean local clippy run
@@ -97,11 +97,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install SDL2 and GL headers
+      - name: Install SDL3 and GL headers
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libsdl2-dev libgl1-mesa-dev pkg-config
+            libsdl3-dev libgl1-mesa-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -155,7 +155,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # No SDL2 or toolchain setup: cargo-audit reads Cargo.lock as data and
+      # No SDL3 or toolchain setup: cargo-audit reads Cargo.lock as data and
       # never builds the workspace, so the system dependencies are irrelevant.
       - uses: rustsec/audit-check@v2
         with:

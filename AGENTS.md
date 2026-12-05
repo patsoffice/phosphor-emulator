@@ -8,7 +8,7 @@ their own subtree:
 - `core/AGENTS.md` - CPU implementation rules, flag conventions, testing patterns
 - `core/src/cpu/AGENTS.md` - Per-CPU file organization and instruction workflow
 - `machines/AGENTS.md` - Machine/board implementation patterns
-- `frontend/AGENTS.md` - SDL2 frontend specifics
+- `frontend/AGENTS.md` - SDL3 frontend specifics
 
 ## Project: Phosphor Emulator
 
@@ -104,7 +104,7 @@ cargo run --release -p phosphor-bench -- --roms /path/to/roms   # Benchmark emul
 | `phosphor-macros`          | Proc macros                               | syn, quote, proc-macro2                               |
 | `phosphor-machines`        | Arcade/system board implementations       | phosphor-core, phosphor-macros, inventory             |
 | `phosphor-harness`         | Headless boot harness + ROM-path resolver | phosphor-core, phosphor-machines, zip                 |
-| `phosphor-frontend`        | SDL2 display, audio, input, debug UI      | phosphor-core, phosphor-machines, phosphor-harness, phosphor-script, sdl2, egui, gl |
+| `phosphor-frontend`        | SDL3 display, audio, input, debug UI      | phosphor-core, phosphor-machines, phosphor-harness, phosphor-script, sdl3, egui, gl |
 | `phosphor-cpu-validation`  | Test vector generation & validation       | phosphor-core, serde, serde_json, rand, flate2        |
 | `phosphor-disasm`          | Standalone ROM disassembler CLI           | phosphor-core, phosphor-machines, phosphor-harness, clap |
 | `phosphor-script`          | Rhai scripting over a booted machine      | phosphor-core, phosphor-machines, phosphor-harness, rhai |
@@ -116,7 +116,7 @@ cargo run --release -p phosphor-bench -- --roms /path/to/roms   # Benchmark emul
 
 ### Nix Dev Environment
 
-The repo ships a `flake.nix` that pins the toolchain (cargo, rustc, clang, SDL2, pkg-config, libGL, ast-grep, cargo-audit, plus Wayland on Linux) and sets `CC`/`CXX` and `LD_LIBRARY_PATH`. This is the source of truth for the build environment — prefer it over a system Rust/SDL2 install.
+The repo ships a `flake.nix` that pins the toolchain (cargo, rustc, clang, SDL3, pkg-config, libGL, ast-grep, cargo-audit, plus Wayland on Linux) and sets `CC`/`CXX` and `LD_LIBRARY_PATH`. This is the source of truth for the build environment: prefer it over a system Rust/SDL3 install.
 
 - **Enter the shell:** `nix develop`, or just `cd` into the repo if you use direnv (`.envrc` runs `use flake`; run `direnv allow` once).
 - **Run one command without entering:** `nix develop -c cargo test` (etc.).
@@ -148,9 +148,9 @@ Three surfaces, updated on different cadences. `Cargo.lock` and `flake.lock` are
 - `nix develop -c cargo audit` checks `Cargo.lock` against the RustSec advisory database. CI runs it on pushes to `main` and on the Monday cron, but not on pull requests — an advisory lands on someone else's schedule and has no business failing an unrelated PR. `unmaintained` notices are warnings and do not fail the run.
 - Most of the tree is inert for an offline emulator. The dependencies where staleness is a real risk rather than housekeeping are `zip` and `flate2`, which parse ROM archives from wherever the user got them.
 
-### SDL2 Dependency
+### SDL3 Dependency
 
-- The Nix dev shell provides SDL2. Outside Nix, `phosphor-frontend` requires it via `brew install sdl2`.
+- The Nix dev shell provides SDL3. Outside Nix, `phosphor-frontend` requires it via `brew install sdl3`.
 - `.cargo/config.toml` sets the Homebrew library path for aarch64-apple-darwin automatically
 - Core and machines crates have no external C dependencies (only Rust crates)
 
