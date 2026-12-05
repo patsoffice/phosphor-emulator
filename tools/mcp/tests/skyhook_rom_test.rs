@@ -111,3 +111,18 @@ fn the_build_elf_files_name_the_game() {
     eprintln!("{v}");
     assert!(v.contains("2 byte(s)"), "{v}");
 }
+
+/// A healthy build takes its VBLANK interrupt every frame and no fault: the
+/// exception report is the first thing to read after a crash, so it must be
+/// quiet when nothing is wrong.
+#[test]
+fn a_healthy_build_takes_interrupts_and_no_faults() {
+    let Some(mut e) = skyhook() else { return };
+    let r = text(e.run_frames(FRAMES, false));
+    eprintln!("{r}");
+    assert!(
+        r.contains("exceptions: 0 fault(s), 0 trap(s), 0 halt(s)"),
+        "{r}"
+    );
+    assert!(!r.contains(", 0 interrupt(s)"), "VBLANK is taken: {r}");
+}

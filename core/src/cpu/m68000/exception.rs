@@ -11,11 +11,127 @@
 //! Exception processing times follow M68000UM table 8-14 (approximate, like
 //! all timing in this core).
 
+use std::collections::VecDeque;
+
 use super::M68000;
 use super::addressing::{Abort, AccessResult, AddressError};
 use super::flags::SrFlag;
+use crate::core::debug::{DebugException, ExceptionKind};
 use crate::core::{Bus16, BusMaster, bus::InterruptState};
 use crate::cpu::flags::detect_rising_edge;
+
+/// One exception, as recorded for debuggers.
+///
+/// A record is staged when an entry starts ([`M68000::exception`],
+/// [`M68000::address_error_body`]) and committed to the [`ExceptionLog`] when
+/// the body that took it completes, because a body that suspends runs again
+/// and stages the same record each time. Nothing here feeds back into
+/// execution: the record observes, and costs no clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExceptionRecord {
+    pub(crate) vector: u8,
+    /// The instruction executing when it was taken.
+    pub(crate) pc: u32,
+    /// The PC the frame saves.
+    pub(crate) frame_pc: u32,
+    /// The SR before entry.
+    pub(crate) sr: u16,
+    /// The handler read from the vector.
+    pub(crate) handler: u32,
+    /// For an address error: the address accessed, and whether it was a write.
+    pub(crate) access: Option<(u32, bool)>,
+    /// The entry itself faulted and the CPU halted.
+    pub(crate) halted: bool,
+}
+
+impl ExceptionRecord {
+    fn to_debug(self, seq: u64) -> DebugException {
+        let (kind, label) = if self.halted {
+            (
+                ExceptionKind::Halt,
+                "double fault: an address error while entering the address-error handler \
+                 halted the CPU"
+                    .to_string(),
+            )
+        } else {
+            classify(self.vector)
+        };
+        DebugException {
+            seq,
+            kind,
+            vector: self.vector,
+            label,
+            // An interrupt is taken between instructions: the one about to run
+            // is the one the frame saves.
+            pc: if kind == ExceptionKind::Interrupt {
+                self.frame_pc
+            } else {
+                self.pc
+            },
+            frame_pc: self.frame_pc,
+            sr: self.sr,
+            handler: if self.halted { 0 } else { self.handler },
+            access: self.access,
+        }
+    }
+}
+
+/// How many exceptions the log keeps.
+const EXCEPTION_LOG_LEN: usize = 32;
+
+/// The exceptions a CPU has taken: a count of all of them and the most recent
+/// [`EXCEPTION_LOG_LEN`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExceptionLog {
+    count: u64,
+    recent: VecDeque<(u64, ExceptionRecord)>,
+}
+
+impl ExceptionLog {
+    fn push(&mut self, record: ExceptionRecord) {
+        self.count += 1;
+        if self.recent.len() == EXCEPTION_LOG_LEN {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.count, record));
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) fn recent(&self) -> Vec<DebugException> {
+        self.recent
+            .iter()
+            .map(|&(seq, record)| record.to_debug(seq))
+            .collect()
+    }
+}
+
+/// What a 68000 vector is, by the vector table's assignments.
+fn classify(vector: u8) -> (ExceptionKind, String) {
+    use ExceptionKind::{Fault, Interrupt, Trap};
+    let fixed = |kind, label: &str| (kind, label.to_string());
+    match vector {
+        2 => fixed(Fault, "bus error"),
+        3 => fixed(Fault, "address error"),
+        4 => fixed(Fault, "illegal instruction"),
+        5 => fixed(Fault, "zero divide"),
+        6 => fixed(Fault, "CHK out of bounds"),
+        7 => fixed(Fault, "TRAPV overflow"),
+        8 => fixed(Fault, "privilege violation"),
+        9 => fixed(Trap, "trace"),
+        10 => fixed(Fault, "line-A opcode"),
+        11 => fixed(Fault, "line-F opcode"),
+        14 => fixed(Fault, "format error"),
+        15 => fixed(Fault, "uninitialized interrupt"),
+        24 => fixed(Fault, "spurious interrupt"),
+        25..=31 => (Interrupt, format!("level {} autovector", vector - 24)),
+        32..=47 => (Trap, format!("TRAP #{}", vector - 32)),
+        64..=255 => (Interrupt, format!("user interrupt vector {vector}")),
+        _ => (Fault, format!("reserved vector {vector}")),
+    }
+}
 
 /// What the access that address-errors costs before entry begins.
 ///
@@ -52,6 +168,15 @@ use crate::cpu::flags::detect_rising_edge;
 const ABORTED_ACCESS_CLOCKS: u32 = 8;
 
 impl M68000 {
+    /// Commit the staged exception record, if there is one, to the log. Called
+    /// once the body that took it has completed, or straight after interrupt
+    /// entry, which runs outside a body.
+    pub(crate) fn commit_exception(&mut self) {
+        if let Some(record) = self.exception_pending.take() {
+            self.exception_log.push(record);
+        }
+    }
+
     /// Enter an exception: push the stack frame on the supervisor stack and
     /// vector to the handler. `pushed_pc` is the PC value the frame stores
     /// (see the module docs for which address each source pushes).
@@ -82,6 +207,15 @@ impl M68000 {
         // part drives those first, then spends these, then writes the frame.
         self.defer_idle(bus, master, lead);
         let old_sr = self.sr;
+        self.exception_pending = Some(ExceptionRecord {
+            vector,
+            pc: self.instr_pc,
+            frame_pc: pushed_pc,
+            sr: old_sr,
+            handler: 0,
+            access: None,
+            halted: false,
+        });
         self.set_supervisor(true);
         self.set_flag(SrFlag::T, false);
         // 68000 short frame — PC pushed first, SR at the lowest address.
@@ -102,6 +236,9 @@ impl M68000 {
             self.push_short_frame(bus, master, pushed_pc, old_sr)?;
         }
         let handler = self.read_long_at(bus, master, vector as u32 * 4)?;
+        if let Some(record) = self.exception_pending.as_mut() {
+            record.handler = handler;
+        }
         // Loading the vector is a control transfer and discards the queue; the
         // two words at the handler are fetched afterwards, and they are why
         // exception entry costs two transfers more than its frame and vector.
@@ -506,9 +643,13 @@ impl M68000 {
         // source needs. Nothing measures this, because neither corpus records
         // an interrupt, so it is taken from the part's sequence and left there.
         match self.exception(bus, master, vector, pushed_pc, 6) {
-            Ok(()) => {}
-            // Misaligned supervisor stack: the entry itself address-errors.
+            // Interrupt entry runs from the state machine, not a body, so it
+            // never runs twice and its record commits here.
+            Ok(()) => self.commit_exception(),
+            // Misaligned supervisor stack: the entry itself address-errors,
+            // and the address error is what gets recorded.
             Err(Abort::Fault(fault)) => {
+                self.exception_pending = None;
                 self.begin_address_error(bus, master, fault);
                 return;
             }
@@ -550,6 +691,15 @@ impl M68000 {
         // four.
         self.defer_idle(bus, master, ABORTED_ACCESS_CLOCKS + 4);
         let old_sr = self.sr;
+        self.exception_pending = Some(ExceptionRecord {
+            vector: 3,
+            pc: self.instr_pc,
+            frame_pc: fault.stacked_pc,
+            sr: old_sr,
+            handler: 0,
+            access: Some((fault.addr, fault.write)),
+            halted: false,
+        });
         self.set_supervisor(true);
         self.set_flag(SrFlag::T, false);
         let fc: u16 = match (fault.program, old_sr & SrFlag::S as u16 != 0) {
@@ -569,6 +719,9 @@ impl M68000 {
             // fault; only an external reset recovers.
             Err(Abort::Fault(_)) => {
                 self.halted = true;
+                if let Some(record) = self.exception_pending.as_mut() {
+                    record.halted = true;
+                }
                 return Ok(());
             }
             // A suspension is not a fault and must reach the caller, which
@@ -576,6 +729,9 @@ impl M68000 {
             Err(suspend) => return Err(suspend),
         }
         let handler = self.read_long_at(bus, master, 3 * 4)?;
+        if let Some(record) = self.exception_pending.as_mut() {
+            record.handler = handler;
+        }
         self.set_pc_flush(handler);
         self.queue_handler_prefetch(bus, master);
         // Fifty clocks of entry, and every one of them is accounted for by

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use phosphor_machines::registry;
 use phosphor_script::DebugSession;
@@ -37,6 +38,8 @@ use crate::symbols::{Kind, Symbols};
 pub const MAX_READ: usize = 4096;
 /// Most lines one `symbols` listing returns.
 pub const MAX_SYMBOLS: usize = 500;
+/// Most faults, traps and halts a run report lists one by one.
+const MAX_LISTED_EXCEPTIONS: usize = 20;
 /// Most frames one `run_until` searches: five minutes of machine time, a
 /// few minutes of wall time at the search's pace.
 pub const MAX_UNTIL_FRAMES: u64 = 18_000;
@@ -313,6 +316,8 @@ pub enum Stop {
     Breakpoint,
     /// A `run_until` watch hit, mid-frame.
     WatchHit,
+    /// A `run_until` exception stop: at the handler, or at a halt.
+    Exception,
 }
 
 impl Stop {
@@ -323,6 +328,7 @@ impl Stop {
             Stop::Canceled => "canceled",
             Stop::Breakpoint => "breakpoint",
             Stop::WatchHit => "watch hit",
+            Stop::Exception => "exception",
         }
     }
 }
@@ -352,6 +358,21 @@ pub struct Until {
     pub on_watch: bool,
     /// Stop at the end of a frame in which the watchdog fires.
     pub on_watchdog: bool,
+    /// Stop when a CPU takes an exception of one of these kinds, with the CPU
+    /// at the handler's first instruction. A halt counts as a fault.
+    pub on_exceptions: Vec<ExceptionKind>,
+}
+
+/// How many exceptions the engine's history keeps.
+const EXCEPTION_HISTORY: usize = 256;
+
+/// One exception the engine noticed, with where it noticed it.
+#[derive(Clone, Debug)]
+struct SeenException {
+    /// The frame it happened in, counted as hits are.
+    frame: u64,
+    cpu: usize,
+    exception: DebugException,
 }
 
 /// The result of a run, for callers that want more than the text.
@@ -385,6 +406,11 @@ pub struct Engine {
     samples: VecDeque<(u64, Vec<u32>)>,
     /// The last `run_until` stop, while the machine has not moved from it.
     stop_at: Option<StopAt>,
+    /// Each CPU's exception count when last polled.
+    exceptions_seen: Vec<u64>,
+    /// The exceptions noticed since the build, most recent last, at most
+    /// [`EXCEPTION_HISTORY`].
+    exceptions: VecDeque<SeenException>,
 }
 
 impl Engine {
@@ -411,6 +437,8 @@ impl Engine {
             watchdog: None,
             samples: VecDeque::new(),
             stop_at: None,
+            exceptions_seen: Vec::new(),
+            exceptions: VecDeque::new(),
         };
         engine.track_fresh_machine();
         Ok(engine)
@@ -465,6 +493,130 @@ impl Engine {
         });
         self.samples.clear();
         self.pending_hits.clear();
+        self.exceptions_seen = self.exception_counts();
+        self.exceptions.clear();
+    }
+
+    /// Each CPU's count of exceptions taken.
+    fn exception_counts(&mut self) -> Vec<u64> {
+        match self.session.machine_mut().debug_bus() {
+            Some(bus) => bus
+                .cpus()
+                .iter()
+                .map(|(_, c)| c.debug_exception_count())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The exceptions taken since the last poll, which also go into the
+    /// history tagged with the frame they happened in. A CPU keeps only its
+    /// most recent ones, so a burst longer than that between polls shows as a
+    /// gap in the sequence numbers; the counts stay exact.
+    fn poll_exceptions(&mut self) -> Vec<(usize, DebugException)> {
+        let counts = self.exception_counts();
+        let mut fresh = Vec::new();
+        for (cpu, &count) in counts.iter().enumerate() {
+            let seen = self.exceptions_seen.get(cpu).copied().unwrap_or(0);
+            if count <= seen {
+                continue;
+            }
+            let recent: Vec<DebugException> = match self.session.machine_mut().debug_bus() {
+                Some(bus) => bus
+                    .cpus()
+                    .get(cpu)
+                    .map(|(_, c)| c.debug_recent_exceptions())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            fresh.extend(
+                recent
+                    .into_iter()
+                    .filter(|e| e.seq > seen)
+                    .map(|e| (cpu, e)),
+            );
+        }
+        self.exceptions_seen = counts;
+        let frame = self.hit_frame();
+        for (cpu, e) in &fresh {
+            if self.exceptions.len() == EXCEPTION_HISTORY {
+                self.exceptions.pop_front();
+            }
+            self.exceptions.push_back(SeenException {
+                frame,
+                cpu: *cpu,
+                exception: e.clone(),
+            });
+        }
+        fresh
+    }
+
+    /// One exception as a line: frame, CPU, sequence, kind and label, the
+    /// faulting PC, the access for a bus or address error, the saved PC and
+    /// SR, and the handler.
+    fn exception_line(&self, frame: u64, cpu: usize, e: &DebugException) -> String {
+        let kind = match e.kind {
+            ExceptionKind::Fault => "fault",
+            ExceptionKind::Trap => "trap",
+            ExceptionKind::Interrupt => "interrupt",
+            ExceptionKind::Halt => "HALT",
+        };
+        let mut s = format!(
+            "frame {frame:>6}  cpu{cpu} #{} {kind}: {}  pc {}",
+            e.seq,
+            e.label,
+            self.at(cpu, e.pc)
+        );
+        if let Some((addr, write)) = e.access {
+            let _ = write!(
+                s,
+                "  access {} {}",
+                self.at(cpu, addr),
+                if write { "write" } else { "read" }
+            );
+        }
+        let _ = write!(
+            s,
+            "  frame pc {}  sr ${:04X}",
+            self.at(cpu, e.frame_pc),
+            e.sr
+        );
+        if e.kind != ExceptionKind::Halt {
+            let _ = write!(s, "  -> handler {}", self.at(cpu, e.handler));
+        }
+        s
+    }
+
+    /// `(cpu, exception)` pairs as a summary for a run report: counts by kind,
+    /// and every fault, trap and halt listed, up to `MAX_LISTED_EXCEPTIONS`.
+    /// Interrupts are only counted, since a game takes one or more a frame.
+    fn render_exceptions(&self, s: &mut String, seen: &[(u64, usize, DebugException)]) {
+        if seen.is_empty() {
+            return;
+        }
+        let count = |k: ExceptionKind| seen.iter().filter(|(_, _, e)| e.kind == k).count();
+        let _ = writeln!(
+            s,
+            "exceptions: {} fault(s), {} trap(s), {} halt(s), {} interrupt(s)",
+            count(ExceptionKind::Fault),
+            count(ExceptionKind::Trap),
+            count(ExceptionKind::Halt),
+            count(ExceptionKind::Interrupt)
+        );
+        let listed: Vec<&(u64, usize, DebugException)> = seen
+            .iter()
+            .filter(|(_, _, e)| e.kind != ExceptionKind::Interrupt)
+            .collect();
+        for (frame, cpu, e) in listed.iter().take(MAX_LISTED_EXCEPTIONS) {
+            let _ = writeln!(s, "  {}", self.exception_line(*frame, *cpu, e));
+        }
+        if listed.len() > MAX_LISTED_EXCEPTIONS {
+            let _ = writeln!(
+                s,
+                "  ({} more; the exceptions tool lists the recent ones)",
+                listed.len() - MAX_LISTED_EXCEPTIONS
+            );
+        }
     }
 
     /// `(count, fires)` from the board's `Watchdog` device, if it has one.
@@ -683,6 +835,24 @@ impl Engine {
                 );
             }
         }
+        self.poll_exceptions();
+        let kinds = |k: ExceptionKind| {
+            self.exceptions
+                .iter()
+                .filter(|x| x.exception.kind == k)
+                .count()
+        };
+        let (faults, traps, halts) = (
+            kinds(ExceptionKind::Fault),
+            kinds(ExceptionKind::Trap),
+            kinds(ExceptionKind::Halt),
+        );
+        let total: u64 = self.exceptions_seen.iter().sum();
+        let _ = writeln!(
+            s,
+            "exceptions: {total} since the build; in the recent history {faults} fault(s), \
+             {traps} trap(s), {halts} halt(s) (the exceptions tool lists them)"
+        );
         let pending = self.log.len() - self.cursor;
         let _ = writeln!(
             s,
@@ -782,6 +952,7 @@ impl Engine {
         let mut stop = Stop::Completed;
         let mut hits: Vec<(u64, WatchpointHit)> = std::mem::take(&mut self.pending_hits);
         let mut fires_seen = 0u64;
+        let mut excs: Vec<(u64, usize, DebugException)> = Vec::new();
         let mut fire_report: Option<String> = None;
 
         for _ in 0..n {
@@ -793,6 +964,9 @@ impl Engine {
             let frame = self.frame();
             for hit in self.session.mutate()?.take_hits()? {
                 hits.push((frame, hit));
+            }
+            for (cpu, e) in self.poll_exceptions() {
+                excs.push((frame, cpu, e));
             }
             self.sample_pcs(frame);
             if let Some(report) = self.observe_watchdog(frame) {
@@ -820,6 +994,7 @@ impl Engine {
             );
         }
         self.render_hits(&mut s, &hits);
+        self.render_exceptions(&mut s, &excs);
         if let Some(report) = fire_report {
             if fires_seen > 1 {
                 let _ = writeln!(
@@ -854,14 +1029,16 @@ impl Engine {
         for &(cpu, _) in &until.pcs {
             self.check_cpu(cpu)?;
         }
-        if until.pcs.is_empty() && !until.on_watch && !until.on_watchdog {
+        let other_stops =
+            !until.pcs.is_empty() || until.on_watchdog || !until.on_exceptions.is_empty();
+        if !other_stops && !until.on_watch {
             return Err(
                 "nothing to stop on: give pc addresses, set stop_on_watch with a watch \
-                 armed, or set stop_on_watchdog"
+                 armed, set stop_on, or set stop_on_watchdog"
                     .to_string(),
             );
         }
-        if until.on_watch && self.watches.is_empty() && until.pcs.is_empty() && !until.on_watchdog {
+        if until.on_watch && self.watches.is_empty() && !other_stops {
             return Err("stop_on_watch is set but no watch is armed: call watch first".to_string());
         }
         if until.on_watchdog && self.watchdog.is_none() {
@@ -886,6 +1063,18 @@ impl Engine {
         let mut stopped: Option<(usize, u32, Option<WatchpointHit>)> = None;
         let mut stop = Stop::Completed;
         let mut fire_report: Option<String> = None;
+        // Every exception noticed, for the report; the one being stopped on,
+        // waiting for its CPU to reach the handler's first instruction.
+        let mut excs: Vec<(u64, usize, DebugException)> = Vec::new();
+        let mut exc_stop: Option<(u64, usize, DebugException)> = None;
+        let stops_on = |k: ExceptionKind| {
+            let k = if k == ExceptionKind::Halt {
+                ExceptionKind::Fault
+            } else {
+                k
+            };
+            until.on_exceptions.contains(&k)
+        };
 
         let mut frames = 0;
         'run: while frames < max_frames {
@@ -904,6 +1093,25 @@ impl Engine {
                 }
                 if mask == 0 {
                     continue;
+                }
+                // An exception completes between boundaries, so a boundary of
+                // any CPU is the time to look; the count makes it cheap.
+                for (cpu, e) in self.poll_exceptions() {
+                    let frame = self.hit_frame();
+                    if exc_stop.is_none() && stops_on(e.kind) {
+                        exc_stop = Some((frame, cpu, e.clone()));
+                    }
+                    excs.push((frame, cpu, e));
+                }
+                if let Some((_, cpu, e)) = &exc_stop {
+                    // A halted CPU reaches no boundary again: stop at once.
+                    if e.kind == ExceptionKind::Halt || (mask >> cpu) & 1 != 0 {
+                        let cpu = *cpu;
+                        let pc = self.session.pc(cpu).unwrap_or(0);
+                        stopped = Some((cpu, pc, None));
+                        stop = Stop::Exception;
+                        break 'run;
+                    }
                 }
                 if let Some(cpu) = pending.as_ref().map(|h| h.cpu_index) {
                     if (mask >> cpu) & 1 != 0 {
@@ -924,6 +1132,23 @@ impl Engine {
             }
             frames += 1;
             let frame = self.frame();
+            // A CPU that halted mid-frame reached no boundary to be noticed
+            // at; look once more at the frame's end.
+            for (cpu, e) in self.poll_exceptions() {
+                if exc_stop.is_none() && stops_on(e.kind) {
+                    exc_stop = Some((frame, cpu, e.clone()));
+                }
+                excs.push((frame, cpu, e));
+            }
+            if let Some((_, cpu, e)) = &exc_stop
+                && e.kind == ExceptionKind::Halt
+            {
+                let cpu = *cpu;
+                let pc = self.session.pc(cpu).unwrap_or(0);
+                stopped = Some((cpu, pc, None));
+                stop = Stop::Exception;
+                break;
+            }
             self.sample_pcs(frame);
             if let Some(report) = self.observe_watchdog(frame) {
                 fire_report = Some(report);
@@ -962,6 +1187,22 @@ impl Engine {
                     self.hit_line(self.hit_frame(), &hit, None)
                 );
             }
+            if let Some((frame, cpu, e)) = &exc_stop {
+                let _ = writeln!(s, "the exception: {}", self.exception_line(*frame, *cpu, e));
+                if e.kind == ExceptionKind::Halt {
+                    let _ = writeln!(
+                        s,
+                        "the CPU is halted and only a reset recovers it; cpu_state and \
+                         read_memory show what it left"
+                    );
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "stopped on the handler's first instruction, with the frame on the \
+                         stack; frame pc is where the program was"
+                    );
+                }
+            }
             let _ = writeln!(
                 s,
                 "the machine is at the stop: every tool works from here; run_until and trace \
@@ -969,10 +1210,63 @@ impl Engine {
             );
         }
         self.render_hits(&mut s, &hits);
+        self.render_exceptions(&mut s, &excs);
         if let Some(report) = fire_report {
             s.push_str(&report);
         }
         text(s.trim_end().to_string())
+    }
+
+    /// `exceptions`: the exceptions noticed since the build, most recent last,
+    /// at most `count`. Interrupts are left out unless asked for, since a game
+    /// takes one or more a frame.
+    pub fn exceptions(&mut self, cpu: Option<usize>, interrupts: bool, count: usize) -> ToolResult {
+        if let Some(cpu) = cpu {
+            self.check_cpu(cpu)?;
+        }
+        self.poll_exceptions();
+        let shown: Vec<&SeenException> = self
+            .exceptions
+            .iter()
+            .filter(|x| cpu.is_none_or(|c| x.cpu == c))
+            .filter(|x| interrupts || x.exception.kind != ExceptionKind::Interrupt)
+            .collect();
+        let totals: Vec<String> = self
+            .exceptions_seen
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| cpu.is_none_or(|c| c == i))
+            .map(|(i, n)| format!("cpu{i} {n}"))
+            .collect();
+        let mut s = format!(
+            "exceptions taken since the build: {} (all kinds, interrupts included)\n",
+            totals.join(", ")
+        );
+        if shown.is_empty() {
+            let _ = write!(
+                s,
+                "none to list{}",
+                if interrupts {
+                    ""
+                } else {
+                    " (interrupts are left out; set interrupts to include them)"
+                }
+            );
+            return text(s);
+        }
+        let skip = shown.len().saturating_sub(count.max(1));
+        if skip > 0 {
+            let _ = writeln!(s, "({skip} older ones not shown)");
+        }
+        for x in &shown[skip..] {
+            let _ = writeln!(s, "{}", self.exception_line(x.frame, x.cpu, &x.exception));
+        }
+        let _ = write!(
+            s,
+            "(the history keeps the last {EXCEPTION_HISTORY}; a gap in the # numbers is a burst \
+             the CPU's own record could not hold between looks)"
+        );
+        text(s)
     }
 
     /// Record every CPU's PC after `frame`, and notice CPUs that start.
@@ -1521,6 +1815,14 @@ impl Engine {
                         "  ! {}",
                         self.hit_line(self.hit_frame(), &hit, Some(tick))
                     );
+                }
+            }
+            if mask != 0 {
+                for (exc_cpu, e) in self.poll_exceptions() {
+                    if seen >= skip {
+                        let line = self.exception_line(self.hit_frame(), exc_cpu, &e);
+                        let _ = writeln!(s, "  ! exception: {line}");
+                    }
                 }
             }
             if self.session.frame_tick() == 0 {

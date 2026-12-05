@@ -42,6 +42,45 @@ pub struct DebugDisassembly {
     pub byte_len: u8,
 }
 
+/// What kind of exception a CPU took, for a debugger deciding whether to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExceptionKind {
+    /// Something went wrong: a bus or address error, an illegal opcode, a
+    /// divide by zero, a privilege violation. The usual end of a crash.
+    Fault,
+    /// The program asked for it: a `TRAP`-style instruction, or trace mode.
+    Trap,
+    /// A hardware interrupt was taken.
+    Interrupt,
+    /// The CPU stopped for good (on the 68000, a fault while entering a
+    /// fault's handler); only a reset recovers.
+    Halt,
+}
+
+/// One exception a CPU took, as a debugger sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugException {
+    /// Position in the CPU's exception history: 1 for the first it took.
+    pub seq: u64,
+    pub kind: ExceptionKind,
+    /// The vector number.
+    pub vector: u8,
+    /// What the vector means on this CPU (`"address error"`, `"TRAP #3"`).
+    pub label: String,
+    /// The address of the instruction that was executing (for an interrupt,
+    /// the one about to execute).
+    pub pc: u32,
+    /// The PC the exception frame saved, which is where a return resumes.
+    pub frame_pc: u32,
+    /// The status register before the exception.
+    pub sr: u16,
+    /// The handler address read from the vector (0 for a halt).
+    pub handler: u32,
+    /// For a bus or address error: the address accessed, and whether it was
+    /// a write.
+    pub access: Option<(u32, bool)>,
+}
+
 /// Any hardware device that can present its state for debug inspection.
 ///
 /// Implemented by CPUs, PIAs, blitters, DACs, and other peripherals.
@@ -88,6 +127,21 @@ pub trait DebugCpu: Debuggable {
     /// 16-bit CPUs decode `addr` modulo their 64 KB space; their debuggers
     /// never pass addresses above `0xFFFF`.
     fn debug_disassemble(&self, addr: u32, bytes: &[u8]) -> DisassembledInstruction;
+
+    /// How many exceptions the CPU has taken since it was built. A debugger
+    /// polls this cheaply and reads [`Self::debug_recent_exceptions`] only
+    /// when it moves.
+    ///
+    /// Defaults to 0 for CPUs that do not record their exceptions.
+    fn debug_exception_count(&self) -> u64 {
+        0
+    }
+
+    /// The most recent exceptions, oldest first. How many are kept is the
+    /// CPU's choice; `seq` says where each sits in the whole history.
+    fn debug_recent_exceptions(&self) -> Vec<DebugException> {
+        Vec::new()
+    }
 }
 
 /// Debug view of a bus and its connected devices.

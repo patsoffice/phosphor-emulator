@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine as _;
+use phosphor_core::core::debug::ExceptionKind;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
@@ -79,6 +80,41 @@ pub struct RunUntilArgs {
     /// Stop at the end of a frame in which the watchdog resets the machine.
     #[serde(default)]
     pub stop_on_watchdog: bool,
+    /// Exception kinds to stop on, at the handler's first instruction: any of
+    /// "fault" (bus or address error, illegal opcode, zero divide, privilege
+    /// violation and the like; a double-fault halt counts too), "trap"
+    /// (TRAP, trace) and "interrupt". Default ["fault"]; [] stops on none.
+    pub stop_on: Option<Vec<String>>,
+}
+
+/// Parse `stop_on` names; omitted means faults.
+fn exception_kinds(names: Option<&[String]>) -> Result<Vec<ExceptionKind>, String> {
+    let Some(names) = names else {
+        return Ok(vec![ExceptionKind::Fault]);
+    };
+    names
+        .iter()
+        .map(|n| match n.as_str() {
+            "fault" | "faults" => Ok(ExceptionKind::Fault),
+            "trap" | "traps" => Ok(ExceptionKind::Trap),
+            "interrupt" | "interrupts" => Ok(ExceptionKind::Interrupt),
+            other => Err(format!(
+                "stop_on {other:?} is not one of fault, trap, interrupt"
+            )),
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExceptionsArgs {
+    /// Only this CPU's exceptions. Default: every CPU.
+    pub cpu: Option<usize>,
+    /// Include interrupts, which a game takes one or more of a frame.
+    /// Default false.
+    #[serde(default)]
+    pub interrupts: bool,
+    /// How many of the most recent to list. Default 32.
+    pub count: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -328,7 +364,7 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Step the machine until a CPU is about to execute an instruction at a breakpoint (pc: addresses or symbols), right after an instruction makes an armed watch hit (stop_on_watch, default true), or at the end of a frame in which the watchdog fires; at most max_frames frames (default 600). The machine stays at the stop, part way through a frame: every tool works from there, run_until again finds the next stop, trace steps on, run_frames finishes the frame first."
+        description = "Step the machine until a CPU is about to execute an instruction at a breakpoint (pc: addresses or symbols), right after an instruction makes an armed watch hit (stop_on_watch, default true), when a CPU takes an exception of a stop_on kind (default faults: address error, illegal opcode, zero divide and the like, stopping at the handler's first instruction), or at the end of a frame in which the watchdog fires; at most max_frames frames (default 600). The machine stays at the stop, part way through a frame: every tool works from there, run_until again finds the next stop, trace steps on, run_frames finishes the frame first."
     )]
     async fn run_until(
         &self,
@@ -353,6 +389,7 @@ impl PhosphorServer {
                 pcs,
                 on_watch: a.stop_on_watch,
                 on_watchdog: a.stop_on_watchdog,
+                on_exceptions: exception_kinds(a.stop_on.as_deref())?,
             };
             e.run_until(&until, max)
         })
@@ -517,6 +554,20 @@ impl PhosphorServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| s.engine()?.read_var(a.cpu, &a.name))
             .await
+    }
+
+    #[tool(
+        description = "The exceptions the CPUs have taken since the build, most recent last: frame, kind (fault, trap, interrupt, HALT), what the vector means, the faulting PC, the access for an address error, the PC and SR the frame saved, and the handler. Interrupts are left out unless asked for."
+    )]
+    async fn exceptions(
+        &self,
+        Parameters(a): Parameters<ExceptionsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            s.engine()?
+                .exceptions(a.cpu, a.interrupts, a.count.unwrap_or(32))
+        })
+        .await
     }
 }
 

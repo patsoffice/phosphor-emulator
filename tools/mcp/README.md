@@ -96,8 +96,9 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `status` | | Machine, ROM path, frame, CPUs, input names, watchdog support, ELF files, replay log, watches |
 | `open` | `machine`, `rom_path` (omit for no ROMs), `elf` | Boot a machine; replaces any open one and clears the replay log and watches |
 | `reload` | | Cold boot from the same path (picks up a rebuilt zip); clears the replay log, keeps watches |
-| `run_frames` | `n`, `stop_on_watchdog` | Run frames; reports hits and any watchdog fire |
-| `run_until` | `cpu`, `pc`, `max_frames`, `stop_on_watch`, `stop_on_watchdog` | Step until a breakpoint, a watch hit or a watchdog fire |
+| `run_frames` | `n`, `stop_on_watchdog` | Run frames; reports hits, exceptions and any watchdog fire |
+| `run_until` | `cpu`, `pc`, `max_frames`, `stop_on_watch`, `stop_on`, `stop_on_watchdog` | Step until a breakpoint, a watch hit, an exception or a watchdog fire |
+| `exceptions` | `cpu`, `interrupts`, `count` | Exceptions taken since the build, most recent last |
 | `run_to_frame` | `n` | Rebuild from a cold boot and replay the logged inputs and pokes to frame `n` |
 | `cpu_state` | `cpu` | PC, the instruction there, registers |
 | `disassemble` | `cpu`, `addr` (default PC), `count` | Instructions, with the PC marked `>` |
@@ -193,6 +194,9 @@ A typical hunt: `run_frames {n: 2000, stop_on_watchdog: true}`, read the PCs,
   the `pc` addresses (numbers, hex strings or symbols);
 - after the instruction that makes an armed watch hit (`stop_on_watch`,
   default true);
+- when a CPU takes an exception of one of the `stop_on` kinds (default
+  `["fault"]`; `[]` stops on none), with the CPU on the handler's first
+  instruction; a halted CPU stops at once, since it reaches no boundary;
 - at the end of a frame in which the watchdog fires (`stop_on_watchdog`).
 
 The machine stays at the stop, part way through a frame, and every tool works
@@ -216,6 +220,30 @@ countdown, the audio flush) and its opening work (the trackball fold) happen
 at the frame boundary on both paths. On a board that still does that work only
 in `run_frame`, a frame finished by stepping skips it, and the session drifts
 from a straight run after a stop.
+
+### Exceptions
+
+A homebrew crash usually lands in an exception vector, so every run reports
+what the CPUs took: `run_frames` and `run_until` count exceptions by kind
+(fault, trap, halt, interrupt) and list each fault, trap and halt one by one,
+up to 20, with the faulting PC, the access for an address error, the saved
+PC and SR, and the handler. `trace` shows each as a `! exception:` line in
+place. `status` carries a summary line with the count since the build.
+
+`exceptions` lists what the CPUs have taken since the build, most recent
+last: frame, CPU, sequence number, kind and vector meaning, the faulting PC,
+the access for a bus or address error, the PC and SR the frame saved, and
+the handler. It takes an optional `cpu`, an `interrupts` flag (left out by
+default, since a game takes one or more a frame) and a `count` (default 32).
+The engine keeps the most recent 256; each CPU keeps its most recent 32 plus
+a total count, so a burst longer than that between polls shows as a gap in
+the sequence numbers while the counts stay exact.
+
+Kinds for `stop_on`: `fault` (bus or address error, illegal opcode, zero
+divide, CHK, TRAPV, privilege violation, line A/F, format, uninitialized and
+spurious interrupts, reserved vectors; a double-fault halt counts as one),
+`trap` (TRAP #n, trace), `interrupt` (autovectors and user vectors). The
+default is `["fault"]`.
 
 ## Tests
 

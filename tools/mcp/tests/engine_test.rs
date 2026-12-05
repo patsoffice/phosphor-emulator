@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use phosphor_core::core::debug::ExceptionKind;
 use phosphor_core::core::watchpoint::WatchpointCondition;
 use phosphor_mcp::args::Num;
 use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, Until, WatchKind};
@@ -604,6 +605,7 @@ fn break_at(addr: u32) -> Until {
         pcs: vec![(0, addr)],
         on_watch: false,
         on_watchdog: false,
+        on_exceptions: Vec::new(),
     }
 }
 
@@ -689,6 +691,7 @@ fn a_watch_hit_stops_after_the_accessing_instruction() {
         pcs: Vec::new(),
         on_watch: true,
         on_watchdog: false,
+        on_exceptions: Vec::new(),
     };
     let r = text(e.run_until(&until, 5));
     assert!(r.contains("stopped: watch hit"), "{r}");
@@ -740,6 +743,7 @@ fn run_until_stops_on_the_watchdog_when_asked() {
         pcs: vec![(0, 0x200)],
         on_watch: false,
         on_watchdog: true,
+        on_exceptions: Vec::new(),
     };
     let r = text(e.run_until(&until, 30));
     assert!(r.contains("stopped: watchdog fired"), "{r}");
@@ -759,6 +763,7 @@ fn run_until_needs_something_to_stop_on() {
         pcs: Vec::new(),
         on_watch: true,
         on_watchdog: false,
+        on_exceptions: Vec::new(),
     };
     let err = e.run_until(&watch_only, 5).unwrap_err();
     assert!(err.contains("no watch is armed"), "{err}");
@@ -772,4 +777,104 @@ fn run_until_needs_something_to_stop_on() {
         )
         .is_err()
     );
+}
+
+// ----- exceptions ------------------------------------------------------------
+
+/// Where every exception vector points: `BRA.S *`.
+const HANDLER: u32 = 0x200;
+
+/// Boot `code` at $100 from a reset, with the supervisor stack at `ssp` and
+/// vectors 2 to 47 all pointing at [`HANDLER`]. The program is planted, then
+/// the watchdog's first reset boots into it. Returns the frame of that reset.
+fn boot(e: &mut Engine, code: &[u8], ssp: u32) -> u64 {
+    let mut vectors = Vec::new();
+    vectors.extend(ssp.to_be_bytes());
+    vectors.extend(0x100u32.to_be_bytes());
+    for _ in 2..48 {
+        vectors.extend(HANDLER.to_be_bytes());
+    }
+    e.write_memory(0, 0, &vectors).unwrap();
+    e.write_memory(0, HANDLER, &[0x60, 0xFE]).unwrap();
+    e.write_memory(0, 0x100, code).unwrap();
+    let report = e.run(100, true).unwrap();
+    assert_eq!(report.stop, Stop::Watchdog, "{}", report.text);
+    e.frame()
+}
+
+fn stop_on(kinds: &[ExceptionKind]) -> Until {
+    Until {
+        on_exceptions: kinds.to_vec(),
+        ..Until::default()
+    }
+}
+
+const SSP: u32 = 0x40_2000;
+
+#[test]
+fn run_until_stops_on_a_fault_at_its_handler() {
+    let mut e = bare();
+    boot(&mut e, &[0x4E, 0x71, 0x4A, 0xFC], SSP); // NOP; ILLEGAL
+    let r = text(e.run_until(&stop_on(&[ExceptionKind::Fault]), 5));
+    assert!(r.contains("stopped: exception"), "{r}");
+    assert!(
+        r.contains("fault: illegal instruction  pc $000102") && r.contains("-> handler $000200"),
+        "{r}"
+    );
+    assert!(r.contains("handler's first instruction"), "{r}");
+    assert_eq!(pc0(&mut e), HANDLER);
+
+    let x = text(e.exceptions(None, false, 32));
+    assert!(x.contains("fault: illegal instruction"), "{x}");
+}
+
+#[test]
+fn an_address_error_names_the_access() {
+    let mut e = bare();
+    boot(&mut e, &[0x30, 0x39, 0x00, 0x40, 0x00, 0x01], SSP); // MOVE.W $400001,D0
+    let r = text(e.run_until(&stop_on(&[ExceptionKind::Fault]), 5));
+    assert!(r.contains("fault: address error"), "{r}");
+    assert!(r.contains("access $400001 read"), "{r}");
+}
+
+/// A trap stops only when traps are asked for; otherwise the run goes on and
+/// still reports it.
+#[test]
+fn traps_stop_only_when_asked() {
+    let mut e = bare();
+    boot(&mut e, &[0x4E, 0x41], SSP); // TRAP #1
+    let r = text(e.run_until(&stop_on(&[ExceptionKind::Trap]), 5));
+    assert!(r.contains("trap: TRAP #1"), "{r}");
+    assert_eq!(pc0(&mut e), HANDLER);
+
+    let mut e = bare();
+    boot(&mut e, &[0x4E, 0x41], SSP);
+    let r = text(e.run_until(&stop_on(&[ExceptionKind::Fault]), 2));
+    assert!(r.contains("stopped: completed"), "{r}");
+    assert!(r.contains("1 trap(s)") && r.contains("TRAP #1"), "{r}");
+}
+
+/// run_frames reports what was taken in the frames it ran.
+#[test]
+fn run_frames_reports_exceptions() {
+    let mut e = bare();
+    boot(&mut e, &[0x4A, 0xFC], SSP); // ILLEGAL
+    let r = text(e.run_frames(1, false));
+    assert!(
+        r.contains("exceptions: 1 fault(s), 0 trap(s), 0 halt(s)"),
+        "{r}"
+    );
+    assert!(r.contains("illegal instruction"), "{r}");
+}
+
+/// An odd supervisor stack turns the first fault into a double fault: the
+/// CPU halts, reaches no boundary again, and the frame's end catches it.
+#[test]
+fn a_double_fault_stops_as_a_halt() {
+    let mut e = bare();
+    boot(&mut e, &[0x4A, 0xFC], SSP + 1); // ILLEGAL on an odd stack
+    let r = text(e.run_until(&stop_on(&[ExceptionKind::Fault]), 5));
+    assert!(r.contains("stopped: exception"), "{r}");
+    assert!(r.contains("HALT: double fault"), "{r}");
+    assert!(r.contains("only a reset recovers"), "{r}");
 }

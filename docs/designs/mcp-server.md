@@ -302,13 +302,50 @@ What building it settled:
   only in `run_frame` drifts after a stop. The frame-path suite's state and
   audio diff counts say which.
 
+## 68000 exception reporting (`.5`)
+
+A homebrew crash usually lands in an exception vector, so the 68000 records
+each exception it takes: vector, faulting PC, the PC the frame saved, SR,
+handler, and for an address error the access. The record is exposed through
+two defaulted `DebugCpu` methods (`debug_exception_count`,
+`debug_recent_exceptions`), so other CPUs are untouched until they opt in.
+
+What building it settled:
+
+- **The record is staged, then committed.** An entry stages its record when
+  it starts (`exception`, the address-error path) and commits it only when
+  the body that took it completes. A body that suspends runs again from the
+  top, and recording at the entry itself would log one exception once per
+  run. Interrupt entry has no body: it runs from the state machine, never
+  runs twice, and commits directly. A fault that cuts an entry short clears
+  the staged record so only the address error is logged, and a fault inside
+  the address-error entry marks the record a halt instead. The log keeps the
+  most recent 32 plus a total count, is `#[save_skip]` (it never feeds back
+  into execution), and survives a reset, which is often what is being
+  explained.
+- **Classification follows the vector table.** Faults: bus and address
+  error, illegal instruction, zero divide, CHK, TRAPV, privilege violation,
+  line A/F, format error, uninitialized and spurious interrupts, reserved
+  vectors. Traps: TRAP #n and trace. Interrupts: autovectors and user
+  vectors. A double fault is a halt, and `stop_on` counts it as a fault.
+- **The engine polls by count.** Each CPU reports a cheap total; the engine
+  keeps the last count it saw per CPU and reads the recent list only when the
+  count moves, tagging each new record with the frame it noticed it in (at
+  most 256 kept). A burst longer than the CPU's 32 between polls shows as a
+  gap in the sequence numbers while the counts stay exact.
+- **`run_until` stops at the handler.** `Until.on_exceptions` names the
+  kinds; the stop lands with the CPU on the handler's first instruction, the
+  frame on the stack. A halted CPU reaches no boundary again, so it stops at
+  once (checked again at the frame end for a halt mid-frame). Server-side,
+  `run_until` gains `stop_on`, defaulting to `["fault"]`, and a new
+  `exceptions` tool lists the history with the interrupts left out unless
+  asked for. Run reports count by kind and list the non-interrupts; `trace`
+  shows them inline; `status` carries a summary.
+
 ## Later slices
 
 Each has its own beads child with the details.
 
-- **`.5` 68000 exception reporting**: vector, faulting PC and SR recorded at
-  the core's two exception entry points and the double-fault halt, exposed
-  through a defaulted `DebugCpu` method, and a `stop_on` fault class.
 - **`.6` Source lines from DWARF**, once Skyhook builds with `-g` (the binary
   is unchanged; `objcopy -O binary` drops debug sections).
 - **`.7` Reproducible state across builds**: the input log saved as a movie,

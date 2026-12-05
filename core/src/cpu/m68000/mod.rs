@@ -423,6 +423,16 @@ pub struct M68000 {
     /// cursor would go back to the top with the registers. See [`stack::MovemLoad`].
     #[save_skip(default)]
     pub(crate) movem_load: Option<stack::MovemLoad>,
+    /// The exception the entry under way is taking, held until the body that
+    /// takes it completes. A body that suspends runs again, and recording at
+    /// the entry itself would log one exception once per run.
+    #[save_skip(default)]
+    pub(crate) exception_pending: Option<exception::ExceptionRecord>,
+    /// The exceptions taken since the CPU was built, for debuggers. A record
+    /// only: nothing reads it back into execution, it is not saved, and it
+    /// survives a reset, which is often the thing being explained.
+    #[save_skip(default)]
+    pub(crate) exception_log: exception::ExceptionLog,
 }
 
 impl Default for M68000 {
@@ -477,6 +487,8 @@ impl M68000 {
             in_body: false,
             body_kind: BodyKind::Instruction,
             movem_load: None,
+            exception_pending: None,
+            exception_log: exception::ExceptionLog::default(),
         }
     }
 
@@ -1222,7 +1234,9 @@ impl M68000 {
         };
         self.in_body = false;
         match outcome {
-            Ok(()) => {}
+            // The body is done and will not run again, so an exception it took
+            // is recorded now and only now.
+            Ok(()) => self.commit_exception(),
             Err(addressing::Abort::Suspend) => {
                 self.restore_body_state();
                 // The clocks of the cycles this attempt did run, and of the
@@ -1266,6 +1280,10 @@ impl M68000 {
                     matches!(self.body_kind, BodyKind::Instruction),
                     "exception entry must not propagate a fault"
                 );
+                // An entry the instruction started (a TRAP whose frame push
+                // faulted) never completed; the address error is what is
+                // recorded.
+                self.exception_pending = None;
                 self.begin_address_error(bus, master, fault);
             }
         }
@@ -1737,6 +1755,14 @@ impl DebugCpu for M68000 {
         bytes: &[u8],
     ) -> crate::cpu::disasm::DisassembledInstruction {
         disasm::disassemble(addr, bytes)
+    }
+
+    fn debug_exception_count(&self) -> u64 {
+        self.exception_log.count()
+    }
+
+    fn debug_recent_exceptions(&self) -> Vec<crate::core::debug::DebugException> {
+        self.exception_log.recent()
     }
 }
 
