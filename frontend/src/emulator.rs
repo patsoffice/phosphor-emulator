@@ -119,7 +119,7 @@ fn capture_physical(
             })
         }
         Event::MouseMotion { xrel, yrel, .. }
-            if analog_target && mouse_grabbed && (xrel.abs() > 8 || yrel.abs() > 8) =>
+            if analog_target && mouse_grabbed && (xrel.abs() > 8.0 || yrel.abs() > 8.0) =>
         {
             Some(PhysicalInput::MouseAxis(if xrel.abs() > yrel.abs() {
                 MouseAxis::X
@@ -1351,7 +1351,7 @@ pub fn run(
         let t2 = Instant::now();
 
         // Drain audio samples only when a full frame was executed
-        if frame_executed && let Some((ref device, ref ring, _)) = audio_state {
+        if frame_executed && let Some((ref device, ref _stream, ref ring, _)) = audio_state {
             // Drain the machine's ring EMPTY, not one scratch buffer's worth.
             //
             // A single `fill_audio` per frame silently caps the frontend at
@@ -1714,7 +1714,7 @@ pub fn run(
             // has started: while the ring is prefilling, its low fill level is
             // by design and not something to correct.
             let paced = match audio_state {
-                Some((_, ref ring, _)) if audio_started => frame_duration
+                Some((_, _, ref ring, _)) if audio_started => frame_duration
                     .mul_f64(crate::audio::frame_pace_trim(ring.len(), ring.capacity())),
                 _ => frame_duration,
             };
@@ -1803,7 +1803,7 @@ pub fn run(
     }
 
     // Signal fade-out, wait for the ramp to complete, then stop the callback.
-    if let Some((ref device, _, ref fade_out)) = audio_state {
+    if let Some((ref device, ref _stream, _, ref fade_out)) = audio_state {
         fade_out.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(crate::audio::fade_out_duration());
         device.pause();

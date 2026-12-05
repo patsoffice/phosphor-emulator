@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering};
 
-use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
+use sdl3::audio::{
+    AudioCallback, AudioDevice, AudioFormat, AudioSpec, AudioStream, AudioStreamWithCallback,
+};
 
 /// Number of frames over which to fade in/out (~5.8 ms at 44.1 kHz).
 ///
@@ -207,12 +209,19 @@ pub(crate) struct AudioPlayer {
     fade_samples: u32,
     fading_out: Arc<AtomicBool>,
     fade_out_pos: u32,
+    /// Reused output buffer. SDL3 hands no buffer to fill; it asks for a
+    /// sample count and takes what the callback puts. Resized on demand, so
+    /// the steady state allocates nothing on the realtime thread.
+    scratch: Vec<i16>,
 }
 
-impl AudioCallback for AudioPlayer {
-    type Channel = i16;
-    fn callback(&mut self, out: &mut [i16]) {
-        // Straight into the output buffer: no lock, no allocation, no scratch.
+impl AudioCallback<i16> for AudioPlayer {
+    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
+        let n = requested.max(0) as usize;
+        if self.scratch.len() < n {
+            self.scratch.resize(n, 0);
+        }
+        let out = &mut self.scratch[..n];
         let available = self.ring.pop_slice(out);
 
         for (i, sample) in out.iter_mut().enumerate() {
@@ -240,6 +249,9 @@ impl AudioCallback for AudioPlayer {
                 *sample = raw;
             }
         }
+        // put_data_i16 only fails on a dead stream, in which case there is no
+        // one left to hear anything.
+        let _ = stream.put_data_i16(out);
     }
 }
 
@@ -250,43 +262,40 @@ pub type AudioRing = Arc<SpscRing>;
 /// Handle for signalling the audio callback to fade out before shutdown.
 pub type FadeOut = Arc<AtomicBool>;
 
-/// A callback that produces nothing, for the rate probe below.
-struct Silence;
-
-impl AudioCallback for Silence {
-    type Channel = i16;
-    fn callback(&mut self, out: &mut [i16]) {
-        out.fill(0);
-    }
-}
-
 /// Ask the audio device what output rate it will actually grant.
 ///
 /// Every sound chip has to resample to the host's clock, and the devices read
 /// that rate when they construct — so it has to be known before the machine is
 /// built, which is before the real playback device is opened. SDL offers no way
 /// to query the rate without opening a device, so this opens one, reads the
-/// spec it was granted, and closes it again. The device is never unpaused, so
-/// nothing is heard.
+/// spec it was granted, and closes it again. The probe opens no stream, so
+/// nothing can be heard.
 ///
 /// Falls back to `preferred` if the device cannot be opened at all; the caller
 /// will fail on the real open a moment later and report it properly there.
-pub fn granted_output_rate(sdl_audio: &sdl2::AudioSubsystem, preferred: u32) -> u32 {
-    let desired = AudioSpecDesired {
+pub fn granted_output_rate(sdl_audio: &sdl3::AudioSubsystem, preferred: u32) -> u32 {
+    let desired = AudioSpec {
         freq: Some(preferred as i32),
         channels: Some(1),
-        samples: Some(1024),
+        format: Some(AudioFormat::s16_sys()),
     };
-    match sdl_audio.open_playback(None, &desired, |_| Silence) {
-        Ok(probe) => probe.spec().freq as u32,
+    match AudioDevice::open_playback(sdl_audio, None, &desired) {
+        Ok(probe) => probe
+            .format()
+            .ok()
+            .and_then(|(spec, _)| spec.freq)
+            .map(|freq| freq as u32)
+            .unwrap_or(preferred),
         Err(_) => preferred,
     }
 }
 
-/// Initialize SDL2 audio playback.
+/// Initialize SDL3 audio playback.
 ///
-/// Returns the audio device (must be kept alive), a shared ring buffer
-/// for feeding samples, and a fade-out signal for clean shutdown.
+/// Returns the audio device (must be kept alive: dropping it closes the
+/// device out from under the stream), the playback stream the callback
+/// feeds, a shared ring buffer for feeding samples, and a fade-out signal
+/// for clean shutdown.
 ///
 /// If `sample_rate` is 0, returns `None` (machine has no audio).
 ///
@@ -297,12 +306,21 @@ pub fn granted_output_rate(sdl_audio: &sdl2::AudioSubsystem, preferred: u32) -> 
 /// stream of samples either way, because that is what SDL wants: a stereo
 /// machine writes interleaved frames and the callback hands them straight on.
 ///
+/// The device is the pause gate, as before: it starts paused and the emulator
+/// loop resumes it after the first frame of audio has been buffered. SDL3
+/// removed the per-open sample count; it owns its own buffering now.
+///
 /// [`audio_channels`]: phosphor_core::core::machine::AudioSource::audio_channels
 pub fn init(
-    sdl_audio: &sdl2::AudioSubsystem,
+    sdl_audio: &sdl3::AudioSubsystem,
     sample_rate: u32,
     channels: u32,
-) -> Option<(AudioDevice<AudioPlayer>, AudioRing, FadeOut)> {
+) -> Option<(
+    AudioDevice,
+    AudioStreamWithCallback<AudioPlayer>,
+    AudioRing,
+    FadeOut,
+)> {
     if sample_rate == 0 {
         return None;
     }
@@ -311,29 +329,40 @@ pub fn init(
     let ring: AudioRing = Arc::new(SpscRing::new(RING_CAPACITY_FRAMES * channels as usize));
     let fade_out: FadeOut = Arc::new(AtomicBool::new(false));
 
-    let desired_spec = AudioSpecDesired {
+    let desired_spec = AudioSpec {
         freq: Some(sample_rate as i32),
-        channels: Some(channels as u8),
-        samples: Some(1024), // ~23.2 ms at 44100 Hz
+        channels: Some(channels as i32),
+        format: Some(AudioFormat::s16_sys()),
     };
 
-    let fade_samples = FADE_FRAMES * channels;
-    let device = sdl_audio
-        .open_playback(None, &desired_spec, |_| AudioPlayer {
-            ring: Arc::clone(&ring),
-            last_sample: 0,
-            fade_in_pos: 0,
-            fade_samples,
-            fading_out: Arc::clone(&fade_out),
-            fade_out_pos: 0,
-        })
+    let device = AudioDevice::open_playback(sdl_audio, None, &desired_spec)
         .expect("Failed to open SDL audio device");
+    let fade_samples = FADE_FRAMES * channels;
+    let stream = device
+        .open_playback_stream_with_callback(
+            &desired_spec,
+            AudioPlayer {
+                ring: Arc::clone(&ring),
+                last_sample: 0,
+                fade_in_pos: 0,
+                fade_samples,
+                fading_out: Arc::clone(&fade_out),
+                fade_out_pos: 0,
+                scratch: Vec::new(),
+            },
+        )
+        .expect("Failed to open SDL audio stream");
 
     // The machine's chips were built against `sample_rate`; if the device came
     // back on a different one anyway, everything plays off-pitch. That should
     // not happen — the rate was negotiated from this same device — so say so
     // rather than drifting silently.
-    let granted = device.spec().freq as u32;
+    let granted = device
+        .format()
+        .ok()
+        .and_then(|(spec, _)| spec.freq)
+        .map(|freq| freq as u32)
+        .unwrap_or(0);
     if granted != sample_rate {
         log::warn!(
             "audio device opened at {granted} Hz but the machine was built for \
@@ -342,9 +371,9 @@ pub fn init(
         );
     }
 
-    // Device starts paused; the emulator loop resumes it after the first
+    // The device starts paused; the emulator loop resumes it after the first
     // frame of audio has been buffered.
-    Some((device, ring, fade_out))
+    Some((device, stream, ring, fade_out))
 }
 
 /// Duration to sleep after signalling fade-out, allowing the callback

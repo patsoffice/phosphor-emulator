@@ -384,7 +384,7 @@ impl Video {
             .process_output(&self.window, &platform_output);
 
         let paint_jobs = self.egui_ctx.tessellate(shapes, pixels_per_point);
-        let (width, height) = self.window.drawable_size();
+        let (width, height) = self.window.size_in_pixels();
         self.painter.paint_and_update_textures(
             [width, height],
             pixels_per_point,
