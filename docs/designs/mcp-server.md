@@ -193,14 +193,14 @@ eight. The PC samples answer "where was
 the CPU while it stopped kicking". To look closer, the agent calls
 `run_to_frame` with a frame before the fire, then `trace`.
 
-**`trace` does not advance the session.** It saves state, runs the per-cycle
-loop for `skip` plus `count` instructions on the chosen CPU, collects the
-lines, and loads the saved state back. The session stays on its frame
-boundary, so later `run_frames` calls count whole frames. This also sidesteps
-finding 2: the trace never needs to account for watchdog time, because it is
-discarded. A trace that wants to see far into a frame uses `skip`. Each line
-carries the frame, the cycle within the frame, the PC with its
-`symbol+offset` label, and the instruction.
+**`trace` steps the session forward** (since `.4`; see below for why). It
+runs the per-cycle loop for `skip` plus `count` instructions on the chosen
+CPU and leaves the machine where its last instruction began. As first
+designed it saved state, traced and loaded the save back, so the session
+stayed on its frame boundary, but a load is not exact, so that version
+nudged the session off its timeline on every call. Each line carries the
+frame, the cycle within the frame, the PC with its `symbol+offset` label, and
+the instruction.
 
 **Hang reports separate a CPU that never started.** Finding 4: a CPU whose
 PC has not changed once since the machine was built is reported as "never
@@ -251,14 +251,61 @@ Decisions made while building it, each forced by Skyhook's own ELF:
 - **Zero is never labeled in a register.** `bios.elf` puts `_vectors` at
   `$0`, and every null address register would otherwise point at it.
 
+## Breakpoints and stepping (`.4`)
+
+`run_until {cpu, pc, max_frames, stop_on_watch, stop_on_watchdog}` steps the
+machine cycle by cycle and stops at a PC breakpoint (the CPU on the
+instruction's boundary, about to execute it), after the instruction that
+makes an armed watch hit, or at the end of a frame in which the watchdog
+fires. The machine stays at the stop, part way through a frame, and every
+tool goes on from there.
+
+What building it settled:
+
+- **A save state cannot be the way back, or the way around.** The first
+  version searched each frame from a save of its start and loaded the save
+  back to run the frame whole. A save, a load and a `run_frame` measured 4
+  clocks off a straight run on Skyhook, with no stepping involved: the 68000
+  saves its registers but not the instruction in progress (its prefetch
+  queue, pending bus cycles and body state are `#[save_skip]`, on the
+  assumption that saves happen at instruction boundaries), and a frame
+  boundary almost always cuts an instruction. The `.2` trace had the same
+  flaw. Nothing in the server saves or loads now; replay is the only way
+  back.
+- **So stepping must be exact, and on System 1 it now is.** Finding 2 was
+  that `run_frame` does work the tick path skips. For System 1 that was three
+  things: the trackball fold before the frame (Marble Madness and Skyhook),
+  and the watchdog countdown and audio flush after it (all three games). The
+  fold now happens at scanline 0 in the shared drive (`begin_frame` on the
+  bus view), and the closing work in each wrapper's `end_frame`, which both
+  `run_frame` and `step_cycle` call on the cycle that ends the frame. The
+  frame-path suite now reports 0 save-state bytes and 0 audio samples
+  different for Marble Madness, Road Runner and Skyhook, where it reported 5
+  and about 88,000. Golden frames, movies (including Marble's recorded
+  trackball session) and boot checks are unchanged.
+- **`DebugSession` keeps frame accounting while stepping.** It counts cycles
+  into the current frame; the step that completes a frame advances the frame
+  count, drains audio and samples the hang detector, and the first step of a
+  frame applies its scheduled input. `run_frames` finishes a part-stepped
+  frame by stepping before running whole frames.
+- **The replay log records the cycle.** An input or poke is logged at
+  `(frame, cycle)`, and `run_to_frame` steps through any frame with an event
+  inside it, so a poke made at a breakpoint replays on its cycle.
+- **Throughput:** the search runs at 10.6 ms a frame on Skyhook against 3.0
+  ms for `run_frames`, faster than the machine's own 16.7 ms frame, so the
+  snapshot-and-replay optimization the issue held in reserve is not needed.
+- **A screenshot at a stop is current up to the beam** (the question
+  `phosphor-emulator-ifs0` raised): System 1 composites each row at its
+  scanline boundary, so rows above the beam are this frame's and the rest the
+  previous frame's.
+- **Other boards are not exact yet.** Any board that still does frame work
+  only in `run_frame` drifts after a stop. The frame-path suite's state and
+  audio diff counts say which.
+
 ## Later slices
 
 Each has its own beads child with the details.
 
-- **`.4` PC breakpoints and `run_until`** on `DebugSession`, with mid-frame
-  continuation that finishes the frame on `debug_tick` before returning to
-  `run_frame`. This is where the frame-path differences (finding 2) must be
-  confronted rather than sidestepped.
 - **`.5` 68000 exception reporting**: vector, faulting PC and SR recorded at
   the core's two exception entry points and the double-fault halt, exposed
   through a defaulted `DebugCpu` method, and a `stop_on` fault class.
@@ -277,7 +324,9 @@ Each has its own beads child with the details.
 
 - No change to `MachineCore`, `FrontendMachine` or any CPU in the proof of
   concept. The only machine change is the watchdog device.
-- No rewind, no snapshot ring, no save-state format change.
+- No rewind, no snapshot ring, no save-state format change. (`.4` found
+  that saves are not exact mid-instruction, which rules snapshots out as a
+  way back until the CPU cores save their in-flight state.)
 - No arbitrary file writes from tool arguments.
 - No string command language beyond the tool schemas. Rhai stays the
   scripting surface; an `eval` tool can come later if the typed tools prove

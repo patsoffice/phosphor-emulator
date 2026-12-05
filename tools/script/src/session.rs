@@ -53,6 +53,10 @@ pub struct DebugSession {
     /// When true, every method except the pure reads is refused (see
     /// [`set_locked`](Self::set_locked)).
     locked: bool,
+    /// Cycles run into the frame now under way by [`SessionMut::step`]; 0 on
+    /// a frame boundary. Counted here because a machine has no generic way
+    /// to say where in a frame its clock is.
+    frame_tick: u64,
 }
 
 /// Why a locked session refuses a call, reported to the caller.
@@ -105,7 +109,38 @@ impl DebugSession {
             hang: None,
             hang_reports: Vec::new(),
             locked: false,
+            frame_tick: 0,
         }
+    }
+
+    /// Cycles run into the current frame by [`SessionMut::step`]: 0 when the
+    /// session rests on a frame boundary.
+    pub fn frame_tick(&self) -> u64 {
+        self.frame_tick
+    }
+
+    /// One `debug_tick`, with the frame accounting `run_frame` would do
+    /// around it: the frame's scheduled input before its first cycle, and
+    /// after its last the frame count, the audio drain and the hang sample.
+    /// Watchpoint hits and trace events are drained every cycle.
+    fn tick_once(&mut self) -> u32 {
+        let cpf = self.harness.machine().cycles_per_frame();
+        if cpf > 0 && self.frame_tick == 0 {
+            self.harness.apply_scheduled_input();
+        }
+        let mask = self.harness.machine_mut().debug_tick();
+        self.drain_watchpoint_hits();
+        self.drain_trace_events();
+        if cpf > 0 {
+            self.frame_tick += 1;
+            if self.frame_tick == cpf {
+                self.frame_tick = 0;
+                self.harness.advance_frame();
+                self.drain_audio();
+                self.sample_hang();
+            }
+        }
+        mask
     }
 
     /// Lock or unlock the mutating surface.
@@ -380,8 +415,9 @@ impl DebugSession {
         ))
     }
 
-    /// Number of frames run so far via
-    /// [`run_frames`](SessionMut::run_frames).
+    /// Number of frames completed so far, whether by
+    /// [`run_frames`](SessionMut::run_frames) or by
+    /// [`step`](SessionMut::step) crossing a frame's last cycle.
     pub fn frame_count(&self) -> u64 {
         self.harness.frame_count() as u64
     }
@@ -401,8 +437,20 @@ impl SessionMut<'_> {
     /// Advance `n` whole frames through the harness, draining watchpoint hits
     /// and trace events after each (so neither overflows the machine's finite
     /// queues across the run) and sampling the hang detector once per frame.
+    ///
+    /// A frame [`step`](Self::step) left part-run is finished by stepping and
+    /// counts as the first of the `n`, so the session always ends on a frame
+    /// boundary. On a machine whose stepped frame ends like its `run_frame`
+    /// (System 1 does), the result is the same as never having stepped.
     pub fn run_frames(&mut self, n: u64) -> Result<(), String> {
         let session = &mut *self.session;
+        let mut n = n;
+        if session.frame_tick > 0 && n > 0 {
+            while session.frame_tick > 0 {
+                session.tick_once();
+            }
+            n -= 1;
+        }
         for _ in 0..n {
             session.harness.run_frame();
             session.drain_audio();
@@ -481,6 +529,7 @@ impl SessionMut<'_> {
         }
 
         session.harness.reset();
+        session.frame_tick = 0;
         session
             .harness
             .bind_movie(movie)
@@ -497,14 +546,14 @@ impl SessionMut<'_> {
     /// CPUs that reached an instruction boundary (bit 0 = CPU 0, …). Machines
     /// without debug support (`cycles_per_frame == 0`) return `0`.
     ///
-    /// Drains watchpoint hits and trace events, but does not sample the hang
-    /// detector: hang detection is frame-granular (one PC sample per frame).
+    /// Drains watchpoint hits and trace events every cycle. Stepping keeps
+    /// the frame accounting [`run_frames`](Self::run_frames) keeps: the cycle
+    /// that completes a frame advances [`frame_count`](DebugSession::frame_count),
+    /// drains audio and samples the hang detector, and the first cycle of a
+    /// frame applies its scheduled input. [`frame_tick`](DebugSession::frame_tick)
+    /// says how far into a frame the session is.
     pub fn step(&mut self) -> Result<u32, String> {
-        let session = &mut *self.session;
-        let mask = session.harness.machine_mut().debug_tick();
-        session.drain_watchpoint_hits();
-        session.drain_trace_events();
-        Ok(mask)
+        Ok(self.session.tick_once())
     }
 
     /// Poke `data` into `cpu`'s address space (a debugger write). Returns
@@ -619,13 +668,17 @@ impl SessionMut<'_> {
     }
 
     /// Restore a snapshot taken by
-    /// [`save_state`](DebugSession::save_state).
+    /// [`save_state`](DebugSession::save_state). The session takes it to be a
+    /// frame boundary: a save carries no record of how far into a frame it
+    /// was taken.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.session
             .harness
             .machine_mut()
             .load_state(data)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.session.frame_tick = 0;
+        Ok(())
     }
 
     /// Reset the machine to power-on and zero the frame counter, clearing the
@@ -633,6 +686,7 @@ impl SessionMut<'_> {
     pub fn reset(&mut self) -> Result<(), String> {
         let session = &mut *self.session;
         session.harness.reset();
+        session.frame_tick = 0;
         session.hits.clear();
         session.events.clear();
         session.hang_reports.clear();
@@ -1209,6 +1263,32 @@ mod tests {
     fn step_returns_boundary_mask() {
         let (mut s, _) = session(true);
         assert_eq!(s.mutate().unwrap().step().unwrap(), 0b1);
+    }
+
+    /// Stepping keeps frame accounting: a frame's worth of steps is a frame,
+    /// and run_frames finishes a part-stepped frame by stepping, counting it
+    /// as the first of its n, so the session ends on a boundary. The stub's
+    /// frame is 100 cycles.
+    #[test]
+    fn stepping_counts_frames_and_run_frames_finishes_a_part_frame() {
+        let (mut s, rec) = session(true);
+        for _ in 0..100 {
+            s.mutate().unwrap().step().unwrap();
+        }
+        assert_eq!((s.frame_count(), s.frame_tick()), (1, 0));
+        assert_eq!(rec.borrow().frames, 0, "no run_frame was called");
+
+        for _ in 0..30 {
+            s.mutate().unwrap().step().unwrap();
+        }
+        assert_eq!((s.frame_count(), s.frame_tick()), (1, 30));
+        s.mutate().unwrap().run_frames(2).unwrap();
+        assert_eq!((s.frame_count(), s.frame_tick()), (3, 0));
+        assert_eq!(
+            rec.borrow().frames,
+            1,
+            "the part frame was stepped out; only the second ran whole"
+        );
     }
 
     #[test]

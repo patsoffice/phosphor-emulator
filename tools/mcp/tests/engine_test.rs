@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use phosphor_core::core::watchpoint::WatchpointCondition;
 use phosphor_mcp::args::Num;
-use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, WatchKind};
+use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, Until, WatchKind};
 use phosphor_mcp::{Boot, Engine, Out};
 
 #[path = "common/elf.rs"]
@@ -160,22 +160,48 @@ fn unknown_cpu_is_an_error_naming_the_cpus() {
     assert!(err.contains("0 ("), "lists the real ones: {err}");
 }
 
-/// `trace` runs on a copy: the machine's saved state and frame are exactly
-/// what they were before it.
+/// `trace` steps the machine forward like a debugger, and a second trace
+/// picks up where the first stopped.
 #[test]
-fn trace_leaves_the_machine_where_it_was() {
+fn trace_advances_the_machine_and_continues() {
     let mut e = bare();
     e.run_frames(3, false).unwrap();
-    let before = e.session().save_state().expect("skyhook saves state");
     let t = text(e.trace(0, 50, 10));
-    let after = e.session().save_state().unwrap();
-    assert_eq!(before, after, "trace changed the machine's state");
-    assert_eq!(e.frame(), 3);
-    let lines = t.lines().filter(|l| l.starts_with("frame")).count();
-    assert_eq!(lines, 50, "{t}");
+    let lines: Vec<&str> = t.lines().filter(|l| l.starts_with("frame")).collect();
+    assert_eq!(lines.len(), 50, "{t}");
     assert!(
-        t.contains("frame      4 +"),
+        lines[0].starts_with("frame      4 +"),
         "lines name the frame being run: {t}"
+    );
+    assert!(
+        e.session().frame_tick() > 0,
+        "left part way through frame 4"
+    );
+    assert!(t.contains("cycles into frame 4"), "{t}");
+
+    let last = lines[49].to_string();
+    let next = text(e.trace(0, 1, 0));
+    let first = next
+        .lines()
+        .find(|l| l.starts_with("frame"))
+        .unwrap_or_else(|| panic!("{next}"));
+    assert_ne!(first, last, "the second trace starts after the first");
+}
+
+/// A trace finished off by run_frames lands on the same bytes as a straight
+/// run to that frame: tracing nudged nothing.
+#[test]
+fn a_traced_run_ends_where_a_straight_run_does() {
+    let mut a = bare();
+    a.run_frames(3, false).unwrap();
+    a.trace(0, 100, 0).unwrap();
+    a.run_frames(2, false).unwrap();
+    let mut b = bare();
+    b.run_frames(5, false).unwrap();
+    assert_eq!(a.frame(), 5);
+    assert!(
+        a.session().save_state() == b.session().save_state(),
+        "a trace finished by run_frames ends where a straight run does"
     );
 }
 
@@ -186,7 +212,6 @@ fn trace_count_is_capped() {
     let lines = t.lines().filter(|l| l.starts_with("frame")).count();
     assert_eq!(lines, MAX_TRACE);
     assert!(t.contains("truncated"), "{t}");
-    assert!(t.contains(&format!("skip {MAX_TRACE}")), "{t}");
 }
 
 /// A CPU that never leaves reset ends the trace at its budget with a
@@ -457,11 +482,14 @@ fn run_output_names_pcs_and_watched_variables() {
     let at = addr(&e, "counter").unwrap();
     let s = text(e.watch(0, at, 2, WatchKind::Write, WatchpointCondition::Always));
     assert!(s.contains("$400000-$400001 <counter>"), "{s}");
+    // The trace above left the CPU part way through an instruction, and a
+    // hit names its PC from the instruction's start, so the write that
+    // instruction makes has none; every later one does.
     let r = text(e.run_frames(1, false));
     let hit = r
         .lines()
-        .find(|l| l.contains("W $400000 <counter> = $"))
-        .unwrap_or_else(|| panic!("no named hit: {r}"));
+        .find(|l| l.contains("W $400000 <counter> = $") && l.contains(" pc "))
+        .unwrap_or_else(|| panic!("no named hit with a PC: {r}"));
     assert!(hit.contains("<spin"), "the writing PC is named: {hit}");
 
     e.unwatch(None).unwrap();
@@ -564,4 +592,184 @@ fn open_refuses_a_file_that_is_not_elf() {
     .expect("refused");
     assert!(err.contains("not an ELF file"), "{err}");
     let _ = std::fs::remove_file(&path);
+}
+
+// ----- run_until -------------------------------------------------------------
+
+/// The `ADDQ.W #1,D0` after the store in [`poke_program`]'s loop.
+const ADDQ_AT: u32 = 0x106;
+
+fn break_at(addr: u32) -> Until {
+    Until {
+        pcs: vec![(0, addr)],
+        on_watch: false,
+        on_watchdog: false,
+    }
+}
+
+fn pc0(e: &mut Engine) -> u32 {
+    e.session().pc(0).unwrap()
+}
+
+#[test]
+fn a_breakpoint_stops_mid_frame_at_the_instruction() {
+    let mut e = bare();
+    let f = load_program(&mut e);
+    let r = text(e.run_until(&break_at(ADDQ_AT), 5));
+    assert!(r.contains("stopped: breakpoint"), "{r}");
+    assert!(
+        r.contains(&format!(
+            "cycles into frame {}: cpu0 pc $000106  ADDQ.W",
+            f + 1
+        )),
+        "{r}"
+    );
+    assert_eq!(pc0(&mut e), ADDQ_AT);
+    assert_eq!(e.frame(), f, "no whole frame ran");
+    assert!(e.session().frame_tick() > 0);
+
+    let s = text(e.status());
+    assert!(s.contains("mid-frame:"), "{s}");
+}
+
+/// Calling again continues from the stop rather than finding it again.
+#[test]
+fn run_until_again_continues_past_the_stop() {
+    let mut e = bare();
+    load_program(&mut e);
+    e.run_until(&break_at(ADDQ_AT), 5).unwrap();
+    let first = e.pos();
+    e.run_until(&break_at(ADDQ_AT), 5).unwrap();
+    let second = e.pos();
+    assert!(second > first, "{first:?} then {second:?}");
+    assert_eq!(pc0(&mut e), ADDQ_AT);
+}
+
+/// The point of the design: stepping never moves the timeline off a
+/// straight run. Ten frames searched for a breakpoint that is never reached,
+/// across a watchdog fire, end on the same bytes as ten plain frames; and a
+/// stop followed by run_frames ends where run_frames alone would have.
+#[test]
+fn searching_and_stopping_leave_the_timeline_identical() {
+    let mut a = bare();
+    load_program(&mut a);
+    let mut b = bare();
+    load_program(&mut b);
+    assert!(a.session().save_state() == b.session().save_state());
+
+    let r = text(a.run_until(&break_at(0x200), 10));
+    assert!(r.contains("stopped: completed"), "{r}");
+    assert!(r.contains("watchdog fired"), "the window spans a fire: {r}");
+    b.run_frames(10, false).unwrap();
+    assert_eq!(a.frame(), b.frame());
+    assert!(
+        a.session().save_state() == b.session().save_state(),
+        "a search with no hit is a straight run"
+    );
+
+    a.run_until(&break_at(ADDQ_AT), 5).unwrap();
+    let r = text(a.run_frames(3, false));
+    assert!(r.contains("was finished from cycle"), "{r}");
+    b.run_frames(3, false).unwrap();
+    assert_eq!(a.frame(), b.frame());
+    assert!(
+        a.session().save_state() == b.session().save_state(),
+        "continuing from a stop with run_frames matches a straight run"
+    );
+}
+
+/// A watch stops after the instruction that made the access.
+#[test]
+fn a_watch_hit_stops_after_the_accessing_instruction() {
+    let mut e = bare();
+    load_program(&mut e);
+    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
+        .unwrap();
+    let until = Until {
+        pcs: Vec::new(),
+        on_watch: true,
+        on_watchdog: false,
+    };
+    let r = text(e.run_until(&until, 5));
+    assert!(r.contains("stopped: watch hit"), "{r}");
+    assert!(
+        r.contains("after the access:") && r.contains("W $400000"),
+        "{r}"
+    );
+    assert_eq!(pc0(&mut e), ADDQ_AT, "the store at $100 has completed");
+}
+
+#[test]
+fn trace_from_a_stop_starts_at_the_stop() {
+    let mut e = bare();
+    load_program(&mut e);
+    e.run_until(&break_at(ADDQ_AT), 5).unwrap();
+    let t = text(e.trace(0, 2, 0));
+    let first = t
+        .lines()
+        .find(|l| l.starts_with("frame "))
+        .unwrap_or_else(|| panic!("{t}"));
+    assert!(first.contains("$000106  ADDQ.W"), "{t}");
+}
+
+/// A poke made at a stop lands on that cycle, and run_to_frame replays it on
+/// the same cycle: the rebuilt machine ends on the same bytes. The poke
+/// rewrites the loop's ADDQ to ADDQ #2, so where it lands shows in D0.
+#[test]
+fn a_poke_at_a_stop_replays_on_its_cycle() {
+    let mut e = bare();
+    let f = load_program(&mut e);
+    e.run_until(&break_at(ADDQ_AT), 5).unwrap();
+    let w = text(e.write_memory(0, ADDQ_AT, &[0x54, 0x40])); // ADDQ.W #2,D0
+    assert!(w.contains("read back: 54 40"), "{w}");
+    e.run_frames(3, false).unwrap();
+    let straight = e.session().save_state();
+
+    e.run_to_frame(f + 3).unwrap();
+    assert!(
+        e.session().save_state() == straight,
+        "the replayed poke landed on another cycle"
+    );
+}
+
+#[test]
+fn run_until_stops_on_the_watchdog_when_asked() {
+    let mut e = bare();
+    load_program(&mut e);
+    let until = Until {
+        pcs: vec![(0, 0x200)],
+        on_watch: false,
+        on_watchdog: true,
+    };
+    let r = text(e.run_until(&until, 30));
+    assert!(r.contains("stopped: watchdog fired"), "{r}");
+    assert!(r.contains("last kick") || r.contains("no kick seen"), "{r}");
+}
+
+#[test]
+fn run_until_needs_something_to_stop_on() {
+    let mut e = bare();
+    let none = Until::default();
+    assert!(
+        e.run_until(&none, 5)
+            .unwrap_err()
+            .contains("nothing to stop on")
+    );
+    let watch_only = Until {
+        pcs: Vec::new(),
+        on_watch: true,
+        on_watchdog: false,
+    };
+    let err = e.run_until(&watch_only, 5).unwrap_err();
+    assert!(err.contains("no watch is armed"), "{err}");
+    assert!(
+        e.run_until(
+            &Until {
+                pcs: vec![(9, 0)],
+                ..Until::default()
+            },
+            5
+        )
+        .is_err()
+    );
 }

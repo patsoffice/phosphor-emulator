@@ -37,6 +37,9 @@ use crate::symbols::{Kind, Symbols};
 pub const MAX_READ: usize = 4096;
 /// Most lines one `symbols` listing returns.
 pub const MAX_SYMBOLS: usize = 500;
+/// Most frames one `run_until` searches: five minutes of machine time, a
+/// few minutes of wall time at the search's pace.
+pub const MAX_UNTIL_FRAMES: u64 = 18_000;
 /// Most instruction lines one `trace` returns.
 pub const MAX_TRACE: usize = 2000;
 /// Most watchpoint hits one run reports.
@@ -306,6 +309,49 @@ pub enum Stop {
     Completed,
     Watchdog,
     Canceled,
+    /// A `run_until` PC breakpoint, mid-frame.
+    Breakpoint,
+    /// A `run_until` watch hit, mid-frame.
+    WatchHit,
+}
+
+impl Stop {
+    fn label(self) -> &'static str {
+        match self {
+            Stop::Completed => "completed",
+            Stop::Watchdog => "watchdog fired",
+            Stop::Canceled => "canceled",
+            Stop::Breakpoint => "breakpoint",
+            Stop::WatchHit => "watch hit",
+        }
+    }
+}
+
+/// A place on the timeline: frames completed, then cycles into the next.
+/// Ordered, so the replay log can be kept sorted by it.
+type At = (u64, u64);
+
+/// Where a `run_until` stopped: the CPU sitting on the instruction boundary
+/// the stop names, at a timeline position. Kept so `trace` can start with
+/// that instruction, which it would otherwise miss: it only sees a boundary
+/// when a cycle reaches one.
+#[derive(Clone, Copy)]
+struct StopAt {
+    at: At,
+    cpu: usize,
+    pc: u32,
+}
+
+/// What `run_until` stops on, besides running out of frames.
+#[derive(Clone, Debug, Default)]
+pub struct Until {
+    /// `(cpu, address)` pairs: stop when that CPU is about to execute the
+    /// instruction at the address.
+    pub pcs: Vec<(usize, u32)>,
+    /// Stop after the instruction that makes a watch hit.
+    pub on_watch: bool,
+    /// Stop at the end of a frame in which the watchdog fires.
+    pub on_watchdog: bool,
 }
 
 /// The result of a run, for callers that want more than the text.
@@ -324,7 +370,8 @@ pub struct Engine {
     /// rebuilt game brings new addresses.
     symbols: Symbols,
     session: DebugSession,
-    log: Vec<(u64, Logged)>,
+    /// Inputs and pokes by the timeline position they arrived at, sorted.
+    log: Vec<(At, Logged)>,
     /// Index of the first logged input not yet delivered.
     cursor: usize,
     watches: Vec<Watch>,
@@ -336,6 +383,8 @@ pub struct Engine {
     cpus: Vec<CpuTrack>,
     watchdog: Option<WatchdogTrack>,
     samples: VecDeque<(u64, Vec<u32>)>,
+    /// The last `run_until` stop, while the machine has not moved from it.
+    stop_at: Option<StopAt>,
 }
 
 impl Engine {
@@ -361,6 +410,7 @@ impl Engine {
             cpus: Vec::new(),
             watchdog: None,
             samples: VecDeque::new(),
+            stop_at: None,
         };
         engine.track_fresh_machine();
         Ok(engine)
@@ -374,6 +424,20 @@ impl Engine {
     /// Frames run since the machine was built.
     pub fn frame(&self) -> u64 {
         self.session.frame_count()
+    }
+
+    /// Where the machine is: frames completed, and cycles into the next.
+    pub fn pos(&self) -> At {
+        (self.frame(), self.session.frame_tick())
+    }
+
+    /// One cycle, through the session's frame accounting, with any logged
+    /// event due at the new position delivered. Returns the instruction
+    /// boundary mask.
+    fn step(&mut self) -> Result<u32, String> {
+        let mask = self.session.mutate()?.step()?;
+        self.deliver_due()?;
+        Ok(mask)
     }
 
     /// Reset the per-build observations to a machine that has just been built.
@@ -414,10 +478,22 @@ impl Engine {
     /// watches. The log is replayed from frame 0 by whoever runs frames next.
     fn rebuild(&mut self) -> Result<(), String> {
         self.session = self.boot.build()?;
+        self.stop_at = None;
         self.cursor = 0;
         self.track_fresh_machine();
         self.arm_watches()?;
         self.deliver_due()
+    }
+
+    /// One line saying the machine is part way through a frame, if it is.
+    fn mid_note(&self) -> Option<String> {
+        let tick = self.session.frame_tick();
+        (tick > 0).then(|| {
+            format!(
+                "mid-frame: {tick} cycles into frame {} (run_frames finishes it first)",
+                self.frame() + 1
+            )
+        })
     }
 
     fn arm_watches(&mut self) -> Result<(), String> {
@@ -433,15 +509,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Deliver every logged input due by the current frame.
+    /// Deliver every logged event due by the current timeline position. An
+    /// event logged after `t` cycles of a frame reaches the machine before
+    /// cycle `t + 1`, which is when it arrived the first time.
     fn deliver_due(&mut self) -> Result<(), String> {
-        let frame = self.frame();
-        self.deliver_through(frame)
-    }
-
-    fn deliver_through(&mut self, frame: u64) -> Result<(), String> {
+        let now = self.pos();
         while let Some((at, rec)) = self.log.get(self.cursor) {
-            if *at > frame {
+            if *at > now {
                 break;
             }
             let rec = rec.clone();
@@ -543,6 +617,9 @@ impl Engine {
             let _ = writeln!(s, "{warning}");
         }
         let _ = writeln!(s, "frame: {}", self.frame());
+        if let Some(note) = self.mid_note() {
+            let _ = writeln!(s, "{note}");
+        }
         let (w, h) = self.session.display_size();
         let _ = writeln!(s, "display: {w}x{h}");
         let _ = writeln!(s, "cpus:");
@@ -663,10 +740,45 @@ impl Engine {
         text(s)
     }
 
-    /// The run loop shared by `run_frames` and `run_to_frame`.
+    /// Run to the next frame boundary. A frame already part-run, or one with
+    /// a logged event part way through it, goes cycle by cycle so the event
+    /// lands on its cycle; any other goes whole through `run_frame`. Both end
+    /// on the same bytes on a board whose stepped frame ends like its
+    /// `run_frame` (System 1).
+    fn finish_frame(&mut self) -> Result<(), String> {
+        self.deliver_due()?;
+        let f = self.frame();
+        let event_inside = self.log[self.cursor..]
+            .first()
+            .is_some_and(|((ef, _), _)| *ef == f);
+        if self.session.frame_tick() > 0 || event_inside {
+            while self.frame() == f {
+                self.step()?;
+            }
+        } else {
+            self.session.mutate()?.run_frames(1)?;
+        }
+        Ok(())
+    }
+
+    /// The frame a hit taken now happened in, counted the way a frame number
+    /// is everywhere else: frame `N` is the `N`th frame run.
+    fn hit_frame(&self) -> u64 {
+        if self.session.frame_tick() == 0 {
+            self.frame()
+        } else {
+            self.frame() + 1
+        }
+    }
+
+    /// The run loop shared by `run_frames` and `run_to_frame`. A frame left
+    /// part-run by a stop or a trace is finished first and counts as the
+    /// first of the `n`.
     pub fn run(&mut self, n: u64, stop_on_watchdog: bool) -> Result<RunReport, String> {
         self.cancel.store(false, Ordering::SeqCst);
+        self.stop_at = None;
         let start = self.frame();
+        let from_tick = self.session.frame_tick();
         let mut stop = Stop::Completed;
         let mut hits: Vec<(u64, WatchpointHit)> = std::mem::take(&mut self.pending_hits);
         let mut fires_seen = 0u64;
@@ -677,8 +789,7 @@ impl Engine {
                 stop = Stop::Canceled;
                 break;
             }
-            self.deliver_due()?;
-            self.session.mutate()?.run_frames(1)?;
+            self.finish_frame()?;
             let frame = self.frame();
             for hit in self.session.mutate()?.take_hits()? {
                 hits.push((frame, hit));
@@ -699,12 +810,15 @@ impl Engine {
         let mut s = format!(
             "ran {} frame(s): frame {start} -> {end}; stopped: {}\n",
             end - start,
-            match stop {
-                Stop::Completed => "completed",
-                Stop::Watchdog => "watchdog fired",
-                Stop::Canceled => "canceled",
-            }
+            stop.label()
         );
+        if from_tick > 0 && end > start {
+            let _ = writeln!(
+                s,
+                "(frame {} was finished from cycle {from_tick}, where the machine had stopped)",
+                start + 1
+            );
+        }
         self.render_hits(&mut s, &hits);
         if let Some(report) = fire_report {
             if fires_seen > 1 {
@@ -720,6 +834,145 @@ impl Engine {
             stop,
             text: s.trim_end().to_string(),
         })
+    }
+
+    /// `run_until`: run cycle by cycle for up to `max_frames` frame
+    /// boundaries, stopping at the first PC breakpoint or watch hit `until`
+    /// asks for, or at a watchdog fire.
+    ///
+    /// The machine is stepped in place: no save is taken or loaded, because a
+    /// load restarts the 68000's instruction in progress and so is never
+    /// exact. Stepping is exact on a board whose stepped frame ends like its
+    /// `run_frame` (System 1 does: `a_stepped_frame_ends_exactly_like_run_frame`
+    /// in `skyhook.rs`), so a stop is simply where the machine now is, and
+    /// every tool, `run_until` included, goes on from there.
+    ///
+    /// A breakpoint stops with the CPU on the instruction's boundary, about to
+    /// execute it. A watch stops after the instruction that made the access:
+    /// the hit is noted, and the stop waits for that CPU's next boundary.
+    pub fn run_until(&mut self, until: &Until, max_frames: u64) -> ToolResult {
+        for &(cpu, _) in &until.pcs {
+            self.check_cpu(cpu)?;
+        }
+        if until.pcs.is_empty() && !until.on_watch && !until.on_watchdog {
+            return Err(
+                "nothing to stop on: give pc addresses, set stop_on_watch with a watch \
+                 armed, or set stop_on_watchdog"
+                    .to_string(),
+            );
+        }
+        if until.on_watch && self.watches.is_empty() && until.pcs.is_empty() && !until.on_watchdog {
+            return Err("stop_on_watch is set but no watch is armed: call watch first".to_string());
+        }
+        if until.on_watchdog && self.watchdog.is_none() {
+            return Err(format!(
+                "{} reports no Watchdog device, so stop_on_watchdog cannot work here",
+                self.boot.machine()
+            ));
+        }
+        if self.session.machine().cycles_per_frame() == 0 {
+            return Err(format!(
+                "{} reports 0 cycles per frame, so it cannot be stepped by cycle",
+                self.boot.machine()
+            ));
+        }
+
+        self.cancel.store(false, Ordering::SeqCst);
+        self.stop_at = None;
+        let first = self.pos();
+        let watching = until.on_watch && !self.watches.is_empty();
+        let mut hits: Vec<(u64, WatchpointHit)> = std::mem::take(&mut self.pending_hits);
+        let mut pending: Option<WatchpointHit> = None;
+        let mut stopped: Option<(usize, u32, Option<WatchpointHit>)> = None;
+        let mut stop = Stop::Completed;
+        let mut fire_report: Option<String> = None;
+
+        let mut frames = 0;
+        'run: while frames < max_frames {
+            if self.cancel.load(Ordering::SeqCst) {
+                stop = Stop::Canceled;
+                break;
+            }
+            let f = self.frame();
+            while self.frame() == f {
+                let mask = self.step()?;
+                for hit in self.session.mutate()?.take_hits()? {
+                    if watching && pending.is_none() {
+                        pending = Some(hit);
+                    }
+                    hits.push((self.hit_frame(), hit));
+                }
+                if mask == 0 {
+                    continue;
+                }
+                if let Some(cpu) = pending.as_ref().map(|h| h.cpu_index) {
+                    if (mask >> cpu) & 1 != 0 {
+                        let pc = self.session.pc(cpu).unwrap_or(0);
+                        stopped = Some((cpu, pc, pending.take()));
+                        stop = Stop::WatchHit;
+                        break 'run;
+                    }
+                    continue;
+                }
+                for &(cpu, addr) in &until.pcs {
+                    if (mask >> cpu) & 1 != 0 && self.session.pc(cpu) == Some(addr) {
+                        stopped = Some((cpu, addr, None));
+                        stop = Stop::Breakpoint;
+                        break 'run;
+                    }
+                }
+            }
+            frames += 1;
+            let frame = self.frame();
+            self.sample_pcs(frame);
+            if let Some(report) = self.observe_watchdog(frame) {
+                fire_report = Some(report);
+                if until.on_watchdog {
+                    stop = Stop::Watchdog;
+                    break;
+                }
+            }
+        }
+
+        let now = self.pos();
+        let mut s = format!(
+            "ran from frame {} cycle {} to frame {} cycle {}; stopped: {}\n",
+            first.0,
+            first.1,
+            now.0,
+            now.1,
+            stop.label()
+        );
+        if let Some((cpu, pc, hit)) = stopped {
+            self.stop_at = Some(StopAt { at: now, cpu, pc });
+            let line = self
+                .disasm_line(cpu, pc)
+                .map_or_else(String::new, |l| format!("  {}", l.text));
+            let _ = writeln!(
+                s,
+                "stopped {} cycles into frame {}: cpu{cpu} pc {}{line}",
+                now.1,
+                now.0 + 1,
+                self.at(cpu, pc)
+            );
+            if let Some(hit) = hit {
+                let _ = writeln!(
+                    s,
+                    "after the access: {}",
+                    self.hit_line(self.hit_frame(), &hit, None)
+                );
+            }
+            let _ = writeln!(
+                s,
+                "the machine is at the stop: every tool works from here; run_until and trace \
+                 go on from it, run_frames finishes this frame first, run_to_frame goes back"
+            );
+        }
+        self.render_hits(&mut s, &hits);
+        if let Some(report) = fire_report {
+            s.push_str(&report);
+        }
+        text(s.trim_end().to_string())
     }
 
     /// Record every CPU's PC after `frame`, and notice CPUs that start.
@@ -821,6 +1074,9 @@ impl Engine {
             let _ = write!(s, "  {}", line.text);
         }
         s.push('\n');
+        if let Some(note) = self.mid_note() {
+            let _ = writeln!(s, "{note}");
+        }
         let regs: Vec<(String, u64, u8)> = match self.session.machine_mut().debug_bus() {
             Some(bus) => bus
                 .cpus()
@@ -994,6 +1250,7 @@ impl Engine {
                 bytes.len()
             ));
         }
+
         let dropped = self.log_inputs(
             Logged::Poke {
                 cpu,
@@ -1028,6 +1285,7 @@ impl Engine {
         }
         s.push_str("\nlogged for replay: run_to_frame repeats this poke at this frame");
         note_dropped(&mut s, dropped);
+
         text(s)
     }
 
@@ -1098,25 +1356,26 @@ impl Engine {
         w.describe(self.label(w.cpu, w.addr))
     }
 
-    /// Log `recs` starting now: the first is delivered at once, later ones
-    /// at their frames. Logged events after the current frame are dropped
-    /// first, so a new branch of the timeline does not inherit the old one's
-    /// future. Returns how many were dropped.
+    /// Log `first` now, at the current frame and cycle, and deliver it at
+    /// once; `later` events go at the start of their frames. Logged events
+    /// after now are dropped first, so a new branch of the timeline does not
+    /// inherit the old one's future. Returns how many were dropped.
     fn log_inputs(&mut self, first: Logged, later: Vec<(u64, Logged)>) -> Result<usize, String> {
-        let frame = self.frame();
+        let now = self.pos();
         // Delivering first is also the validation: an unknown control is an
         // error and nothing is logged.
         self.apply(&first)?;
         let cut = self.cursor
             + self.log[self.cursor..]
                 .iter()
-                .position(|(at, _)| *at > frame)
+                .position(|(at, _)| *at > now)
                 .unwrap_or(self.log.len() - self.cursor);
         let dropped = self.log.len() - cut;
         self.log.truncate(cut);
-        self.log.insert(self.cursor, (frame, first));
+        self.log.insert(self.cursor, (now, first));
         self.cursor += 1;
-        self.log.extend(later);
+        self.log
+            .extend(later.into_iter().map(|(frame, rec)| ((frame, 0), rec)));
         Ok(dropped)
     }
 
@@ -1144,6 +1403,7 @@ impl Engine {
         }
         let dropped = self.log_inputs(first, later)?;
         note_dropped(&mut s, dropped);
+
         text(s)
     }
 
@@ -1169,6 +1429,7 @@ impl Engine {
         }
         let dropped = self.log_inputs(rec(delta), later)?;
         note_dropped(&mut s, dropped);
+
         text(s)
     }
 
@@ -1176,15 +1437,28 @@ impl Engine {
     pub fn screenshot(&mut self) -> ToolResult {
         let png = self.session.mutate()?.screenshot_png()?;
         let (w, h) = self.session.display_size();
-        Ok(vec![
-            Out::Png(png),
-            Out::Text(format!("frame {} ({w}x{h} native)", self.frame())),
-        ])
+        let mut s = format!("frame {} ({w}x{h} native)", self.frame());
+        if let Some(note) = self.mid_note() {
+            // A board that draws row by row as the beam reaches it gives a
+            // picture that is this frame above the beam and the last below.
+            let _ = write!(
+                s,
+                "\n{note}\nmid-frame: on a board that draws row by row (System 1 does), rows \
+                 the beam has passed are from this frame and the rest from the previous one"
+            );
+        }
+        Ok(vec![Out::Png(png), Out::Text(s)])
     }
 
-    /// `trace`: up to `count` instructions on `cpu` from the current frame
-    /// boundary, after skipping `skip`. The machine is saved first and loaded
-    /// back after, so the session does not move.
+    /// `trace`: step `cpu` through up to `count` instructions from where the
+    /// machine is, after `skip` more run unreported, listing each with its
+    /// frame, cycle and PC, and watch hits between them.
+    ///
+    /// The trace advances the machine, like a debugger's step: it ends where
+    /// its last instruction began. It used to save, trace and load back, but
+    /// a load restarts the 68000's instruction in progress, so the session
+    /// came back a few clocks off the timeline it left. `run_to_frame` is the
+    /// way back.
     pub fn trace(&mut self, cpu: usize, count: usize, skip: u64) -> ToolResult {
         self.check_cpu(cpu)?;
         let cpf = self.session.machine().cycles_per_frame();
@@ -1194,119 +1468,114 @@ impl Engine {
                 self.boot.machine()
             ));
         }
-        let snapshot = self.session.save_state().ok_or_else(|| {
-            format!(
-                "{} has no save state, and trace needs one to put the machine back",
-                self.boot.machine()
-            )
-        })?;
-        let frame = self.frame();
-        let saved_cursor = self.cursor;
+        let start = self.pos();
+        let hf = self.hit_frame();
         for hit in self.session.mutate()?.take_hits()? {
-            self.pending_hits.push((frame, hit));
+            self.pending_hits.push((hf, hit));
         }
-
         let want = count.clamp(1, MAX_TRACE);
-        let result = self.trace_inner(cpu, cpf, frame, want, skip);
-
-        // Put everything back, whether or not the trace succeeded.
-        let restore = self.session.mutate().and_then(|mut m| {
-            m.load_state(&snapshot)?;
-            m.take_hits().map(drop)
-        });
-        self.cursor = saved_cursor;
-        restore.map_err(|e| format!("restoring the machine after the trace failed: {e}"))?;
-
-        let mut s = result?;
-        if count > MAX_TRACE {
-            let _ = writeln!(
-                s,
-                "(truncated: {count} instructions asked, {MAX_TRACE} shown; trace again with skip {})",
-                skip + MAX_TRACE as u64
-            );
-        }
-        let _ = write!(
-            s,
-            "(machine restored to frame {frame}; trace does not advance the session)"
-        );
-        text(s)
-    }
-
-    fn trace_inner(
-        &mut self,
-        cpu: usize,
-        cpf: u64,
-        frame: u64,
-        want: usize,
-        skip: u64,
-    ) -> Result<String, String> {
         let mut s = String::new();
         let mut seen = 0u64;
         let mut shown = 0usize;
+        let mut fires = String::new();
+
         // A boundary is only confirmed on the next cycle: a CPU at a boundary
         // samples its interrupt lines first and may vector instead of running
-        // the instruction at its PC.
-        let mut provisional: Option<(u64, u32, Option<String>)> = None;
+        // the instruction at its PC. At a run_until stop the CPU already sits
+        // on the boundary the stop named, which the loop would never see
+        // arrive, so that instruction is the first candidate.
+        let mut provisional: Option<(At, u32, Option<String>)> = self
+            .stop_at
+            .filter(|st| st.at == start && st.cpu == cpu)
+            .map(|st| {
+                let line = (skip == 0).then(|| {
+                    self.disasm_line(cpu, st.pc)
+                        .map_or_else(|| "?".to_string(), |l| l.text)
+                });
+                (start, st.pc, line)
+            });
+        self.stop_at = None;
+
         let budget = TRACE_FRAME_BUDGET * cpf;
-        let mut tick = 0u64;
-        while tick < budget && shown < want {
-            if tick > 0 && tick.is_multiple_of(cpf) {
-                self.deliver_through(frame + tick / cpf)?;
-            }
-            let mask = self.session.mutate()?.step()?;
+        let mut ticks = 0u64;
+        while ticks < budget && shown < want {
+            let mask = self.step()?;
+            ticks += 1;
 
             if let Some((at, pc, line)) = provisional.take()
                 && !self.servicing_interrupt(cpu)
             {
                 if let Some(line) = line {
                     let pc = self.at(cpu, pc);
-                    let _ = writeln!(s, "{}", trace_line(frame, cpf, at, &pc, &line));
+                    let _ = writeln!(s, "{}", trace_line(at, &pc, &line));
                     shown += 1;
                 }
                 seen += 1;
+            }
+
+            for hit in self.session.mutate()?.take_hits()? {
+                if seen >= skip {
+                    let tick = self.session.frame_tick();
+                    let _ = writeln!(
+                        s,
+                        "  ! {}",
+                        self.hit_line(self.hit_frame(), &hit, Some(tick))
+                    );
+                }
+            }
+            if self.session.frame_tick() == 0 {
+                let frame = self.frame();
+                self.sample_pcs(frame);
+                if let Some(report) = self.observe_watchdog(frame) {
+                    let _ = writeln!(s, "  ! watchdog fired at the end of frame {frame}");
+                    fires.push_str(&report);
+                }
             }
 
             if shown < want && (mask >> cpu) & 1 != 0 {
                 let pc = self.session.pc(cpu).unwrap_or(0);
                 // Disassemble only once the skip is used up: a long skip
                 // would otherwise format thousands of discarded lines.
-                let line = if seen >= skip {
-                    Some(
-                        self.disasm_line(cpu, pc)
-                            .map_or_else(|| "?".to_string(), |l| l.text),
-                    )
-                } else {
-                    None
-                };
-                provisional = Some((tick, pc, line));
+                let line = (seen >= skip).then(|| {
+                    self.disasm_line(cpu, pc)
+                        .map_or_else(|| "?".to_string(), |l| l.text)
+                });
+                provisional = Some((self.pos(), pc, line));
             }
-
-            for hit in self.session.mutate()?.take_hits()? {
-                if seen >= skip {
-                    let _ = writeln!(
-                        s,
-                        "  ! {}",
-                        self.hit_line(frame + 1 + tick / cpf, &hit, Some(tick % cpf))
-                    );
-                }
-            }
-            tick += 1;
         }
-        let header = format!(
-            "trace cpu {cpu} ({}) from frame {frame}: {shown} instruction(s) after skipping {}\n\
-             columns: frame being run, cycle within it, PC, instruction\n",
+
+        let now = self.pos();
+        let mut out = format!(
+            "trace cpu {cpu} ({}) from frame {} cycle {}: {shown} instruction(s) after \
+             skipping {}\ncolumns: frame being run, cycle within it, PC, instruction\n",
             self.cpu_name(cpu),
+            start.0 + 1,
+            start.1,
             seen.min(skip),
         );
+        out.push_str(&s);
         if shown < want {
             let _ = writeln!(
-                s,
+                out,
                 "(gave up after {budget} cycles, the length of {TRACE_FRAME_BUDGET} frames, \
                  having found {shown} of {want} instructions: is the CPU halted or held in \
                  reset?)"
             );
+        } else if count > MAX_TRACE {
+            let _ = writeln!(
+                out,
+                "(truncated: {count} instructions asked, {MAX_TRACE} shown; trace again to go on)"
+            );
         }
-        Ok(format!("{header}{s}"))
+        out.push_str(&fires);
+        let _ = write!(
+            out,
+            "(the machine is now {} cycles into frame {}: trace advances it like a step; \
+             run_to_frame goes back)",
+            now.1,
+            now.0 + 1
+        );
+        text(out)
     }
 
     fn servicing_interrupt(&mut self, cpu: usize) -> bool {
@@ -1525,12 +1794,8 @@ fn is_address_register(name: &str) -> bool {
 }
 
 /// `pc` is the address as [`Engine::at`] writes it, label included.
-fn trace_line(frame: u64, cpf: u64, tick: u64, pc: &str, insn: &str) -> String {
-    format!(
-        "frame {:>6} +{:>7}  {pc}  {insn}",
-        frame + 1 + tick / cpf,
-        tick % cpf
-    )
+fn trace_line(at: At, pc: &str, insn: &str) -> String {
+    format!("frame {:>6} +{:>7}  {pc}  {insn}", at.0 + 1, at.1)
 }
 
 fn note_dropped(s: &mut String, dropped: usize) {

@@ -21,15 +21,16 @@ use crate::worker::{Slot, Worker};
 const INSTRUCTIONS: &str = "\
 Drive and debug one emulated machine. Start with open {machine, rom_path, elf}, using \
 absolute paths (a relative path resolves against the server's working directory, which \
-the client chooses); after rebuilding the ROM zip, call reload. The machine always \
-rests on a frame boundary; \
-frame N means after N frames have run. Numbers: a JSON number is decimal, a string \
+the client chooses); after rebuilding the ROM zip, call reload. Frame N means after N \
+frames have run. run_frames and run_to_frame end on a frame boundary; run_until and \
+trace step cycle by cycle and can leave the machine part way through a frame, and \
+status says where. Numbers: a JSON number is decimal, a string \
 must start with 0x or $ and is hex, and a bare digit string such as \"880001\" is \
 refused as ambiguous. With ELF files open, an address can also be a symbol, such as \
 \"main\" or \"vblank_count+1\" (offsets are hex with 0x or $, or a single digit), and \
-output names addresses as $0100FC <_vblank+$4>. Default cpu is 0. Inputs and memory writes you send are logged \
-against the frame they arrive on, and run_to_frame rebuilds the machine and replays that log: it is \
-the way back in time. trace never moves the machine.";
+output names addresses as $0100FC <_vblank+$4>. Default cpu is 0. Inputs and memory \
+writes you send are logged against the frame and cycle they arrive at, and run_to_frame \
+rebuilds the machine and replays that log: it is the way back in time.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenArgs {
@@ -52,6 +53,30 @@ pub struct RunFramesArgs {
     pub n: u64,
     /// Stop at the end of the frame in which the board's watchdog resets the
     /// machine, and report where the CPUs were since the last kick.
+    #[serde(default)]
+    pub stop_on_watchdog: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunUntilArgs {
+    /// CPU the pc addresses belong to. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Breakpoints: stop when the CPU is about to execute an instruction at
+    /// one of these addresses (numbers, hex strings or symbols).
+    #[serde(default)]
+    pub pc: Vec<Num>,
+    /// Frames to search before giving up. Default 600, at most 18000.
+    pub max_frames: Option<u64>,
+    /// Stop after the instruction that makes an armed watch hit. Default
+    /// true.
+    #[serde(default = "default_true")]
+    pub stop_on_watch: bool,
+    /// Stop at the end of a frame in which the watchdog resets the machine.
     #[serde(default)]
     pub stop_on_watchdog: bool,
 }
@@ -303,6 +328,38 @@ impl PhosphorServer {
     }
 
     #[tool(
+        description = "Step the machine until a CPU is about to execute an instruction at a breakpoint (pc: addresses or symbols), right after an instruction makes an armed watch hit (stop_on_watch, default true), or at the end of a frame in which the watchdog fires; at most max_frames frames (default 600). The machine stays at the stop, part way through a frame: every tool works from there, run_until again finds the next stop, trace steps on, run_frames finishes the frame first."
+    )]
+    async fn run_until(
+        &self,
+        Parameters(a): Parameters<RunUntilArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| {
+            let e = s.engine()?;
+            let pcs =
+                a.pc.iter()
+                    .map(|n| e.addr_arg(a.cpu, n, "pc").map(|addr| (a.cpu, addr)))
+                    .collect::<Result<Vec<_>, String>>()?;
+            let max = a.max_frames.unwrap_or(600);
+            if max > engine::MAX_UNTIL_FRAMES {
+                return Err(format!(
+                    "max_frames {max} is more than {}; search in pieces, since run_until \
+                     continues where it stopped",
+                    engine::MAX_UNTIL_FRAMES
+                ));
+            }
+            let until = engine::Until {
+                pcs,
+                on_watch: a.stop_on_watch,
+                on_watchdog: a.stop_on_watchdog,
+            };
+            e.run_until(&until, max)
+        })
+        .await
+    }
+
+    #[tool(
         description = "Rebuild the machine from a cold boot and replay the logged inputs and memory pokes up to frame n. This is how to go back: e.g. to a few frames before a watchdog fire, then trace."
     )]
     async fn run_to_frame(
@@ -376,7 +433,7 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Instruction trace of one CPU from the current frame boundary: frame, cycle within the frame, PC, instruction, with watchpoint hits interleaved. Runs on a copy: the machine is restored afterwards. Use skip to see further into the frame. At most 2000 lines."
+        description = "Step one CPU through count instructions from where the machine is, listing frame, cycle within the frame, PC and instruction, with watchpoint hits interleaved; skip runs that many more first without listing them. Advances the machine like a debugger step (run_to_frame goes back). At most 2000 lines."
     )]
     async fn trace(
         &self,

@@ -77,9 +77,11 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
   wrong address and reported zero hits. With ELF files open, an address can
   also be a symbol: `"main"`, `"main+0x1A"`, `"vblank_count+1"` (see
   [Symbols](#symbols)).
-- **Frames.** The machine always rests on a frame boundary. "Frame N" means
-  after N frames have run, everywhere: `status`, the replay log, watchpoint
-  hits and the watchdog report.
+- **Frames.** "Frame N" means after N frames have run, everywhere: `status`,
+  the replay log, watchpoint hits and the watchdog report. `run_frames` and
+  `run_to_frame` end on a frame boundary; `run_until` and `trace` step cycle
+  by cycle and can leave the machine part way through a frame, which
+  `status` reports as `mid-frame: C cycles into frame N+1`.
 - **Default CPU** is 0. `status` lists the CPUs by index.
 - **Caps.** `read_memory` returns at most 4096 bytes, `trace` at most 2000
   instructions, and a run at most 500 watchpoint hits. A capped result says
@@ -95,12 +97,13 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `open` | `machine`, `rom_path` (omit for no ROMs), `elf` | Boot a machine; replaces any open one and clears the replay log and watches |
 | `reload` | | Cold boot from the same path (picks up a rebuilt zip); clears the replay log, keeps watches |
 | `run_frames` | `n`, `stop_on_watchdog` | Run frames; reports hits and any watchdog fire |
+| `run_until` | `cpu`, `pc`, `max_frames`, `stop_on_watch`, `stop_on_watchdog` | Step until a breakpoint, a watch hit or a watchdog fire |
 | `run_to_frame` | `n` | Rebuild from a cold boot and replay the logged inputs and pokes to frame `n` |
 | `cpu_state` | `cpu` | PC, the instruction there, registers |
 | `disassemble` | `cpu`, `addr` (default PC), `count` | Instructions, with the PC marked `>` |
 | `read_memory` | `cpu`, `addr`, `len` | Hexdump; unmapped and I/O bytes show as `--` |
 | `write_memory` | `cpu`, `addr`, `bytes` | Debugger poke (logged for replay), then a read back |
-| `trace` | `cpu`, `count`, `skip` | Instruction trace from the current frame; the machine is restored after |
+| `trace` | `cpu`, `count`, `skip` | Step one CPU through `count` instructions, listing each |
 | `watch` | `cpu`, `addr`, `len`, `kind`, `equals`, `mask`, `changed` | Arm a watchpoint over a range |
 | `unwatch` | `id` | Remove one watch, or all |
 | `input` | `name`, `pressed`, `frames` | Press or release a control; `frames` logs the opposite edge later |
@@ -153,14 +156,20 @@ that moved in the rebuild does not take its watch with it.
 ### Going back
 
 The emulator is deterministic, so going back is replay. Every input and every
-`write_memory` poke the agent sends is logged against the frame it arrives on.
-Pokes are logged because they change the machine as surely as inputs do: a
-patched instruction or a seeded variable that vanished on the way back would
-look like nondeterminism. `run_to_frame` builds a fresh machine and replays the
-log, landing on the same machine state as the straight run did. Sending a new
-input or poke drops anything logged for later frames, so going back and trying
-something else branches the timeline instead of inheriting the old one's
-future. Watches are re-armed on every rebuild.
+`write_memory` poke the agent sends is logged against the frame and cycle it
+arrives at, so one made at a breakpoint replays on that same cycle. Pokes are
+logged because they change the machine as surely as inputs do: a patched
+instruction or a seeded variable that vanished on the way back would look like
+nondeterminism. `run_to_frame` builds a fresh machine and replays the log,
+landing on the same machine state as the straight run did. Sending a new input
+or poke drops anything logged for later, so going back and trying something
+else branches the timeline instead of inheriting the old one's future. Watches
+are re-armed on every rebuild.
+
+Nothing here saves and loads machine state. A load restarts the 68000's
+instruction in progress, and a frame boundary almost always cuts one, so a
+machine that was saved and loaded ends a few clocks off the timeline it left.
+Replay is the only way back that is exact.
 
 ### The watchdog report
 
@@ -176,13 +185,37 @@ the run at the end of the fire frame.
 A typical hunt: `run_frames {n: 2000, stop_on_watchdog: true}`, read the PCs,
 `run_to_frame` a few frames before the fire, then `trace` and `disassemble`.
 
-### Trace
+### Breakpoints and stepping
 
-`trace` saves the machine, runs it cycle by cycle until it has `skip` plus
-`count` instructions on the chosen CPU, and loads the save back, so the session
-stays on its frame boundary. Each line is the frame being run, the cycle within
-it, the PC and the instruction; watchpoint hits are interleaved. Logged inputs
-due during the trace are delivered at their frame boundaries, as a run would.
+`run_until` steps the machine cycle by cycle and stops:
+
+- at a breakpoint: when the CPU is about to execute an instruction at one of
+  the `pc` addresses (numbers, hex strings or symbols);
+- after the instruction that makes an armed watch hit (`stop_on_watch`,
+  default true);
+- at the end of a frame in which the watchdog fires (`stop_on_watchdog`).
+
+The machine stays at the stop, part way through a frame, and every tool works
+from there: `cpu_state`, `read_memory` and `read_var` see that moment,
+`run_until` again finds the next stop, `trace` steps on, and `run_frames`
+finishes the frame first. A `screenshot` at a stop shows the rows the beam has
+drawn this frame over the previous frame's rest, since System 1 draws row by
+row. The search runs at about 10.6 ms a frame on Skyhook (against 3.0 ms for
+`run_frames`), still faster than the machine's own 16.7 ms frame.
+
+`trace` steps one CPU through `count` instructions, after `skip` more run
+unreported, and lists each with the frame being run, the cycle within it, the
+PC and the instruction, with watchpoint hits between them. It advances the
+machine like a debugger's step and ends where its last instruction began; a
+second `trace` carries on. From a breakpoint, the first line is the
+instruction the breakpoint named.
+
+Stepping is exact on System 1: a frame stepped one cycle at a time ends on the
+same bytes as one run whole, because the frame's closing work (the watchdog
+countdown, the audio flush) and its opening work (the trackball fold) happen
+at the frame boundary on both paths. On a board that still does that work only
+in `run_frame`, a frame finished by stepping skips it, and the session drifts
+from a straight run after a stop.
 
 ## Tests
 
