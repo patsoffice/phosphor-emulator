@@ -12,10 +12,10 @@ use phosphor_core::core::machine::{
     InputId, InputKind, KeyId, MouseControl, PadAxis as CorePadAxis, PadButton as CorePadButton,
     PadControl,
 };
-use sdl2::controller::{Axis, Button};
-use sdl2::event::Event;
-use sdl2::keyboard::Scancode;
-use sdl2::mouse::MouseButton;
+use sdl3::event::Event;
+use sdl3::gamepad::{Axis, Button};
+use sdl3::keyboard::Scancode;
+use sdl3::mouse::MouseButton;
 use serde::{Deserialize, Serialize};
 
 /// Deadzone threshold for analog sticks acting as digital directions
@@ -502,7 +502,7 @@ pub fn build_bindings(machine: &dyn FrontendMachine) -> BindingSet {
 
 /// What [`dispatch`] remembers between events.
 ///
-/// Gamepad axes stream `ControllerAxisMotion` continuously — a worn stick that
+/// Gamepad axes stream `GamepadAxisMotion` continuously: a worn stick that
 /// rests a little off-center emits events forever without ever leaving the
 /// deadzone. Re-deriving a control's state from each of those events and
 /// dispatching it unconditionally means the axis re-asserts "released" many
@@ -603,17 +603,17 @@ pub fn dispatch<M: InputConfigurable + ?Sized>(
         }
 
         // Pad buttons — egui never intercepts these.
-        Event::ControllerButtonDown { button, .. } => {
+        Event::GamepadButtonDown { button, .. } => {
             press(PhysicalInput::PadButton(*button), true);
             true
         }
-        Event::ControllerButtonUp { button, .. } => {
+        Event::GamepadButtonUp { button, .. } => {
             press(PhysicalInput::PadButton(*button), false);
             true
         }
 
         // One axis can drive both digital and analog targets, so both loops run.
-        Event::ControllerAxisMotion { axis, value, .. } => {
+        Event::GamepadAxisMotion { axis, value, .. } => {
             let normalized = f32::from(*value) / 32_768.0;
 
             // Analog stick standing in for digital directions. Only a change
@@ -651,11 +651,11 @@ pub fn dispatch<M: InputConfigurable + ?Sized>(
         // report the warped cursor as "over an area" and swallow every delta.
         Event::MouseMotion { xrel, yrel, .. } if ctx.mouse_grabbed => {
             for (id, scale) in bindings.mouse_axis_targets(MouseAxis::X) {
-                let delta = *xrel as f32 * scale;
+                let delta = *xrel * scale;
                 machine.handle_input(InputEvent::Relative { id, delta });
             }
             for (id, scale) in bindings.mouse_axis_targets(MouseAxis::Y) {
-                let delta = *yrel as f32 * scale;
+                let delta = *yrel * scale;
                 machine.handle_input(InputEvent::Relative { id, delta });
             }
             true
@@ -786,11 +786,14 @@ fn mouse_to_physical(mouse: MouseControl) -> PhysicalInput {
 }
 
 fn pad_button(button: CorePadButton) -> Button {
+    // SDL3 names face buttons by position where SDL2 used Xbox letters; the
+    // SDL numeric values are unchanged, so this is the same mapping spelled
+    // the new way: A is the south button, B east, X west, Y north.
     match button {
-        CorePadButton::A => Button::A,
-        CorePadButton::B => Button::B,
-        CorePadButton::X => Button::X,
-        CorePadButton::Y => Button::Y,
+        CorePadButton::A => Button::South,
+        CorePadButton::B => Button::East,
+        CorePadButton::X => Button::West,
+        CorePadButton::Y => Button::North,
         CorePadButton::Back => Button::Back,
         CorePadButton::Start => Button::Start,
         CorePadButton::Guide => Button::Guide,
@@ -847,6 +850,7 @@ fn key_to_scancode(key: KeyId) -> Scancode {
 mod tests {
     use super::*;
     use phosphor_core::core::machine::{ActionRole, InputKind, MouseControl};
+    use sdl3::joystick::JoystickId;
 
     fn ids(it: impl Iterator<Item = InputId>) -> Vec<u16> {
         it.map(|i| i.0).collect()
@@ -933,8 +937,10 @@ mod tests {
             window_id: 0,
             keycode: None,
             scancode: Some(sc),
-            keymod: sdl2::keyboard::Mod::empty(),
+            keymod: sdl3::keyboard::Mod::empty(),
             repeat: false,
+            which: 0,
+            raw: 0,
         }
     }
 
@@ -944,8 +950,10 @@ mod tests {
             window_id: 0,
             keycode: None,
             scancode: Some(sc),
-            keymod: sdl2::keyboard::Mod::empty(),
+            keymod: sdl3::keyboard::Mod::empty(),
             repeat: false,
+            which: 0,
+            raw: 0,
         }
     }
 
@@ -1025,9 +1033,9 @@ mod tests {
             binding(PhysicalInput::PadAxis(Axis::LeftX, AxisDir::Negative), 1),
             binding(PhysicalInput::PadAxis(Axis::LeftX, AxisDir::Positive), 2),
         ]);
-        let event = |value| Event::ControllerAxisMotion {
+        let event = |value| Event::GamepadAxisMotion {
             timestamp: 0,
-            which: 0,
+            which: JoystickId::new(0),
             axis: Axis::LeftX,
             value,
         };
@@ -1065,7 +1073,7 @@ mod tests {
             timestamp: 0,
             window_id: 0,
             which: 0,
-            mousestate: sdl2::mouse::MouseState::from_sdl_state(0),
+            mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
             x: 0,
             y: 0,
             xrel: 4,
@@ -1099,9 +1107,9 @@ mod tests {
     #[test]
     fn pad_full_axis_produces_absolute_ramping_from_the_deadzone_edge() {
         let bindings = set(vec![binding(PhysicalInput::PadFullAxis(Axis::LeftX), 1)]);
-        let event = |value| Event::ControllerAxisMotion {
+        let event = |value| Event::GamepadAxisMotion {
             timestamp: 0,
-            which: 0,
+            which: JoystickId::new(0),
             axis: Axis::LeftX,
             value,
         };
@@ -1349,9 +1357,9 @@ mod tests {
         )]);
         let mut state = DispatchState::default();
         let mut rec = Recorder::default();
-        let event = |value| Event::ControllerAxisMotion {
+        let event = |value| Event::GamepadAxisMotion {
             timestamp: 0,
-            which: 0,
+            which: JoystickId::new(0),
             axis: Axis::LeftX,
             value,
         };
@@ -1555,24 +1563,24 @@ mod tests {
     fn dispatch_routes_a_pad_button_to_the_owning_player_only() {
         let bindings = set(vec![
             InputBinding {
-                physical: PhysicalInput::PadButton(Button::A),
+                physical: PhysicalInput::PadButton(Button::South),
                 target: InputId(1),
                 player_slot: Some(1),
                 scale: 1.0,
                 deadzone: 0.0,
             },
             InputBinding {
-                physical: PhysicalInput::PadButton(Button::A),
+                physical: PhysicalInput::PadButton(Button::South),
                 target: InputId(2),
                 player_slot: Some(2),
                 scale: 1.0,
                 deadzone: 0.0,
             },
         ]);
-        let event = sdl2::event::Event::ControllerButtonDown {
+        let event = Event::GamepadButtonDown {
             timestamp: 0,
-            which: 0,
-            button: Button::A,
+            which: JoystickId::new(0),
+            button: Button::South,
         };
 
         let mut rec = Recorder::default();
@@ -1606,12 +1614,12 @@ mod tests {
         let bindings = set(vec![
             binding(PhysicalInput::Key(Scancode::Left), 1),
             binding(PhysicalInput::Key(Scancode::Right), 2),
-            binding(PhysicalInput::PadButton(Button::A), 3),
+            binding(PhysicalInput::PadButton(Button::South), 3),
             binding(PhysicalInput::MouseButtonInput(MouseButton::Left), 4),
         ]);
         let devices = FakeDevices {
             keys: vec![Scancode::Left],
-            pad_buttons: vec![Button::A],
+            pad_buttons: vec![Button::South],
             ..Default::default()
         };
 

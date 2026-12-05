@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use sdl2::keyboard::{Mod, Scancode};
+use sdl3::keyboard::{Mod, Scancode};
 use serde::{Deserialize, Serialize};
 
 /// An action the frontend performs itself, rather than passing to the machine.

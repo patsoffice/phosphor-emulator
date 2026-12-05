@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use phosphor_core::core::machine::Orientation;
 use sdl2::video::{GLContext, GLProfile, Window};
+use sdl3::mouse::MouseUtil;
 
 pub struct Video {
     window: Window,
@@ -517,6 +518,13 @@ impl Video {
     /// Return the current window position.
     pub fn window_position(&self) -> (i32, i32) {
         self.window.position()
+    }
+
+    /// Enable or disable relative mouse mode on the window (trackball grab).
+    /// SDL3 scopes the mode to the window; the emulator owns the grab rules,
+    /// so it calls here rather than reaching the window itself.
+    pub fn set_relative_mouse_mode(&self, mouse: &MouseUtil, on: bool) {
+        mouse.set_relative_mouse_mode(&self.window, on);
     }
 
     /// Usable width of the display the window is on, if SDL can report it.

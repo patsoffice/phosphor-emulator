@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use phosphor_core::core::machine::{FrontendMachine, InputKind, Orientation};
 use phosphor_script::{DebugSession, Machine};
-use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::{Mod, Scancode};
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::{Mod, Scancode};
 
 use crate::console_ui::{self, ConsoleState};
 use crate::debug_ui::{self, DebugState, RunMode};
@@ -97,14 +97,14 @@ fn capture_physical(
         Event::KeyDown {
             scancode: Some(sc), ..
         } => Some(PhysicalInput::Key(*sc)),
-        Event::ControllerButtonDown { button, .. } => Some(PhysicalInput::PadButton(*button)),
+        Event::GamepadButtonDown { button, .. } => Some(PhysicalInput::PadButton(*button)),
         Event::MouseButtonDown { mouse_btn, .. } => {
             Some(PhysicalInput::MouseButtonInput(*mouse_btn))
         }
         // A decisive deflection binds the axis. The threshold sits far above
         // the digital deadzone so a resting — or drifting — stick can never
         // capture itself.
-        Event::ControllerAxisMotion { axis, value, .. } if value.unsigned_abs() > 24_000 => {
+        Event::GamepadAxisMotion { axis, value, .. } if value.unsigned_abs() > 24_000 => {
             Some(if analog_target {
                 PhysicalInput::PadFullAxis(*axis)
             } else {
@@ -136,18 +136,15 @@ fn capture_physical(
 /// `mouse` is `None` while the mouse is ungrabbed, which reports every mouse
 /// button as released — ungrabbed means the cursor belongs to the UI.
 struct SdlDevices<'a> {
-    keyboard: sdl2::keyboard::KeyboardState<'a>,
-    controllers: &'a [sdl2::controller::GameController],
-    mouse: Option<sdl2::mouse::MouseState>,
+    keyboard: sdl3::keyboard::KeyboardState,
+    controllers: &'a [sdl3::gamepad::Gamepad],
+    mouse: Option<sdl3::mouse::MouseState>,
 }
 
 impl SdlDevices<'_> {
     /// Pads a binding restricted to `slot` may read; every pad when it is not
     /// restricted.
-    fn pads_for(
-        &self,
-        slot: Option<u8>,
-    ) -> impl Iterator<Item = &sdl2::controller::GameController> {
+    fn pads_for(&self, slot: Option<u8>) -> impl Iterator<Item = &sdl3::gamepad::Gamepad> {
         self.controllers
             .iter()
             .enumerate()
@@ -167,11 +164,11 @@ impl input::DeviceState for SdlDevices<'_> {
         self.keyboard.is_scancode_pressed(scancode)
     }
 
-    fn pad_button_pressed(&self, button: sdl2::controller::Button, slot: Option<u8>) -> bool {
+    fn pad_button_pressed(&self, button: sdl3::gamepad::Button, slot: Option<u8>) -> bool {
         self.pads_for(slot).any(|c| c.button(button))
     }
 
-    fn pad_axis(&self, axis: sdl2::controller::Axis, slot: Option<u8>) -> f32 {
+    fn pad_axis(&self, axis: sdl3::gamepad::Axis, slot: Option<u8>) -> f32 {
         // Among the pads allowed to drive this binding, whichever is pushing
         // hardest wins.
         self.pads_for(slot)
@@ -180,7 +177,7 @@ impl input::DeviceState for SdlDevices<'_> {
             .unwrap_or(0.0)
     }
 
-    fn mouse_button_pressed(&self, button: sdl2::mouse::MouseButton) -> bool {
+    fn mouse_button_pressed(&self, button: sdl3::mouse::MouseButton) -> bool {
         self.mouse
             .as_ref()
             .is_some_and(|m| m.is_mouse_button_pressed(button))
@@ -192,16 +189,16 @@ impl input::DeviceState for SdlDevices<'_> {
 /// Slots follow connection order and are stable while a pad stays plugged in:
 /// unplugging one shifts the pads after it down, which is the same renumbering
 /// a player would expect from the cabinet's point of view.
-fn event_pad_slot(event: &Event, controllers: &[sdl2::controller::GameController]) -> Option<u8> {
+fn event_pad_slot(event: &Event, controllers: &[sdl3::gamepad::Gamepad]) -> Option<u8> {
     let which = match event {
-        Event::ControllerButtonDown { which, .. }
-        | Event::ControllerButtonUp { which, .. }
-        | Event::ControllerAxisMotion { which, .. } => *which,
+        Event::GamepadButtonDown { which, .. }
+        | Event::GamepadButtonUp { which, .. }
+        | Event::GamepadAxisMotion { which, .. } => *which,
         _ => return None,
     };
     controllers
         .iter()
-        .position(|c| c.instance_id() == which)
+        .position(|c| c.id().is_ok_and(|id| id == which))
         .map(pad_slot_of)
 }
 
@@ -210,27 +207,25 @@ fn event_pad_slot(event: &Event, controllers: &[sdl2::controller::GameController
 /// Split out of [`run`] because the audio rate has to be negotiated before the
 /// machine is constructed — devices read it when they build their resamplers —
 /// and that needs SDL up. `main` initializes once and hands the context here.
-pub fn init_sdl() -> sdl2::Sdl {
+pub fn init_sdl() -> sdl3::Sdl {
     // Enable controller backends before SDL init — needed for Xbox on macOS
-    sdl2::hint::set("SDL_JOYSTICK_HIDAPI", "1");
-    sdl2::hint::set("SDL_JOYSTICK_HIDAPI_XBOX", "1");
-    sdl2::hint::set("SDL_JOYSTICK_MFI", "1");
+    sdl3::hint::set("SDL_JOYSTICK_HIDAPI", "1");
+    sdl3::hint::set("SDL_JOYSTICK_HIDAPI_XBOX", "1");
+    sdl3::hint::set("SDL_JOYSTICK_MFI", "1");
 
-    // Implement relative mouse mode via cursor warping rather than raw input.
-    // On macOS the default raw-input path does not reliably deliver motion
-    // deltas from a trackpad (the trackpad is an absolute device, so the locked
-    // cursor never reports movement), which breaks trackball/spinner games
-    // (Crystal Castles, Missile Command, Tempest, ...). Warp-based relative mode
-    // synthesizes deltas uniformly for both mice and trackpads. See
-    // https://github.com/libsdl-org/SDL/issues/5340.
-    sdl2::hint::set("SDL_MOUSE_RELATIVE_MODE_WARP", "1");
-
-    sdl2::init().expect("Failed to initialize SDL2")
+    // No equivalent of SDL2's SDL_MOUSE_RELATIVE_MODE_WARP: SDL3 removed the
+    // toggle and falls back to warp-based relative mode itself where raw
+    // input is unavailable. A macOS trackpad is an absolute device, so the
+    // locked cursor never reports movement, which breaks trackball/spinner
+    // games (Crystal Castles, Missile Command, Tempest, ...): the case this
+    // workaround was for. See https://github.com/libsdl-org/SDL/issues/5340;
+    // that behavior wants a check on a Mac.
+    sdl3::init().expect("Failed to initialize SDL3")
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    sdl_context: sdl2::Sdl,
+    sdl_context: sdl3::Sdl,
     mut machine: Box<dyn FrontendMachine>,
     bindings: &mut BindingSet,
     scale: u32,
@@ -258,12 +253,12 @@ pub fn run(
 ) -> Box<dyn FrontendMachine> {
     let sdl_video = sdl_context.video().expect("Failed to init SDL video");
     let sdl_audio = sdl_context.audio().expect("Failed to init SDL audio");
+    let sdl_mouse = sdl_context.mouse();
 
-    // Initialize game controller and joystick subsystems for joypad support
-    let controller_subsystem = sdl_context
-        .game_controller()
-        .expect("Failed to init SDL game controller");
-    let joystick_subsystem = sdl_context.joystick().expect("Failed to init SDL joystick");
+    // Initialize the gamepad subsystem for joypad support. Pads are enumerated
+    // by joystick id rather than index: an id stays with its pad while it is
+    // plugged in.
+    let gamepad_subsystem = sdl_context.gamepad().expect("Failed to init SDL gamepad");
 
     // Load community controller database (gamecontrollerdb.txt) if present.
     // Download from: https://github.com/mdqinc/SDL_GameControllerDB
@@ -276,31 +271,41 @@ pub fn run(
     };
     for path in &db_paths {
         if path.exists() {
-            match controller_subsystem.load_mappings(path) {
+            match gamepad_subsystem.load_mappings(path) {
                 Ok(n) => log::debug!("loaded {n} controller mappings from {}", path.display()),
                 Err(e) => log::warn!("failed to load {}: {e}", path.display()),
             }
         }
     }
-    let mut controllers: Vec<sdl2::controller::GameController> = Vec::new();
-    let num_joysticks = joystick_subsystem.num_joysticks().unwrap_or(0);
-    if num_joysticks == 0 {
-        log::debug!("no joysticks detected");
-    }
-    for i in 0..num_joysticks {
-        let name = joystick_subsystem
-            .name_for_index(i)
-            .unwrap_or_else(|_| "unknown".into());
-        if controller_subsystem.is_game_controller(i) {
-            if let Ok(gc) = controller_subsystem.open(i) {
-                log::debug!("controller {i}: {}", gc.name());
-                controllers.push(gc);
-            } else {
-                log::warn!("controller {i}: {name} (failed to open)");
+    let mut controllers: Vec<sdl3::gamepad::Gamepad> = Vec::new();
+    match gamepad_subsystem.gamepads() {
+        Ok(ids) => {
+            if ids.is_empty() {
+                log::debug!("no gamepads detected");
             }
-        } else {
-            log::debug!("joystick {i}: {name} (not in controller database)");
+            for id in ids {
+                let name = gamepad_subsystem
+                    .name_for_id(id)
+                    .unwrap_or_else(|_| "unknown".into());
+                if gamepad_subsystem.is_gamepad(id) {
+                    match gamepad_subsystem.open(id) {
+                        Ok(gc) => {
+                            log::debug!(
+                                "gamepad {id:?}: {}",
+                                gc.name().as_deref().unwrap_or(&name)
+                            );
+                            controllers.push(gc);
+                        }
+                        Err(_) => {
+                            log::warn!("gamepad {id:?}: {name} (failed to open)");
+                        }
+                    }
+                } else {
+                    log::debug!("joystick {id:?}: {name} (not a gamepad)");
+                }
+            }
         }
+        Err(e) => log::warn!("failed to list gamepads: {e}"),
     }
 
     // `render_frame` fills a native (pre-orientation) framebuffer; the frontend
@@ -452,7 +457,7 @@ pub fn run(
         .any(|c| matches!(c.kind, InputKind::AnalogAxis { .. }));
     let mut mouse_grabbed = false;
     if has_analog && !no_mouse_grab {
-        sdl_context.mouse().set_relative_mouse_mode(true);
+        video.set_relative_mouse_mode(&sdl_mouse, true);
         mouse_grabbed = true;
     }
 
@@ -1085,7 +1090,7 @@ pub fn run(
                     if hot == Some(HostAction::ToggleMouseGrab) =>
                 {
                     mouse_grabbed = !mouse_grabbed;
-                    sdl_context.mouse().set_relative_mouse_mode(mouse_grabbed);
+                    video.set_relative_mouse_mode(&sdl_mouse, mouse_grabbed);
                     // Ungrabbing stops mouse events reaching the game, so a
                     // button held at that moment would never see its release.
                     if !mouse_grabbed && !replaying {
@@ -1126,15 +1131,18 @@ pub fn run(
                 }
 
                 // Controller hotplug
-                Event::ControllerDeviceAdded { which, .. } => {
-                    if let Ok(gc) = controller_subsystem.open(which) {
-                        log::info!("Controller connected: {}", gc.name());
+                Event::GamepadAdded { which, .. } => {
+                    if let Ok(gc) = gamepad_subsystem.open(which) {
+                        log::info!(
+                            "Gamepad connected: {}",
+                            gc.name().as_deref().unwrap_or("unknown")
+                        );
                         controllers.push(gc);
                     }
                 }
 
-                Event::ControllerDeviceRemoved { which, .. } => {
-                    controllers.retain(|c| c.instance_id() != which);
+                Event::GamepadRemoved { which, .. } => {
+                    controllers.retain(|c| c.id().map_or(true, |id| id != which));
                     log::info!("Controller disconnected");
                     // An unplugged pad sends no button-up for whatever it was
                     // holding. Clear everything, then re-assert from the pads
