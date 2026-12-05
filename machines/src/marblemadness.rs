@@ -298,6 +298,12 @@ pub const INPUT_P1_TRACK_LEFT: u8 = 4;
 pub const INPUT_P1_TRACK_RIGHT: u8 = 5;
 pub const INPUT_P1_TRACK_UP: u8 = 6;
 pub const INPUT_P1_TRACK_DOWN: u8 = 7;
+/// P2 trackball direction keys. Numbered past the analog axes (10-13), which
+/// share the `InputId` namespace.
+pub const INPUT_P2_TRACK_LEFT: u8 = 14;
+pub const INPUT_P2_TRACK_RIGHT: u8 = 15;
+pub const INPUT_P2_TRACK_UP: u8 = 16;
+pub const INPUT_P2_TRACK_DOWN: u8 = 17;
 
 /// Counter step per frame for a held trackball direction key — a gentle roll
 /// in the range of a normal mouse motion (the marble accelerates from sustained
@@ -388,6 +394,48 @@ pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
         },
         player: Some(1),
         default_bindings: crate::input_defaults::P1_DOWN,
+    },
+    // P2 trackball roll: WASD, and the direction pad and left stick of the
+    // second player's pad.
+    InputControl {
+        id: InputId(INPUT_P2_TRACK_LEFT as u16),
+        stable_name: "p2_track_left",
+        label: "P2 Roll Left",
+        kind: InputKind::DigitalDirection {
+            direction: Direction::Left,
+        },
+        player: Some(2),
+        default_bindings: crate::input_defaults::P2_LEFT,
+    },
+    InputControl {
+        id: InputId(INPUT_P2_TRACK_RIGHT as u16),
+        stable_name: "p2_track_right",
+        label: "P2 Roll Right",
+        kind: InputKind::DigitalDirection {
+            direction: Direction::Right,
+        },
+        player: Some(2),
+        default_bindings: crate::input_defaults::P2_RIGHT,
+    },
+    InputControl {
+        id: InputId(INPUT_P2_TRACK_UP as u16),
+        stable_name: "p2_track_up",
+        label: "P2 Roll Up",
+        kind: InputKind::DigitalDirection {
+            direction: Direction::Up,
+        },
+        player: Some(2),
+        default_bindings: crate::input_defaults::P2_UP,
+    },
+    InputControl {
+        id: InputId(INPUT_P2_TRACK_DOWN as u16),
+        stable_name: "p2_track_down",
+        label: "P2 Roll Down",
+        kind: InputKind::DigitalDirection {
+            direction: Direction::Down,
+        },
+        player: Some(2),
+        default_bindings: crate::input_defaults::P2_DOWN,
     },
     // Trackballs: P1 drives the mouse; P2 is rebindable (no mouse default).
     InputControl {
@@ -538,7 +586,7 @@ impl System1Ports for MarbleTrackballs {
     }
 
     /// Fold this frame's trackball input into the counters the game samples:
-    /// held P1 direction keys add a fixed step, then each axis drains a
+    /// held direction keys add a fixed step, then each axis drains a
     /// capped amount of its accumulator (mouse plus keys) into the 8-bit
     /// counter. At the frame's start rather than in `run_frame`, so the
     /// debugger's tick path folds it too.
@@ -590,11 +638,16 @@ impl System1Ports for MarbleTrackballs {
     fn handle_input(&mut self, event: InputEvent) {
         match event {
             InputEvent::Button { id, pressed } => match id.0 as u8 {
-                // P1 keyboard trackball roll: held direction keys.
+                // Keyboard trackball roll for both players: held direction
+                // keys.
                 INPUT_P1_TRACK_LEFT => self.trackball[0].set_held(false, pressed),
                 INPUT_P1_TRACK_RIGHT => self.trackball[0].set_held(true, pressed),
                 INPUT_P1_TRACK_UP => self.trackball[1].set_held(false, pressed),
                 INPUT_P1_TRACK_DOWN => self.trackball[1].set_held(true, pressed),
+                INPUT_P2_TRACK_LEFT => self.trackball[2].set_held(false, pressed),
+                INPUT_P2_TRACK_RIGHT => self.trackball[2].set_held(true, pressed),
+                INPUT_P2_TRACK_UP => self.trackball[3].set_held(false, pressed),
+                INPUT_P2_TRACK_DOWN => self.trackball[3].set_held(true, pressed),
                 _ => {}
             },
             InputEvent::Relative { id, delta } => {
@@ -920,6 +973,30 @@ mod tests {
             stepped.ports.trackball.each_ref().map(|c| c.counter()),
             whole.ports.trackball.each_ref().map(|c| c.counter())
         );
+    }
+
+    /// P2's keys roll P2's trackball, X reversed like P1's, and leave P1's
+    /// alone.
+    #[test]
+    fn p2_keys_roll_the_p2_trackball() {
+        let mut sys = MarbleSystem::new();
+        for (id, pressed) in [(INPUT_P2_TRACK_RIGHT, true), (INPUT_P2_TRACK_DOWN, true)] {
+            sys.handle_input(InputEvent::Button {
+                id: InputId(id as u16),
+                pressed,
+            });
+        }
+        sys.ports.begin_frame();
+        assert_eq!(
+            sys.ports.trackball.each_ref().map(|c| c.counter()),
+            [0, 0, (256 - TRACK_KEY_STEP) as u8, TRACK_KEY_STEP as u8]
+        );
+        let p2_right = MARBLE_CONTROLS
+            .iter()
+            .find(|c| c.stable_name == "p2_track_right")
+            .expect("a P2 roll control");
+        assert_eq!(p2_right.player, Some(2));
+        assert_eq!(p2_right.default_bindings, crate::input_defaults::P2_RIGHT);
     }
 
     #[test]
