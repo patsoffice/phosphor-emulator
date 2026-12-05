@@ -95,7 +95,14 @@ impl Video {
         if fullscreen {
             builder.fullscreen();
         }
-        let window = builder.build().expect("Failed to create window");
+        let mut window = builder.build().expect("Failed to create window");
+        // The creation flag alone does not reach fullscreen on every backend
+        // (seen dropped intermittently on Wayland), so request it explicitly:
+        // a no-op where the flag already worked, the actual switch where it
+        // did not. A denial leaves a working window, not a crash.
+        if fullscreen && window.set_fullscreen(true).is_err() {
+            log::warn!("fullscreen request denied: continuing windowed");
+        }
 
         let gl_ctx = window
             .gl_create_context()
