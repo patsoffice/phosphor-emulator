@@ -13,7 +13,7 @@ machine-agnostic: it receives a `Box<dyn Machine>` from
 `phosphor_machines::registry`, then drives display, audio, input, debug, save
 states, NVRAM, and profiling through trait methods.
 
-That shape has worked well because the SDL2 front end can stay simple. The
+That shape has worked well because the SDL3 front end can stay simple. The
 cost is that `Machine` has become the place every optional runtime feature is
 added. Today `Machine` requires several subtraits and also carries optional
 methods directly:

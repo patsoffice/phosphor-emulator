@@ -305,7 +305,7 @@ pub enum InputKind {
 
 /// A keyboard key, mirrored from common SDL scancodes but free of any SDL
 /// dependency so `phosphor-core` stays platform-agnostic. The frontend
-/// translates these into `sdl2::keyboard::Scancode`.
+/// translates these into `sdl3::keyboard::Scancode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum KeyId {
@@ -318,7 +318,7 @@ pub enum KeyId {
 }
 
 /// A gamepad button, free of SDL dependency. Mirrors the SDL game-controller
-/// button set; the frontend translates these into `sdl2::controller::Button`.
+/// button set; the frontend translates these into `sdl3::gamepad::Button`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PadButton {
     A,

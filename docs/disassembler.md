@@ -7,7 +7,7 @@ Mario Bros 8049 sound program — and to diff against MAME or a datasheet while
 hunting a CPU/sound bug.
 
 It lives in [`tools/disasm`](../tools/disasm) as the `phosphor-disasm` crate and
-depends only on `phosphor-core` and `phosphor-machines` (no SDL2/C toolchain).
+depends only on `phosphor-core` and `phosphor-machines` (no SDL3/C toolchain).
 
 ## Building and running
 
