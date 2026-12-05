@@ -129,6 +129,15 @@ point rather than the authority.
 
 Game controllers are auto-mapped (D-pad, left stick, face buttons, right stick for twin-stick games). Place a [gamecontrollerdb.txt](https://github.com/mdqinc/SDL_GameControllerDB) in the working directory or `~/.config/phosphor/` for broader controller support.
 
+Two-player trackball games (Marble Madness, Skyhook) give each player a mouse:
+the first mouse to move drives player 1 and the second drives player 2, and a
+single mouse plays player 1 alone. One-player trackball and spinner games take
+any mouse. On a Linux Wayland session the compositor merges every mouse into
+one pointer, so telling them apart means reading them from `/dev/input`
+directly, which needs read access to those devices (usually membership of the
+`input` group, which also grants reading every keyboard). Without it, all mice
+drive player 1.
+
 > `.cargo/config.toml` sets the Homebrew library path for aarch64-apple-darwin automatically, so no manual `LIBRARY_PATH` is needed.
 
 ### Disassembling ROMs

@@ -323,6 +323,20 @@ pub fn run(
     // Mouse device ids seen so far, in first-seen order, backing the
     // per-mouse trackball slots (see `event_mouse_slot`).
     let mut known_mice: Vec<u32> = Vec::new();
+    // A Wayland session merges a seat's mice into one pointer, so a machine
+    // whose trackballs belong to different players reads the mice from evdev
+    // instead (see `evdev_mice`). That holds under either SDL backend: SDL
+    // picks X11 through XWayland when the compositor lacks wp_fifo_manager_v1
+    // (niri does), and XWayland exposes the seat as one pointer device too.
+    // Nowhere else needs it: native X11, Windows and macOS report each mouse
+    // through SDL.
+    let wayland_session = sdl_video.current_video_driver() == "wayland"
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut evdev_mice = (wayland_session
+        && input::mouse_axes_need_slots(machine.input_controls()))
+    .then(crate::evdev_mice::EvdevMice::open);
+    // Tracked from window events; the window is focused when it opens.
+    let mut window_focused = true;
     match gamepad_subsystem.gamepads() {
         Ok(ids) => {
             if ids.is_empty() {
@@ -715,13 +729,75 @@ pub fn run(
         // does both. None of that is in the recording.
         let replaying = movie_playback.is_some();
 
+        // Per-device mouse motion from evdev. It is read only while the
+        // window has the grabbed mouse, since evdev sees motion meant for
+        // other windows too, and drained otherwise so none of that lands
+        // later. Reading assigns slots in first-motion order, but the motion
+        // drives the game only once evdev is engaged: two different mice
+        // have moved, and a binding tells mice apart. Until then SDL's
+        // pointer drives it as before.
+        let evdev_motion = match evdev_mice.as_mut() {
+            Some(mice) if mouse_grabbed && window_focused => mice.poll(),
+            Some(mice) => {
+                mice.discard();
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let evdev_engaged = evdev_mice.as_ref().is_some_and(|m| m.engaged())
+            && bindings.has_slot_bound_mouse_axes();
+        let evdev_motion = if evdev_engaged {
+            evdev_motion
+        } else {
+            Vec::new()
+        };
+        // Each evdev report becomes a synthetic motion event carrying its
+        // slot, so it reaches rebind capture, dispatch, movie recording and
+        // playback suppression by exactly the path SDL motion takes.
+        let evdev_events = evdev_motion.into_iter().map(|(slot, xrel, yrel)| {
+            let event = Event::MouseMotion {
+                timestamp: 0,
+                window_id: 0,
+                which: 0,
+                mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
+                x: 0.0,
+                y: 0.0,
+                xrel,
+                yrel,
+            };
+            (event, Some(slot))
+        });
+
         // Poll all pending SDL events, translate to machine input
-        for event in event_pump.poll_iter() {
-            // Forward every event to egui first
-            video.process_event(event.clone());
+        for (event, evdev_slot) in event_pump
+            .poll_iter()
+            .map(|event| (event, None))
+            .chain(evdev_events)
+        {
+            match event {
+                Event::Window {
+                    win_event: WindowEvent::FocusGained,
+                    ..
+                } => window_focused = true,
+                Event::Window {
+                    win_event: WindowEvent::FocusLost,
+                    ..
+                } => window_focused = false,
+                _ => {}
+            }
+            if evdev_slot.is_none() {
+                // Forward every SDL event to egui first. Synthetic evdev
+                // motion has no pointer position to give it.
+                video.process_event(event.clone());
+                // While evdev is engaged, SDL's motion is the seat's merged
+                // pointer: egui's alone, never the game's.
+                if evdev_engaged && matches!(event, Event::MouseMotion { .. }) {
+                    continue;
+                }
+            }
             // Slot of the mouse that produced this event, for per-device
             // trackball routing and per-device rebind capture below.
-            let mouse_slot = event_mouse_slot(&event, &mut known_mice);
+            let mouse_slot = evdev_slot.or_else(|| event_mouse_slot(&event, &mut known_mice));
 
             // Hotkey capture: claim the next key press for the host action the
             // settings panel is waiting on. Must precede the hotkey arms, or

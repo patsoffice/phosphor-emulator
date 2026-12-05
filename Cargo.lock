@@ -1266,6 +1266,7 @@ dependencies = [
  "egui_glow",
  "env_logger",
  "gl",
+ "libc",
  "log",
  "phosphor-core",
  "phosphor-harness",

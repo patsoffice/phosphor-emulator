@@ -9,6 +9,7 @@ mod crt_gl;
 mod debug_ui;
 mod egui_sdl3;
 mod emulator;
+mod evdev_mice;
 mod gfxview;
 mod gl_util;
 mod headless;

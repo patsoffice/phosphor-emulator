@@ -27,3 +27,7 @@ dirs = "6"
 png = "0.18"
 log.workspace = true
 env_logger.workspace = true
+
+# evdev_mice reads /dev/input directly: O_NONBLOCK and the input_event layout.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

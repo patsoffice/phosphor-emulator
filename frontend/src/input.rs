@@ -352,6 +352,14 @@ impl BindingSet {
         })
     }
 
+    /// Whether any mouse axis is bound to one particular mouse, which is when
+    /// telling mice apart matters at all.
+    pub fn has_slot_bound_mouse_axes(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| matches!(b.physical, PhysicalInput::MouseAxis(_, Some(_))))
+    }
+
     /// Every binding, for callers that must walk the whole set (see [`resync`]).
     fn all(&self) -> impl Iterator<Item = &InputBinding> + '_ {
         self.bindings.iter()
@@ -831,7 +839,7 @@ fn pad_to_physical(pad: PadControl) -> PhysicalInput {
 /// only when mouse axes are defaulted for more than one player. Tying a
 /// one-player game's axis to slot 1 would leave every pointing device but
 /// the first to move unable to drive it.
-fn mouse_axes_need_slots(controls: &[InputControl]) -> bool {
+pub(crate) fn mouse_axes_need_slots(controls: &[InputControl]) -> bool {
     let mut players = controls
         .iter()
         .filter(|c| {
