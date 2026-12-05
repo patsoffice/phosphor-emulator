@@ -57,7 +57,11 @@ pub enum PhysicalInput {
     /// (distinct from `PadAxis`, which thresholds one direction into a button).
     PadFullAxis(Axis),
     MouseButtonInput(MouseButton),
-    MouseAxis(MouseAxis),
+    /// A mouse motion axis, and which mouse drives it. `None` takes every
+    /// mouse; `Some(n)` takes only the n-th mouse to move since boot (slots
+    /// are first-seen order and stable, so unplugging one does not renumber
+    /// the rest the way pads do).
+    MouseAxis(MouseAxis, Option<u8>),
 }
 
 impl PhysicalInput {
@@ -85,13 +89,16 @@ impl PhysicalInput {
                     _ => "left",
                 }
             ),
-            PhysicalInput::MouseAxis(axis) => format!(
-                "mouseaxis:{}",
-                match axis {
+            PhysicalInput::MouseAxis(axis, slot) => {
+                let axis = match axis {
                     MouseAxis::X => "x",
                     MouseAxis::Y => "y",
+                };
+                match slot {
+                    Some(n) => format!("mouseaxis:{axis}:{n}"),
+                    None => format!("mouseaxis:{axis}"),
                 }
-            ),
+            }
         }
     }
 
@@ -110,7 +117,10 @@ impl PhysicalInput {
             ),
             PhysicalInput::PadFullAxis(axis) => format!("Pad {axis:?}"),
             PhysicalInput::MouseButtonInput(mb) => format!("Mouse {mb:?}"),
-            PhysicalInput::MouseAxis(axis) => format!("Mouse {axis:?}"),
+            PhysicalInput::MouseAxis(axis, slot) => match slot {
+                Some(n) => format!("Mouse {axis:?} {n}"),
+                None => format!("Mouse {axis:?}"),
+            },
         }
     }
 
@@ -122,7 +132,7 @@ impl PhysicalInput {
             PhysicalInput::PadButton(_)
             | PhysicalInput::PadAxis(..)
             | PhysicalInput::PadFullAxis(_) => PhysicalCategory::Pad,
-            PhysicalInput::MouseButtonInput(_) | PhysicalInput::MouseAxis(_) => {
+            PhysicalInput::MouseButtonInput(_) | PhysicalInput::MouseAxis(..) => {
                 PhysicalCategory::Mouse
             }
         }
@@ -152,11 +162,30 @@ impl PhysicalInput {
                 "middle" => MouseButton::Middle,
                 _ => return None,
             })),
-            "mouseaxis" => Some(PhysicalInput::MouseAxis(match rest {
-                "x" => MouseAxis::X,
-                "y" => MouseAxis::Y,
-                _ => return None,
-            })),
+            "mouseaxis" => {
+                // Old tokens name no device and stay any-mouse. A device the
+                // token names but that does not read back as a slot degrades
+                // to any-mouse rather than dropping the binding.
+                let (axis, slot) = match rest.split_once(':') {
+                    Some((name, id)) => (
+                        match name {
+                            "x" => MouseAxis::X,
+                            "y" => MouseAxis::Y,
+                            _ => return None,
+                        },
+                        id.parse::<u8>().ok().filter(|&n| n > 0),
+                    ),
+                    None => (
+                        match rest {
+                            "x" => MouseAxis::X,
+                            "y" => MouseAxis::Y,
+                            _ => return None,
+                        },
+                        None,
+                    ),
+                };
+                Some(PhysicalInput::MouseAxis(axis, slot))
+            }
             _ => None,
         }
     }
@@ -306,10 +335,19 @@ impl BindingSet {
         })
     }
 
-    /// Relative-mouse-axis targets for `axis`, as (control, scale).
-    pub fn mouse_axis_targets(&self, axis: MouseAxis) -> impl Iterator<Item = (InputId, f32)> + '_ {
+    /// Relative-mouse-axis targets for `axis` from the mouse in `slot`, as
+    /// (control, scale). A binding with no slot takes every mouse.
+    pub fn mouse_axis_targets(
+        &self,
+        axis: MouseAxis,
+        slot: Option<u8>,
+    ) -> impl Iterator<Item = (InputId, f32)> + '_ {
         self.bindings.iter().filter_map(move |b| match b.physical {
-            PhysicalInput::MouseAxis(a) if a == axis => Some((b.target, b.scale)),
+            PhysicalInput::MouseAxis(a, bound)
+                if a == axis && (bound == slot || bound.is_none()) =>
+            {
+                Some((b.target, b.scale))
+            }
             _ => None,
         })
     }
@@ -334,7 +372,10 @@ impl BindingSet {
                 let physical = match *binding {
                     DefaultBinding::Key(key) => PhysicalInput::Key(key_to_scancode(key)),
                     DefaultBinding::Pad(pad) => pad_to_physical(pad),
-                    DefaultBinding::Mouse(mouse) => mouse_to_physical(mouse),
+                    // A mouse axis defaults to its player's mouse (P1 takes
+                    // the first, P2 the second, unbound while it is absent);
+                    // buttons stay any-mouse.
+                    DefaultBinding::Mouse(mouse) => mouse_to_physical(mouse, control.player),
                 };
                 set.bindings
                     .push(make_binding(physical, control.id, control.player));
@@ -555,8 +596,14 @@ pub struct DispatchCtx {
     ///
     /// Resolved by the caller from the SDL instance id, because slot
     /// assignment is connection-order bookkeeping the dispatch layer does not
-    /// own. `None` for keyboard and mouse events, which have no slot.
+    /// own. `None` for keyboard events and for pads that need no routing.
     pub pad_slot: Option<u8>,
+    /// Slot of the mouse that produced this event, when it came from one.
+    ///
+    /// Resolved by the caller from the SDL mouse id, because slot assignment
+    /// is first-seen bookkeeping the dispatch layer does not own. `None` for
+    /// anything but a mouse motion or button event.
+    pub mouse_slot: Option<u8>,
 }
 
 /// Translate one SDL event into machine input, returning `true` when the event
@@ -650,11 +697,11 @@ pub fn dispatch<M: InputConfigurable + ?Sized>(
         // route motion unconditionally — egui's `wants_pointer` would otherwise
         // report the warped cursor as "over an area" and swallow every delta.
         Event::MouseMotion { xrel, yrel, .. } if ctx.mouse_grabbed => {
-            for (id, scale) in bindings.mouse_axis_targets(MouseAxis::X) {
+            for (id, scale) in bindings.mouse_axis_targets(MouseAxis::X, ctx.mouse_slot) {
                 let delta = *xrel * scale;
                 machine.handle_input(InputEvent::Relative { id, delta });
             }
-            for (id, scale) in bindings.mouse_axis_targets(MouseAxis::Y) {
+            for (id, scale) in bindings.mouse_axis_targets(MouseAxis::Y, ctx.mouse_slot) {
                 let delta = *yrel * scale;
                 machine.handle_input(InputEvent::Relative { id, delta });
             }
@@ -743,7 +790,7 @@ pub fn resync<M: InputConfigurable + ?Sized>(
                 continue;
             }
             // Relative motion has no "current value" to re-assert.
-            PhysicalInput::MouseAxis(_) => continue,
+            PhysicalInput::MouseAxis(..) => continue,
         };
 
         match digital.iter_mut().find(|(id, _)| *id == binding.target) {
@@ -775,13 +822,13 @@ fn pad_to_physical(pad: PadControl) -> PhysicalInput {
     }
 }
 
-fn mouse_to_physical(mouse: MouseControl) -> PhysicalInput {
+fn mouse_to_physical(mouse: MouseControl, slot: Option<u8>) -> PhysicalInput {
     match mouse {
         MouseControl::Left => PhysicalInput::MouseButtonInput(MouseButton::Left),
         MouseControl::Right => PhysicalInput::MouseButtonInput(MouseButton::Right),
         MouseControl::Middle => PhysicalInput::MouseButtonInput(MouseButton::Middle),
-        MouseControl::AxisX => PhysicalInput::MouseAxis(MouseAxis::X),
-        MouseControl::AxisY => PhysicalInput::MouseAxis(MouseAxis::Y),
+        MouseControl::AxisX => PhysicalInput::MouseAxis(MouseAxis::X, slot),
+        MouseControl::AxisY => PhysicalInput::MouseAxis(MouseAxis::Y, slot),
     }
 }
 
@@ -923,11 +970,17 @@ mod tests {
         BindingSet { bindings }
     }
 
-    fn ctx(egui_wants_keyboard: bool, mouse_grabbed: bool, pad_slot: Option<u8>) -> DispatchCtx {
+    fn ctx(
+        egui_wants_keyboard: bool,
+        mouse_grabbed: bool,
+        pad_slot: Option<u8>,
+        mouse_slot: Option<u8>,
+    ) -> DispatchCtx {
         DispatchCtx {
             egui_wants_keyboard,
             mouse_grabbed,
             pad_slot,
+            mouse_slot,
         }
     }
 
@@ -978,7 +1031,7 @@ mod tests {
             &key_down(Scancode::Left),
             &bindings,
             &mut rec,
-            ctx(true, false, None),
+            ctx(true, false, None, None),
             &mut DispatchState::default(),
         );
         assert!(!consumed);
@@ -997,7 +1050,7 @@ mod tests {
             &key_up(Scancode::Left),
             &bindings,
             &mut rec,
-            ctx(true, false, None),
+            ctx(true, false, None, None),
             &mut DispatchState::default(),
         );
         assert!(consumed);
@@ -1019,7 +1072,7 @@ mod tests {
                 &mouse_up(MouseButton::Left),
                 &bindings,
                 &mut rec,
-                ctx(false, grabbed, None),
+                ctx(false, grabbed, None, None),
                 &mut DispatchState::default(),
             );
             assert!(consumed, "grabbed={grabbed}");
@@ -1045,7 +1098,7 @@ mod tests {
             &event(-30_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         // Only the crossed direction is announced. The opposite direction was
@@ -1059,7 +1112,7 @@ mod tests {
             &event(-1_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         assert_eq!(rec.seen, vec![]);
@@ -1067,7 +1120,10 @@ mod tests {
 
     #[test]
     fn mouse_motion_applies_scale_and_needs_the_grab() {
-        let mut bindings = set(vec![binding(PhysicalInput::MouseAxis(MouseAxis::X), 1)]);
+        let mut bindings = set(vec![binding(
+            PhysicalInput::MouseAxis(MouseAxis::X, None),
+            1,
+        )]);
         bindings.bindings[0].scale = 2.5;
         let event = Event::MouseMotion {
             timestamp: 0,
@@ -1085,7 +1141,7 @@ mod tests {
             &event,
             &bindings,
             &mut rec,
-            ctx(false, true, None),
+            ctx(false, true, None, None),
             &mut DispatchState::default(),
         );
         assert!(consumed);
@@ -1097,11 +1153,98 @@ mod tests {
             &event,
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         assert!(!consumed);
         assert!(rec.relative.is_empty());
+    }
+
+    fn mouse_move(which: u32, xrel: f32, yrel: f32) -> Event {
+        Event::MouseMotion {
+            timestamp: 0,
+            window_id: 0,
+            which,
+            mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
+            x: 0.0,
+            y: 0.0,
+            xrel,
+            yrel,
+        }
+    }
+
+    #[test]
+    fn two_mice_drive_their_own_trackball_axes() {
+        let bindings = set(vec![
+            binding(PhysicalInput::MouseAxis(MouseAxis::X, Some(1)), 1),
+            binding(PhysicalInput::MouseAxis(MouseAxis::X, Some(2)), 2),
+            binding(PhysicalInput::MouseAxis(MouseAxis::Y, None), 3),
+        ]);
+
+        // Mouse 1 drives player 1; the any-mouse Y binding follows it too.
+        let mut rec = Recorder::default();
+        let consumed = dispatch(
+            &mouse_move(10, 4.0, 2.0),
+            &bindings,
+            &mut rec,
+            ctx(false, true, None, Some(1)),
+            &mut DispatchState::default(),
+        );
+        assert!(consumed);
+        assert_eq!(rec.relative, vec![(1, 4.0), (3, 2.0)]);
+
+        // Mouse 2 drives player 2; the any-mouse Y binding follows it too.
+        let mut rec = Recorder::default();
+        let consumed = dispatch(
+            &mouse_move(20, 4.0, 2.0),
+            &bindings,
+            &mut rec,
+            ctx(false, true, None, Some(2)),
+            &mut DispatchState::default(),
+        );
+        assert!(consumed);
+        assert_eq!(rec.relative, vec![(2, 4.0), (3, 2.0)]);
+    }
+
+    #[test]
+    fn old_mouseaxis_tokens_bind_any_mouse() {
+        assert_eq!(
+            PhysicalInput::from_token("mouseaxis:x"),
+            Some(PhysicalInput::MouseAxis(MouseAxis::X, None))
+        );
+        // An any-mouse binding answers every mouse.
+        let bindings = set(vec![binding(
+            PhysicalInput::MouseAxis(MouseAxis::Y, None),
+            1,
+        )]);
+        for slot in [Some(1), Some(2)] {
+            let mut rec = Recorder::default();
+            assert!(dispatch(
+                &mouse_move(7, 0.0, 3.0),
+                &bindings,
+                &mut rec,
+                ctx(false, true, None, slot),
+                &mut DispatchState::default()
+            ));
+            assert_eq!(rec.relative, vec![(1, 3.0)]);
+        }
+    }
+
+    #[test]
+    fn stale_mouse_device_ids_fall_back_to_any_mouse() {
+        // Unparseable or zero slot: the binding loads, unrestricted.
+        assert_eq!(
+            PhysicalInput::from_token("mouseaxis:x:bogus"),
+            Some(PhysicalInput::MouseAxis(MouseAxis::X, None))
+        );
+        assert_eq!(
+            PhysicalInput::from_token("mouseaxis:x:0"),
+            Some(PhysicalInput::MouseAxis(MouseAxis::X, None))
+        );
+        // A well-formed slot survives the round trip.
+        let slotted = PhysicalInput::MouseAxis(MouseAxis::X, Some(2));
+        assert_eq!(slotted.to_token(), "mouseaxis:x:2");
+        assert_eq!(PhysicalInput::from_token("mouseaxis:x:2"), Some(slotted));
     }
 
     #[test]
@@ -1125,7 +1268,7 @@ mod tests {
             &event(edge),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         assert_eq!(rec.absolute, vec![]);
@@ -1134,7 +1277,7 @@ mod tests {
             &event(edge + 4_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         assert_eq!(rec.absolute.len(), 1);
@@ -1146,7 +1289,7 @@ mod tests {
             &event(-32_768),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         assert_eq!(rec.absolute.len(), 1);
@@ -1159,7 +1302,7 @@ mod tests {
             &event(1_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         assert_eq!(rec.absolute, vec![]);
@@ -1184,7 +1327,7 @@ mod tests {
             },
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut DispatchState::default(),
         );
         assert_eq!(rec.seen, vec![(1, true)]);
@@ -1319,7 +1462,7 @@ mod tests {
             &key_down(Scancode::Left),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         assert_eq!(rec.seen, vec![(1, true)]);
@@ -1335,7 +1478,7 @@ mod tests {
                 },
                 &bindings,
                 &mut rec,
-                ctx(false, false, None),
+                ctx(false, false, None, None),
                 &mut state,
             );
         }
@@ -1368,7 +1511,7 @@ mod tests {
             &event(-30_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         // Still deflected — no repeat.
@@ -1376,7 +1519,7 @@ mod tests {
             &event(-31_000),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         // Back to center — one release.
@@ -1384,14 +1527,14 @@ mod tests {
             &event(0),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
         dispatch(
             &event(10),
             &bindings,
             &mut rec,
-            ctx(false, false, None),
+            ctx(false, false, None, None),
             &mut state,
         );
 
@@ -1588,7 +1731,7 @@ mod tests {
             &event,
             &bindings,
             &mut rec,
-            ctx(false, false, Some(2)),
+            ctx(false, false, Some(2), None),
             &mut DispatchState::default(),
         );
         assert_eq!(rec.seen, vec![(2, true)], "slot 2's pad drove player 1");
@@ -1603,7 +1746,7 @@ mod tests {
             &quit,
             &bindings,
             &mut rec,
-            ctx(false, true, None),
+            ctx(false, true, None, None),
             &mut DispatchState::default()
         ));
         assert!(rec.seen.is_empty());
@@ -1686,7 +1829,7 @@ mod tests {
     #[test]
     fn resync_skips_mouse_axes() {
         let bindings = set(vec![
-            binding(PhysicalInput::MouseAxis(MouseAxis::X), 1),
+            binding(PhysicalInput::MouseAxis(MouseAxis::X, None), 1),
             binding(PhysicalInput::Key(Scancode::Left), 2),
         ]);
 
@@ -1751,8 +1894,10 @@ mod tests {
             PhysicalInput::MouseButtonInput(MouseButton::Left),
             PhysicalInput::MouseButtonInput(MouseButton::Right),
             PhysicalInput::MouseButtonInput(MouseButton::Middle),
-            PhysicalInput::MouseAxis(MouseAxis::X),
-            PhysicalInput::MouseAxis(MouseAxis::Y),
+            PhysicalInput::MouseAxis(MouseAxis::X, None),
+            PhysicalInput::MouseAxis(MouseAxis::Y, None),
+            PhysicalInput::MouseAxis(MouseAxis::X, Some(2)),
+            PhysicalInput::MouseAxis(MouseAxis::Y, Some(1)),
         ];
         for c in cases {
             let token = c.to_token();

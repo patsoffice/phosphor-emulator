@@ -88,10 +88,12 @@ fn step_key_hints(host: &HostBindings) -> debug_ui::StepKeyHints {
 /// analog control, or one signed direction standing in for a button.
 /// `mouse_grabbed` gates mouse-motion capture — ungrabbed, the cursor is
 /// travelling toward the Rebind button and would capture itself.
+/// `mouse_slot` names the device a captured mouse axis is bound to.
 fn capture_physical(
     event: &Event,
     analog_target: bool,
     mouse_grabbed: bool,
+    mouse_slot: Option<u8>,
 ) -> Option<PhysicalInput> {
     match event {
         Event::KeyDown {
@@ -121,11 +123,14 @@ fn capture_physical(
         Event::MouseMotion { xrel, yrel, .. }
             if analog_target && mouse_grabbed && (xrel.abs() > 8.0 || yrel.abs() > 8.0) =>
         {
-            Some(PhysicalInput::MouseAxis(if xrel.abs() > yrel.abs() {
-                MouseAxis::X
-            } else {
-                MouseAxis::Y
-            }))
+            Some(PhysicalInput::MouseAxis(
+                if xrel.abs() > yrel.abs() {
+                    MouseAxis::X
+                } else {
+                    MouseAxis::Y
+                },
+                mouse_slot,
+            ))
         }
         _ => None,
     }
@@ -182,6 +187,26 @@ impl input::DeviceState for SdlDevices<'_> {
             .as_ref()
             .is_some_and(|m| m.is_mouse_button_pressed(button))
     }
+}
+
+/// Slot of the mouse that produced `event`, if it came from one.
+///
+/// Slots follow first-seen order and are stable while the app runs: unplugging
+/// a mouse does not renumber the rest (unlike pads, whose slots follow
+/// connection order), so a P2 bound to the second mouse keeps it across a
+/// reconnect of the first.
+fn event_mouse_slot(event: &Event, known: &mut Vec<u32>) -> Option<u8> {
+    let which = match event {
+        Event::MouseMotion { which, .. }
+        | Event::MouseButtonDown { which, .. }
+        | Event::MouseButtonUp { which, .. } => *which,
+        _ => return None,
+    };
+    let pos = known.iter().position(|&id| id == which).unwrap_or_else(|| {
+        known.push(which);
+        known.len() - 1
+    });
+    u8::try_from(pos + 1).ok()
 }
 
 /// Slot of the pad that produced `event`, if it came from one.
@@ -278,6 +303,9 @@ pub fn run(
         }
     }
     let mut controllers: Vec<sdl3::gamepad::Gamepad> = Vec::new();
+    // Mouse device ids seen so far, in first-seen order, backing the
+    // per-mouse trackball slots (see `event_mouse_slot`).
+    let mut known_mice: Vec<u32> = Vec::new();
     match gamepad_subsystem.gamepads() {
         Ok(ids) => {
             if ids.is_empty() {
@@ -674,6 +702,9 @@ pub fn run(
         for event in event_pump.poll_iter() {
             // Forward every event to egui first
             video.process_event(event.clone());
+            // Slot of the mouse that produced this event, for per-device
+            // trackball routing and per-device rebind capture below.
+            let mouse_slot = event_mouse_slot(&event, &mut known_mice);
 
             // Hotkey capture: claim the next key press for the host action the
             // settings panel is waiting on. Must precede the hotkey arms, or
@@ -731,7 +762,7 @@ pub fn run(
                             c.id == target && matches!(c.kind, InputKind::AnalogAxis { .. })
                         });
                         if let Some(physical) =
-                            capture_physical(&event, analog_target, mouse_grabbed)
+                            capture_physical(&event, analog_target, mouse_grabbed, mouse_slot)
                         {
                             bindings.rebind(machine.input_controls(), target, physical);
                             settings_state.capturing = None;
@@ -1181,6 +1212,7 @@ pub fn run(
                         egui_wants_keyboard: video.wants_keyboard(),
                         mouse_grabbed,
                         pad_slot: event_pad_slot(&other, &controllers),
+                        mouse_slot,
                     };
                     // While recording, the machine is reached through a tee that
                     // captures every call on the way past. `dispatch` itself is
