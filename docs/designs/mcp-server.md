@@ -417,12 +417,40 @@ records, filtered by kind and capped. `run_frames {stop_on_hang}` feeds each
 started CPU's end-of-frame PC to core's `HangDetector` and stops on the first
 report; a watchdog reset starts the count over.
 
+## Video introspection (`.8`)
+
+**A generic hook, board-specific content.** `MachineDebug::debug_video`
+returns an optional `&dyn VideoDebug` (core's `debug_video` module), `None` by
+default, the same shape as `debug_bus`: no board that has not described its
+video changes at all. A `VideoDebug` returns named tables whose columns are
+the board's own (a sprite list on one board is not another's), its layer
+names, a render with chosen layers, and its palette. A System 1 specific tool
+was the alternative; it would have needed a downcast the registry's
+`dyn FrontendMachine` does not offer, and the next board would have needed
+another.
+
+**System 1 renders layers from the registers each row was drawn with.** The
+first version rendered from the live registers and disagreed with the
+screenshot on 35 % of Marble Madness's attract-mode pixels: the game writes
+the scroll pair and swaps the motion-object bank in vertical blank, so at a
+frame boundary the live values are the next frame's, and the attract mode
+scrolls a row a frame. The board now records the four registers a row uses
+as the live pass draws it (`row_regs`, `#[save_skip]`, written by the live
+path and never read by it, so it is a record and not a latch), and the
+layer render reads them over video RAM as it stands now. All three layers
+then match the screenshot pixel for pixel on that same frame. The sprite
+table follows the same rule: it lists the bank the screen was drawn from and
+notes when the game has already switched.
+
+The motion-object pass was split into the list walk (`mo_row`) and the merge
+so a layer render can take the objects alone; the draw functions take their
+registers as an argument. The golden frames of Marble Madness and Road
+Runner are byte-identical across both changes.
+
 ## Later slices
 
 Each has its own beads child with the details.
 
-- **`.8` System 1 video introspection**: the decoded motion-object list,
-  scroll and bank state, screenshots by layer.
 - **`.9` Live attach to the SDL frontend**, through the session command
   drain. `session-commands.md` lists an MCP server as a frontend non-goal,
   so this needs its own short design first.

@@ -8,6 +8,7 @@ use super::address_space16::AddressSpace16;
 use super::clock_tree::ClockTree;
 use super::debug::BusDebug;
 use super::debug_trace::DebugTrace;
+use super::debug_video::VideoDebug;
 use super::save_state::SaveError;
 use super::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 
@@ -496,6 +497,13 @@ pub trait MachineDebug {
     /// Number of clock ticks per frame (used by debug UI for cycle counting in run mode).
     fn cycles_per_frame(&self) -> u64 {
         0
+    }
+
+    /// The board's video state as data, for a debugger: register and sprite
+    /// tables, the palette, and renders by layer. `None` (the default) for a
+    /// board that has not described its video.
+    fn debug_video(&self) -> Option<&dyn VideoDebug> {
+        None
     }
 
     /// Advance one cycle. Returns bitmask of CPUs at instruction boundaries.

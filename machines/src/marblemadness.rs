@@ -1296,6 +1296,124 @@ mod tests {
         );
     }
 
+    /// The sprite scene with the playfield pen colored too, so every layer
+    /// has something distinct to show: sprite pixel (0,0) green over a red
+    /// playfield.
+    fn layered_scene() -> MarbleSystem {
+        let mut sys = sprite_test_system(5);
+        let palette = sys.board.map.region_data_mut(Region::Palette);
+        palette[0x105 * 2] = 0xF0; // motion-object pen 5: green
+        palette[0x105 * 2 + 1] = 0xF0;
+        palette[0x200 * 2] = 0xFF; // playfield index 0x200: red
+        palette[0x200 * 2 + 1] = 0x00;
+        scan_frame(&mut sys);
+        sys
+    }
+
+    #[test]
+    fn rendering_every_layer_reproduces_the_live_frame() {
+        use phosphor_core::core::machine::MachineDebug;
+        let sys = layered_scene();
+        let (w, h) = sys.display_size();
+        let mut live = vec![0u8; (w * h * 3) as usize];
+        sys.render_frame(&mut live);
+        let mut layered = vec![1u8; live.len()];
+        let video = sys.debug_video().expect("System 1 describes its video");
+        video
+            .render_layers(&["playfield", "motion_objects", "alpha"], &mut layered)
+            .unwrap();
+        assert!(
+            live == layered,
+            "a static frame renders the same either way"
+        );
+    }
+
+    /// The game rewrites the scroll and swaps the sprite bank in vertical
+    /// blank, after the frame's rows are drawn. A layer render must still
+    /// show the frame on screen, not one drawn with the next frame's
+    /// registers.
+    #[test]
+    fn registers_rewritten_after_the_frame_do_not_move_the_layer_render() {
+        use phosphor_core::core::machine::MachineDebug;
+        let mut sys = layered_scene();
+        let (w, h) = sys.display_size();
+        let mut live = vec![0u8; (w * h * 3) as usize];
+        sys.render_frame(&mut live);
+
+        // As if written in vertical blank for the next frame: a scroll, and a
+        // switch to an empty sprite bank.
+        sys.board.yscroll = 3;
+        sys.board.xscroll = 5;
+        sys.board.bankselect = 1 << 3;
+
+        let video = sys.debug_video().unwrap();
+        let mut layered = vec![1u8; live.len()];
+        video
+            .render_layers(&["playfield", "motion_objects", "alpha"], &mut layered)
+            .unwrap();
+        assert!(live == layered, "the render follows the drawn registers");
+
+        let tables = video.video_tables();
+        let drawn = &tables[1];
+        assert_eq!(drawn.rows[0][2], "$0000", "row 0 drew with y scroll 0");
+        assert!(drawn.notes[0].contains("set them for the next frame"));
+        let mos = &tables[2];
+        assert!(
+            mos.title.starts_with("motion objects (bank 0"),
+            "the drawn bank"
+        );
+        assert!(
+            mos.notes
+                .iter()
+                .any(|n| n.contains("switched to bank 1 for the next frame")),
+            "{:?}",
+            mos.notes
+        );
+    }
+
+    #[test]
+    fn each_layer_renders_alone_on_black() {
+        use phosphor_core::core::machine::MachineDebug;
+        let sys = layered_scene();
+        let video = sys.debug_video().unwrap();
+        let (w, h) = sys.display_size();
+        let mut buf = vec![0u8; (w * h * 3) as usize];
+
+        video.render_layers(&["motion_objects"], &mut buf).unwrap();
+        assert_eq!(&buf[0..3], &[0, 254, 0], "the sprite pixel");
+        assert_eq!(&buf[3..6], &[0, 0, 0], "black where no sprite draws");
+
+        video.render_layers(&["playfield"], &mut buf).unwrap();
+        assert_eq!(&buf[0..3], &buf[3..6], "no sprite in the playfield layer");
+        assert_ne!(&buf[3..6], &[0, 0, 0], "the playfield's own color");
+
+        let err = video.render_layers(&["sprites"], &mut buf).unwrap_err();
+        assert!(err.contains("motion_objects"), "{err}");
+    }
+
+    #[test]
+    fn the_video_tables_read_the_sprite_list_and_registers() {
+        use phosphor_core::core::machine::MachineDebug;
+        let sys = layered_scene();
+        let tables = sys.debug_video().unwrap().video_tables();
+        let regs = &tables[0];
+        assert_eq!(regs.title, "video registers");
+        assert!(regs.rows[0][2].contains("motion-object bank 0 (list at $A02000)"));
+        assert_eq!(tables[1].title, "as the last frame was drawn");
+        let mos = &tables[2];
+        assert!(mos.title.starts_with("motion objects (bank 0"));
+        // Entry 0 at (0,0), one 8x8 tile, low priority, linking to itself.
+        assert_eq!(
+            &mos.rows[0][..10],
+            &["0", "0", "0", "0", "8x8", "$0000", "0", "1", "low", ""]
+        );
+        assert_eq!(mos.rows.len(), 1, "the list ends where it links back");
+        assert!(mos.notes[0].contains("loops back to entry 0 after 1"));
+        let pal = sys.debug_video().unwrap().palette();
+        assert_eq!(pal.len(), 1024);
+        assert_eq!(pal[0x105].raw, 0xF0F0);
+    }
+
     #[test]
     fn slip_interrupt_fires_at_timer_scanline() {
         let mut sys = MarbleSystem::new();

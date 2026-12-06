@@ -365,9 +365,31 @@ macro_rules! system1_machine {
             }
         }
 
-        // Renderable / AudioSource / MachineDebug delegate to the board
-        // (24-bit, 16-bit-data bus).
-        $crate::impl_board_delegation!($name, board, $crate::atari_system1::TIMING);
+        // Renderable and AudioSource delegate to the board (24-bit,
+        // 16-bit-data bus). MachineDebug is written out because it also
+        // hands debuggers the board's video description.
+        $crate::impl_board_renderable!($name, board, $crate::atari_system1::TIMING);
+        $crate::impl_board_audio!($name, board);
+
+        impl phosphor_core::core::machine::MachineDebug for $name {
+            fn debug_bus(&self) -> Option<&dyn phosphor_core::core::debug::BusDebug> {
+                Some(self)
+            }
+            fn debug_bus_mut(&mut self) -> Option<&mut dyn phosphor_core::core::debug::BusDebug> {
+                Some(self)
+            }
+            fn cycles_per_frame(&self) -> u64 {
+                $crate::atari_system1::TIMING.cycles_per_frame()
+            }
+            fn debug_tick(&mut self) -> u32 {
+                self.step_cycle()
+            }
+            fn debug_video(
+                &self,
+            ) -> Option<&dyn phosphor_core::core::debug_video::VideoDebug> {
+                Some(&self.board)
+            }
+        }
 
         impl phosphor_core::core::machine::MachineCore for $name {
             $crate::machine_core_metadata!(

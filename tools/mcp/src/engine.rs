@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::debug_hang::HangDetector;
 use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind};
+use phosphor_core::core::debug_video::VideoTable;
 use phosphor_core::core::machine::{FrontendMachine, MachineCore};
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use phosphor_machines::MarbleSystem;
@@ -60,6 +61,8 @@ pub const MAX_DISASM: usize = 256;
 pub const MAX_FRAMES: usize = 32;
 /// Most lines one `events` returns.
 pub const MAX_EVENTS: usize = 2000;
+/// Most palette entries one `video` lists.
+pub const MAX_PALETTE: usize = 256;
 /// Widest `watch` range, in bytes.
 pub const MAX_WATCH_LEN: u32 = 4096;
 /// How many frames of cycles a `trace` may run before giving up on finding
@@ -2652,6 +2655,93 @@ impl Engine {
         Ok(vec![Out::Png(png), Out::Text(s)])
     }
 
+    /// `video`: what the board is drawing, as data. With no `layers`, the
+    /// board's tables (registers, sprite list, palette banks) as text; with
+    /// `layers`, a render of the frame on screen with only those layers, as
+    /// a PNG. `palette` lists entries `(first, count)` too.
+    pub fn video(
+        &mut self,
+        layers: Option<&[String]>,
+        palette: Option<(usize, usize)>,
+    ) -> ToolResult {
+        let machine = self.boot.machine().to_string();
+        let mid = self.mid_note();
+        let frame = self.frame();
+        let Some(video) = self.session.machine().debug_video() else {
+            return Err(format!(
+                "{machine} does not describe its video to debuggers; screenshot shows the picture"
+            ));
+        };
+        let known = video.video_layers();
+        let mut out = Vec::new();
+        let mut s = format!("video state at frame {frame}\n");
+        if let Some(note) = &mid {
+            let _ = writeln!(s, "{note}");
+        }
+
+        if let Some(layers) = layers {
+            let names: Vec<&str> = layers.iter().map(String::as_str).collect();
+            let (w, h) = self.session.display_size();
+            let mut buf = vec![0u8; w as usize * h as usize * 3];
+            video.render_layers(&names, &mut buf)?;
+            let png = self.session.encode_png(&buf)?;
+            let _ = writeln!(
+                s,
+                "layers {} of {} (black where none of them draws), each row with the \
+                 registers it was drawn with, over video RAM as it stands now: what the game \
+                 rewrote in RAM since the rows were drawn can differ from the screenshot",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                },
+                known.join(", ")
+            );
+            out.push(Out::Png(png));
+        } else {
+            for t in video.video_tables() {
+                s.push('\n');
+                s.push_str(&format_table(&t));
+            }
+            let _ = writeln!(
+                s,
+                "\nlayers for video {{layers: [...]}}: {}",
+                known.join(", ")
+            );
+        }
+
+        if let Some((first, count)) = palette {
+            let entries = video.palette();
+            let end = first
+                .saturating_add(count.min(MAX_PALETTE))
+                .min(entries.len());
+            if first >= entries.len() {
+                return Err(format!(
+                    "palette_from {first} is past the last entry ({})",
+                    entries.len() - 1
+                ));
+            }
+            let _ = writeln!(s, "\npalette ${first:03X}-${:03X}: raw word, RGB", end - 1);
+            for (i, e) in entries[first..end].iter().enumerate() {
+                let (r, g, b) = e.rgb;
+                let _ = writeln!(
+                    s,
+                    "  ${:03X}  ${:04X}  #{r:02X}{g:02X}{b:02X}",
+                    first + i,
+                    e.raw
+                );
+            }
+            if count > MAX_PALETTE {
+                let _ = writeln!(
+                    s,
+                    "(truncated: {count} asked, {MAX_PALETTE} shown; continue from ${end:03X})"
+                );
+            }
+        }
+        out.push(Out::Text(s.trim_end().to_string()));
+        Ok(out)
+    }
+
     /// `trace`: step `cpu` through up to `count` instructions from where the
     /// machine is, after `skip` more run unreported, listing each with its
     /// frame, cycle and PC, and watch hits between them.
@@ -3135,6 +3225,38 @@ fn is_address_register(name: &str) -> bool {
 /// `pc` is the address as [`Engine::at`] writes it, label included.
 fn trace_line(at: At, pc: &str, insn: &str) -> String {
     format!("frame {:>6} +{:>7}  {pc}  {insn}", at.0 + 1, at.1)
+}
+
+/// A board's video table as aligned text: title, header, rows, notes.
+fn format_table(t: &VideoTable) -> String {
+    let mut widths: Vec<usize> = t.columns.iter().map(|c| c.len()).collect();
+    for row in &t.rows {
+        for (i, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(i) {
+                *w = (*w).max(cell.len());
+            }
+        }
+    }
+    let line = |cells: &[String]| -> String {
+        let parts: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<w$}", w = widths.get(i).copied().unwrap_or(0)))
+            .collect();
+        format!("  {}\n", parts.join("  ").trim_end())
+    };
+    let mut s = format!("{}:\n", t.title);
+    s.push_str(&line(&t.columns));
+    for row in &t.rows {
+        s.push_str(&line(row));
+    }
+    if t.rows.is_empty() {
+        s.push_str("  (none)\n");
+    }
+    for n in &t.notes {
+        let _ = writeln!(s, "  ({n})");
+    }
+    s
 }
 
 fn note_dropped(s: &mut String, dropped: usize) {

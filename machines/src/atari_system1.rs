@@ -86,6 +86,7 @@ use std::collections::HashMap;
 use phosphor_core::audio::SampleRing;
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::debug::{DebugRegister, Debuggable};
+use phosphor_core::core::debug_video::{PaletteEntry, VideoDebug, VideoTable};
 use phosphor_core::core::save_state::{SaveError, Saveable, StateReader, StateWriter};
 use phosphor_core::core::{AccessKind, AddressSpace32};
 use phosphor_core::core::{
@@ -377,6 +378,10 @@ pub(crate) const VBLANK_SCANLINE: u16 = 240;
 /// blanked.
 const VISIBLE_WIDTH: usize = TIMING.display_width as usize; // 336
 const VISIBLE_HEIGHT: usize = TIMING.display_height as usize; // 240
+/// A motion-object row pixel no sprite covers.
+const MO_TRANSPARENT: u16 = 0xFFFF;
+/// The motion-object priority flag OR'd into a row pixel (bit 12).
+const MO_PRIORITY_BIT: u16 = 0x1000;
 
 // ---------------------------------------------------------------------------
 // AtariSystem1Board
@@ -709,6 +714,35 @@ pub struct AtariSystem1Board {
     /// the next frame overwrite every one of them.
     #[save_skip]
     pub(crate) framebuffer: Vec<u8>,
+
+    /// The video registers each visible row was drawn with, recorded by
+    /// [`render_scanline`](Self::render_scanline) for debuggers and never
+    /// read by the live picture.
+    ///
+    /// The game rewrites the scroll pair and swaps the motion-object bank
+    /// during vertical blank, so at a frame boundary the live registers
+    /// already describe the next frame. A layer render from them would
+    /// disagree with the frame on screen whenever the playfield scrolls
+    /// (Marble's attract mode moves it a row a frame). Rendering from this
+    /// record instead makes a layer render agree with the screen wherever only
+    /// registers moved; video RAM is still read as it stands now.
+    ///
+    /// This is a record of what the beam did, not a latch: the row pass writes
+    /// it and nothing on the live path reads it. Derived, so not saved, and
+    /// like the framebuffer it describes the last drawn frame only once one
+    /// has been drawn after a load.
+    #[save_skip]
+    pub(crate) row_regs: Vec<RowRegs>,
+}
+
+/// The video registers a row is drawn with: the live values on the live
+/// path, the recorded ones in a debugger's layer render.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowRegs {
+    pub(crate) xscroll: u16,
+    pub(crate) yscroll: u16,
+    pub(crate) bankselect: u8,
+    pub(crate) priority_pens: u16,
 }
 
 /// What one banked-window read saw, resolved by
@@ -892,6 +926,7 @@ impl AtariSystem1Board {
             clock: 0,
             watchdog: Watchdog::new(),
             framebuffer: vec![0u8; VISIBLE_WIDTH * VISIBLE_HEIGHT * 3],
+            row_regs: vec![RowRegs::default(); VISIBLE_HEIGHT],
         }
     }
 
@@ -1122,6 +1157,17 @@ impl AtariSystem1Board {
     // Rendering (full-frame compositor)
     // -----------------------------------------------------------------------
 
+    /// The video registers as they stand now.
+    #[inline]
+    fn live_regs(&self) -> RowRegs {
+        RowRegs {
+            xscroll: self.xscroll,
+            yscroll: self.yscroll,
+            bankselect: self.bankselect,
+            priority_pens: self.priority_pens,
+        }
+    }
+
     /// Copy the latest framebuffer into the frontend's `buffer`.
     ///
     /// This does not draw. Each visible row was composited at its own scanline
@@ -1162,9 +1208,11 @@ impl AtariSystem1Board {
     /// [`new`](Self::new) and the playfield banks are looked up with `get`,
     /// which already yields `None` on a board that never loaded ROMs.
     fn render_scanline(&mut self, sy: usize) {
+        let regs = self.live_regs();
+        self.row_regs[sy] = regs;
         let mut index = [0u16; VISIBLE_WIDTH];
-        self.draw_playfield_row(&mut index, sy);
-        self.draw_motion_objects_row(&mut index, sy);
+        self.draw_playfield_row(&mut index, sy, regs);
+        self.draw_motion_objects_row(&mut index, sy, regs);
         self.draw_alpha_row(&mut index, sy);
 
         // Resolve to RGB against the palette as it stands on this row. The
@@ -1199,12 +1247,12 @@ impl AtariSystem1Board {
     /// 8-pixel line are fetched once per tile column rather than once per pixel:
     /// 42 fetches a row instead of 336. Cached on the cell index, so the scroll
     /// wrap at 512 needs no case of its own.
-    fn draw_playfield_row(&self, index: &mut [u16; VISIBLE_WIDTH], sy: usize) {
+    fn draw_playfield_row(&self, index: &mut [u16; VISIBLE_WIDTH], sy: usize, regs: RowRegs) {
         let pf_ram = self.map.region_data(Region::Playfield);
         // Playfield tile bank from the 0x860001 control latch (bit 2).
-        let tile_bank = ((self.bankselect >> 2) & 1) as usize;
-        let xscroll = self.xscroll as usize;
-        let yscroll = self.yscroll as usize;
+        let tile_bank = ((regs.bankselect >> 2) & 1) as usize;
+        let xscroll = regs.xscroll as usize;
+        let yscroll = regs.yscroll as usize;
 
         let src_y = (sy + yscroll) & 0x1FF;
         let row_base = (src_y / 8) * 64;
@@ -1291,18 +1339,47 @@ impl AtariSystem1Board {
     /// pen is 1; a low-priority sprite draws over the playfield unless that pixel
     /// is one of colour 0's priority pens (the 0x840000 mask), which lets the
     /// playfield stand in front of sprites.
-    fn draw_motion_objects_row(&self, index: &mut [u16; VISIBLE_WIDTH], sy: usize) {
-        const TRANSPARENT: u16 = 0xFFFF;
-        const PRIORITY_BIT: u16 = 0x1000; // mobitmap priority flag (shift 12)
+    fn draw_motion_objects_row(&self, index: &mut [u16; VISIBLE_WIDTH], sy: usize, regs: RowRegs) {
+        let mo = self.mo_row(sy, regs);
 
-        // Read the LIVE sprite RAM and the LIVE bank. There is no snapshot and
-        // no band log any more: the row is drawn while the beam is on it, so
-        // the list it reads is the list the beam saw, and a write to the active
-        // bank partway down the screen changes the rows below it the way the
-        // hardware does.
+        // Merge the sprite row over the playfield row.
+        let priority_pens = regs.priority_pens;
+        for (dst, &m) in index.iter_mut().zip(mo.iter()) {
+            if m == MO_TRANSPARENT {
+                continue;
+            }
+            let pf = *dst;
+            if m & MO_PRIORITY_BIT != 0 {
+                // High priority → translucent blend, unless the sprite pen is 1.
+                if m & 0x0F != 1 {
+                    *dst = 0x300 + ((pf & 0x0F) << 4) + (m & 0x0F);
+                }
+            } else if pf & 0xF8 != 0 || priority_pens & (1 << (pf & 0x07)) == 0 {
+                // Low priority → draw unless the playfield pixel is a color-0
+                // priority pen.
+                *dst = m;
+            }
+        }
+    }
+
+    /// The motion objects on row `sy` alone, before the merge: each pixel a
+    /// sprite covers holds its palette index with [`MO_PRIORITY_BIT`] OR'd in
+    /// for a high-priority object, and every other pixel holds
+    /// [`MO_TRANSPARENT`]. Split out of
+    /// [`draw_motion_objects_row`](Self::draw_motion_objects_row) so a layer
+    /// render can show the objects without a playfield to merge over.
+    fn mo_row(&self, sy: usize, regs: RowRegs) -> [u16; VISIBLE_WIDTH] {
+        const TRANSPARENT: u16 = MO_TRANSPARENT;
+        const PRIORITY_BIT: u16 = MO_PRIORITY_BIT;
+
+        // Read the LIVE sprite RAM and, on the live path, the LIVE bank. There
+        // is no snapshot and no band log any more: the row is drawn while the
+        // beam is on it, so the list it reads is the list the beam saw, and a
+        // write to the active bank partway down the screen changes the rows
+        // below it the way the hardware does.
         let mob = self.map.region_data(Region::Mob);
         let word = |wi: usize| u16::from_be_bytes([mob[wi * 2], mob[wi * 2 + 1]]);
-        let bank_base = ((self.bankselect >> 3) & 7) as usize * 256; // words
+        let bank_base = ((regs.bankselect >> 3) & 7) as usize * 256; // words
 
         let mut mo = [TRANSPARENT; VISIBLE_WIDTH];
         let mut visited = [false; 64];
@@ -1353,25 +1430,7 @@ impl AtariSystem1Board {
             }
             link = (w3 & 0x3F) as usize;
         }
-
-        // Merge the sprite row over the playfield row.
-        let priority_pens = self.priority_pens;
-        for (dst, &m) in index.iter_mut().zip(mo.iter()) {
-            if m == TRANSPARENT {
-                continue;
-            }
-            let pf = *dst;
-            if m & PRIORITY_BIT != 0 {
-                // High priority → translucent blend, unless the sprite pen is 1.
-                if m & 0x0F != 1 {
-                    *dst = 0x300 + ((pf & 0x0F) << 4) + (m & 0x0F);
-                }
-            } else if pf & 0xF8 != 0 || priority_pens & (1 << (pf & 0x07)) == 0 {
-                // Low priority → draw unless the playfield pixel is a colour-0
-                // priority pen.
-                *dst = m;
-            }
-        }
+        mo
     }
 
     /// Which pixel row of the object described by `w0` falls on screen row
@@ -1830,6 +1889,303 @@ impl AtariSystem1Board {
             0xFE_0000..=0xFE_0001 if addr & 1 != 0 => self.sound.write_command(data),
             _ => {}
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video introspection for debuggers
+// ---------------------------------------------------------------------------
+
+/// The layers [`VideoDebug::render_layers`] isolates, back to front.
+const VIDEO_LAYERS: &[&str] = &["playfield", "motion_objects", "alpha"];
+
+/// A row pixel no chosen layer covered: rendered black.
+const LAYER_EMPTY: u16 = 0xFFFF;
+
+impl AtariSystem1Board {
+    /// One motion-object list entry as the renderer reads it: where it sits
+    /// on screen and what it draws.
+    fn mo_entry_row(&self, order: usize, entry: usize, words: [u16; 4]) -> Vec<String> {
+        let [w0, w1, w2, w3] = words;
+        let height = ((w0 & 0x000F) as i32) + 1;
+        let mut y = -(((w0 >> 5) & 0x1FF) as i32) - 256 - height * 8;
+        y &= 0x1FF;
+        if y >= VISIBLE_HEIGHT as i32 {
+            y -= 512;
+        }
+        let mut x = ((w2 >> 5) & 0x1FF) as i32;
+        if x >= VISIBLE_WIDTH as i32 {
+            x -= 512;
+        }
+        let ml = self.playfield.mo_lookup[(w1 >> 8) as usize];
+        let code = (((ml & 0xFF) as u32) << 8) | u32::from(w1 & 0xFF);
+        let on_screen = y + height * 8 > 0
+            && y < VISIBLE_HEIGHT as i32
+            && x + 8 > 0
+            && x < VISIBLE_WIDTH as i32;
+        vec![
+            order.to_string(),
+            entry.to_string(),
+            x.to_string(),
+            y.to_string(),
+            format!("8x{}", height * 8),
+            format!("${code:04X}"),
+            ((ml >> 12) & 0x0F).to_string(),
+            ((ml >> 8) & 0x0F).to_string(),
+            if w2 & 0x8000 != 0 { "high" } else { "low" }.to_string(),
+            if w0 & 0x8000 != 0 { "x" } else { "" }.to_string(),
+            (w3 & 0x3F).to_string(),
+            match (w1 == 0xFFFF, on_screen) {
+                (true, _) => "timer entry".to_string(),
+                (false, true) => String::new(),
+                (false, false) => "off screen".to_string(),
+            },
+        ]
+    }
+
+    /// One row with only the chosen layers, as palette indices,
+    /// [`LAYER_EMPTY`] where none covers the pixel: the registers the row
+    /// was last drawn with ([`row_regs`](Self::row_regs)) over video RAM as
+    /// it stands now. With the playfield on, the motion objects merge over
+    /// it exactly as the live renderer merges them; without it they draw
+    /// their own pens.
+    fn layered_row(&self, sy: usize, pf: bool, mo: bool, alpha: bool) -> [u16; VISIBLE_WIDTH] {
+        let regs = self.row_regs[sy];
+        let mut index = [LAYER_EMPTY; VISIBLE_WIDTH];
+        if pf {
+            index = [0; VISIBLE_WIDTH];
+            self.draw_playfield_row(&mut index, sy, regs);
+        }
+        if mo {
+            if pf {
+                self.draw_motion_objects_row(&mut index, sy, regs);
+            } else {
+                for (dst, &m) in index.iter_mut().zip(self.mo_row(sy, regs).iter()) {
+                    if m != MO_TRANSPARENT {
+                        *dst = m & 0x3FF;
+                    }
+                }
+            }
+        }
+        if alpha {
+            self.draw_alpha_row(&mut index, sy);
+        }
+        index
+    }
+}
+
+impl VideoDebug for AtariSystem1Board {
+    fn video_tables(&self) -> Vec<VideoTable> {
+        let live_mo_bank = ((self.bankselect >> 3) & 7) as usize;
+        let pf_bank = (self.bankselect >> 2) & 1;
+        let (top, bottom) = (self.row_regs[0], self.row_regs[VISIBLE_HEIGHT - 1]);
+        // The list the screen's last rows were drawn from.
+        let mo_bank = ((bottom.bankselect >> 3) & 7) as usize;
+        let frame_cycle = self.clock % TIMING.cycles_per_frame();
+        let scanline = frame_cycle / TIMING.cycles_per_scanline;
+
+        let mut regs = VideoTable::new("video registers", &["register", "value", "meaning"]);
+        regs.rows.push(vec![
+            "bank select $860001".to_string(),
+            format!("${:02X}", self.bankselect),
+            format!(
+                "playfield tile bank {pf_bank}; motion-object bank {live_mo_bank} (list at \
+                 ${:06X}); sound CPU {}",
+                0xA0_2000 + live_mo_bank * 0x200,
+                if self.bankselect & 0x80 != 0 {
+                    "running"
+                } else {
+                    "held in reset"
+                }
+            ),
+        ]);
+        regs.rows.push(vec![
+            "x scroll $800000".to_string(),
+            format!("${:04X}", self.xscroll),
+            format!(
+                "playfield column {} of 512 at the left edge",
+                self.xscroll & 0x1FF
+            ),
+        ]);
+        regs.rows.push(vec![
+            "y scroll $820000".to_string(),
+            format!("${:04X}", self.yscroll),
+            format!(
+                "playfield row {} of 512 at the top edge",
+                self.yscroll & 0x1FF
+            ),
+        ]);
+        let pens: Vec<String> = (0..8)
+            .filter(|p| self.priority_pens & (1 << p) != 0)
+            .map(|p| p.to_string())
+            .collect();
+        regs.rows.push(vec![
+            "priority pens $840000".to_string(),
+            format!("${:02X}", self.priority_pens & 0xFF),
+            if pens.is_empty() {
+                "no playfield pen stands in front of low-priority objects".to_string()
+            } else {
+                format!(
+                    "playfield color-0 pens {} stand in front of low-priority objects",
+                    pens.join(", ")
+                )
+            },
+        ]);
+        regs.rows.push(vec![
+            "beam".to_string(),
+            format!("scanline {scanline}"),
+            if scanline >= u64::from(VBLANK_SCANLINE) {
+                "in vertical blank".to_string()
+            } else {
+                "drawing".to_string()
+            },
+        ]);
+        regs.notes.push(
+            "every row is composited at its own scanline from these registers as they stood \
+             then, so values written mid-frame show only below the row they landed on"
+                .to_string(),
+        );
+
+        // What the frame on screen was drawn with: the game rewrites the
+        // registers in vertical blank, so at a frame boundary the live values
+        // above are the next frame's.
+        let mut drawn = VideoTable::new(
+            "as the last frame was drawn",
+            &[
+                "row",
+                "x scroll",
+                "y scroll",
+                "bank select",
+                "priority pens",
+            ],
+        );
+        for (name, r) in [("top (0)", top), ("bottom (239)", bottom)] {
+            drawn.rows.push(vec![
+                name.to_string(),
+                format!("${:04X}", r.xscroll),
+                format!("${:04X}", r.yscroll),
+                format!("${:02X}", r.bankselect),
+                format!("${:02X}", r.priority_pens & 0xFF),
+            ]);
+        }
+        if bottom != self.live_regs() {
+            drawn.notes.push(
+                "the live registers differ: the game has already set them for the next frame, \
+                 which the screen does not show yet; layer renders use these drawn values"
+                    .to_string(),
+            );
+        }
+
+        let mut mos = VideoTable::new(
+            &format!(
+                "motion objects (bank {mo_bank}, the one the screen was drawn from, in list order)"
+            ),
+            &[
+                "#", "entry", "x", "y", "size", "code", "color", "gfx", "priority", "flip", "link",
+                "note",
+            ],
+        );
+        let mob = self.map.region_data(Region::Mob);
+        let word = |wi: usize| u16::from_be_bytes([mob[wi * 2], mob[wi * 2 + 1]]);
+        let base = mo_bank * 256;
+        let mut visited = [false; 64];
+        let mut link = 0usize;
+        for order in 0..56 {
+            if visited[link] {
+                mos.notes.push(format!(
+                    "the list loops back to entry {link} after {order} entries, which ends the walk"
+                ));
+                break;
+            }
+            visited[link] = true;
+            let words = [
+                word(base + link),
+                word(base + 0x40 + link),
+                word(base + 0x80 + link),
+                word(base + 0xC0 + link),
+            ];
+            mos.rows.push(self.mo_entry_row(order, link, words));
+            link = (words[3] & 0x3F) as usize;
+        }
+        if mos.rows.len() == 56 {
+            mos.notes
+                .push("the walk stops at 56 entries, as the hardware's does".to_string());
+        }
+        mos.notes.push(
+            "x and y are screen pixels of the top-left corner; size is width x height; code is \
+             the first tile of the vertical stack; color and gfx are the PROM's palette color \
+             and graphics bank"
+                .to_string(),
+        );
+        if live_mo_bank != mo_bank {
+            mos.notes.push(format!(
+                "the game has since switched to bank {live_mo_bank} for the next frame"
+            ));
+        }
+
+        let pal = self.map.region_data(Region::Palette);
+        let mut banks = VideoTable::new("palette banks", &["range", "used by", "nonzero entries"]);
+        for (i, name) in ["alpha", "motion objects", "playfield", "translucent blends"]
+            .iter()
+            .enumerate()
+        {
+            let nonzero = (i * 256..(i + 1) * 256)
+                .filter(|&e| pal[e * 2] != 0 || pal[e * 2 + 1] != 0)
+                .count();
+            banks.rows.push(vec![
+                format!("${:03X}-${:03X}", i * 256, i * 256 + 255),
+                name.to_string(),
+                nonzero.to_string(),
+            ]);
+        }
+        vec![regs, drawn, mos, banks]
+    }
+
+    fn video_layers(&self) -> &'static [&'static str] {
+        VIDEO_LAYERS
+    }
+
+    fn render_layers(&self, layers: &[&str], buffer: &mut [u8]) -> Result<(), String> {
+        for l in layers {
+            if !VIDEO_LAYERS.contains(l) {
+                return Err(format!(
+                    "no layer {l:?}; the layers are {}",
+                    VIDEO_LAYERS.join(", ")
+                ));
+            }
+        }
+        let on = |name: &str| layers.contains(&name);
+        let (pf, mo, alpha) = (on("playfield"), on("motion_objects"), on("alpha"));
+        let pal = self.map.region_data(Region::Palette);
+        for sy in 0..VISIBLE_HEIGHT {
+            let row = self.layered_row(sy, pf, mo, alpha);
+            for (x, &idx) in row.iter().enumerate() {
+                let rgb = if idx == LAYER_EMPTY {
+                    (0, 0, 0)
+                } else {
+                    let i = idx as usize & 0x3FF;
+                    irgb4444_to_rgb(u16::from_be_bytes([pal[i * 2], pal[i * 2 + 1]]))
+                };
+                let o = (sy * VISIBLE_WIDTH + x) * 3;
+                buffer[o] = rgb.0;
+                buffer[o + 1] = rgb.1;
+                buffer[o + 2] = rgb.2;
+            }
+        }
+        Ok(())
+    }
+
+    fn palette(&self) -> Vec<PaletteEntry> {
+        let pal = self.map.region_data(Region::Palette);
+        (0..1024)
+            .map(|i| {
+                let raw = u16::from_be_bytes([pal[i * 2], pal[i * 2 + 1]]);
+                PaletteEntry {
+                    raw: u32::from(raw),
+                    rgb: irgb4444_to_rgb(raw),
+                }
+            })
+            .collect()
     }
 }
 

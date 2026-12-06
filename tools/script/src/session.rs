@@ -427,6 +427,23 @@ impl DebugSession {
         self.harness.machine().machine_id().to_string()
     }
 
+    /// Encode an RGB24 frame of the machine's native display size as PNG,
+    /// oriented as [`screenshot_png`](SessionMut::screenshot_png) orients the
+    /// machine's own frame. For a host that renders something other than
+    /// the frame (the MCP server's video layers) and returns it inline.
+    pub fn encode_png(&self, native_rgb24: &[u8]) -> Result<Vec<u8>, String> {
+        let machine = self.harness.machine();
+        let (nw, nh) = machine.display_size();
+        if native_rgb24.len() != nw as usize * nh as usize * 3 {
+            return Err(format!(
+                "a {nw}x{nh} frame is {} bytes, not {}",
+                nw as usize * nh as usize * 3,
+                native_rgb24.len()
+            ));
+        }
+        oriented_png(native_rgb24, nw, nh, machine.orientation())
+    }
+
     /// Native display size `(width, height)` in pixels.
     pub fn display_size(&self) -> (u32, u32) {
         self.harness.machine().display_size()
@@ -809,26 +826,32 @@ impl SessionMut<'_> {
             machine.orientation()
         };
 
-        if orient == Orientation::NORMAL {
-            encode_png(&session.fb, nw, nh)
-        } else {
-            let (dw, dh) = if orient.swaps_axes() {
-                (nh, nw)
-            } else {
-                (nw, nh)
-            };
-            let mut oriented = vec![0u8; dw as usize * dh as usize * 3];
-            phosphor_core::gfx::apply_orientation(
-                &session.fb,
-                &mut oriented,
-                nw as usize,
-                nh as usize,
-                orient,
-            );
-            encode_png(&oriented, dw, dh)
-        }
-        .map_err(|e| format!("encoding PNG: {e}"))
+        oriented_png(&session.fb, nw, nh, orient)
     }
+}
+
+/// Encode a native-size RGB24 frame as PNG, turned to the machine's
+/// orientation first, as the cabinet shows it.
+fn oriented_png(rgb24: &[u8], nw: u32, nh: u32, orient: Orientation) -> Result<Vec<u8>, String> {
+    if orient == Orientation::NORMAL {
+        encode_png(rgb24, nw, nh)
+    } else {
+        let (dw, dh) = if orient.swaps_axes() {
+            (nh, nw)
+        } else {
+            (nw, nh)
+        };
+        let mut oriented = vec![0u8; dw as usize * dh as usize * 3];
+        phosphor_core::gfx::apply_orientation(
+            rgb24,
+            &mut oriented,
+            nw as usize,
+            nh as usize,
+            orient,
+        );
+        encode_png(&oriented, dw, dh)
+    }
+    .map_err(|e| format!("encoding PNG: {e}"))
 }
 
 /// Encode an RGB24 buffer as an 8-bit RGB PNG. Inlined (like disasm's

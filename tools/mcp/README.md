@@ -115,6 +115,7 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `input` | `name`, `pressed`, `frames` | Press or release a control; `frames` logs the opposite edge later |
 | `trackball` | `axis`, `delta`, `frames` | One relative delta per frame |
 | `screenshot` | | The current frame as PNG image content |
+| `video` | `layers`, `palette_from`, `palette_count` | The board's video state as data: registers, sprite list, palette; or a PNG of chosen layers |
 | `symbols` | `filter` | Symbols from the ELF files whose name contains `filter` |
 | `read_var` | `cpu`, `name` | A C variable by name, sized from its symbol, shown as a number |
 | `where` | `cpu`, `context` | Backtrace with file:line per frame, and the source around the top one (needs `-g`) |
@@ -231,6 +232,36 @@ calls. Assembly carries no call frame information unless it was written
 with `.cfi` directives, so the walk ends at the startup code or at an
 interrupt handler written in assembly; stopped inside one, `where` shows
 just that frame.
+
+### Video state
+
+`video` says what the board is drawing rather than leaving it to the pixels,
+on a board that describes its video (Atari System 1 does; another board
+answers that it does not). With no arguments it returns tables:
+
+- **video registers**, live: the bank select latch decoded (playfield tile
+  bank, motion-object bank and where its list sits, the sound CPU's reset
+  line), the scroll pair, the priority pens, and where the beam is;
+- **as the last frame was drawn**: the registers the top and bottom rows used.
+  System 1 games rewrite the scroll and swap the sprite bank in vertical
+  blank, so at a frame boundary the live values are already the next
+  frame's, and this table says so when they differ;
+- **motion objects** in link order, from the bank the screen was drawn from:
+  position, size, first tile code, PROM color and graphics bank, priority,
+  flip, link, and whether the entry is off screen or a timer entry;
+- **palette banks**: how many entries of each bank are set.
+
+`video {layers: ["playfield"]}` (any of `playfield`, `motion_objects`,
+`alpha`) returns a PNG of the frame on screen with only those layers, black
+where none draws. Each row is rendered with the registers it was drawn
+with, over video RAM as it stands now, so with all three layers it matches
+`screenshot` (checked on Marble Madness's attract mode, which scrolls a row
+every frame) except where the game rewrote video RAM since the rows were
+drawn. Isolating a layer shows what the composite hides: Marble's playfield
+runs under both side borders, which opaque alpha cells mask.
+
+`palette_from` (a number or hex string) and `palette_count` (default 16, at
+most 256) list palette entries as the raw word and its RGB.
 
 ### Going back
 

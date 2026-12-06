@@ -289,6 +289,18 @@ pub struct SymbolsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct VideoArgs {
+    /// Render only these layers of the current video state as a PNG
+    /// (System 1: "playfield", "motion_objects", "alpha"). Omit for the
+    /// text tables instead.
+    pub layers: Option<Vec<String>>,
+    /// List palette entries from this index (decimal number or hex string).
+    pub palette_from: Option<Num>,
+    /// How many palette entries to list. Default 16, at most 256.
+    pub palette_count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WhereArgs {
     /// CPU to unwind. Default 0.
     #[serde(default)]
@@ -725,6 +737,30 @@ impl PhosphorServer {
         Parameters(a): Parameters<SymbolsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| s.engine()?.symbols(&a.filter)).await
+    }
+
+    #[tool(
+        description = "What the board is drawing, as data (boards that describe their video; System 1 does). Without layers: the video registers (bank selects, scroll, priority pens, beam), the motion-object list in link order (position, size, tile code, color, priority, flip, link), and palette bank use. With layers: a PNG of the current video state with only those layers. palette_from/palette_count list palette entries."
+    )]
+    async fn video(
+        &self,
+        Parameters(a): Parameters<VideoArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| {
+            let palette = match (a.palette_from, a.palette_count) {
+                (Some(from), count) => Some((
+                    usize::try_from(from.value("palette_from")?)
+                        .map_err(|_| "palette_from is too large".to_string())?,
+                    count.unwrap_or(16),
+                )),
+                (None, Some(_)) => {
+                    return Err("palette_count needs palette_from".to_string());
+                }
+                (None, None) => None,
+            };
+            s.engine()?.video(a.layers.as_deref(), palette)
+        })
+        .await
     }
 
     #[tool(

@@ -137,6 +137,7 @@ fn a_full_round_trip_writes_only_protocol_frames_to_stdout() {
         "history",
         "replay",
         "events",
+        "video",
         "run_frames",
         "run_to_frame",
         "cpu_state",
