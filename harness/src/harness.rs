@@ -112,9 +112,9 @@ impl Harness {
         presses: &[PressSpec],
         motions: &[MotionSpec],
     ) -> Result<Self, String> {
-        Self::build_inner(
-            machine, path, rom_set, nvram, coin_at, presses, motions, false,
-        )
+        let entry = Self::find_entry(machine)?;
+        let resolved = resolve(entry, path, rom_set)?;
+        Self::assemble(machine, resolved, nvram, coin_at, presses, motions)
     }
 
     /// Lenient counterpart of [`build`](Self::build): CRC32 checks are
@@ -130,34 +130,35 @@ impl Harness {
         presses: &[PressSpec],
         motions: &[MotionSpec],
     ) -> Result<Self, String> {
-        Self::build_inner(
-            machine, path, rom_set, nvram, coin_at, presses, motions, true,
-        )
+        let entry = Self::find_entry(machine)?;
+        let resolved = crate::resolve_lenient(entry, path, rom_set)?;
+        Self::assemble(machine, resolved, nvram, coin_at, presses, motions)
     }
 
-    fn build_inner(
-        machine: &str,
-        path: &str,
-        rom_set: Option<&str>,
-        nvram: Option<&Path>,
-        coin_at: Option<usize>,
-        presses: &[PressSpec],
-        motions: &[MotionSpec],
-        lenient: bool,
-    ) -> Result<Self, String> {
-        let entry = registry::find(machine).ok_or_else(|| {
+    /// Registry lookup shared by [`build`](Self::build) and
+    /// [`build_lenient`](Self::build_lenient).
+    fn find_entry(machine: &str) -> Result<&'static registry::MachineEntry, String> {
+        registry::find(machine).ok_or_else(|| {
             let avail: Vec<&str> = registry::all().iter().map(|e| e.name).collect();
             format!(
                 "unknown machine '{machine}'; available: {}",
                 avail.join(", ")
             )
-        })?;
+        })
+    }
 
-        let resolved = if lenient {
-            crate::resolve_lenient(entry, path, rom_set)?
-        } else {
-            resolve(entry, path, rom_set)?
-        };
+    /// Reset, optional NVRAM, and scripted-input wiring shared by
+    /// [`build`](Self::build) and [`build_lenient`](Self::build_lenient).
+    /// The two differ only in how the `Resolved` was produced (strict or
+    /// lenient ROM verification), so this takes it as given.
+    fn assemble(
+        machine: &str,
+        resolved: crate::Resolved,
+        nvram: Option<&Path>,
+        coin_at: Option<usize>,
+        presses: &[PressSpec],
+        motions: &[MotionSpec],
+    ) -> Result<Self, String> {
         let mut machine_box = resolved.machine;
 
         machine_box.reset();

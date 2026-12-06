@@ -516,8 +516,6 @@ assert_eq!(bus.memory[0x10], 0x42);
 - Radar Scope (Nintendo TKG-04)
 - Reactor (Gottlieb System 80: I8088 + M6502 sound + RIOT + trackball)
 - Mad Planets (Gottlieb System 80: I8088 + M6502 sound + RIOT + spinner)
-- Battlezone (Atari: M6502 + DVG + Mathbox + POKEY)
-- Space Duel (Atari: M6502 + AVG + POKEY)
 - Space Fury (Sega G80: Z80 + vector generator)
 - Super Zaxxon and Future Spy (Sega Zaxxon hardware, already in the tree as
   `sega_zaxxon.rs`; both need their encrypted Z80 opcodes decrypted first)
