@@ -19,4 +19,4 @@ pub mod engine;
 pub mod lines;
 pub mod symbols;
 
-pub use engine::{Boot, Engine, Out, ToolResult};
+pub use engine::{Boot, Engine, HostBuild, Out, ToolResult};

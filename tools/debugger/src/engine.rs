@@ -202,6 +202,29 @@ pub enum Boot {
         image: PathBuf,
         digest: [u8; 32],
     },
+    /// A machine the host boots itself: the frontend, whose rebuild carries
+    /// NVRAM and DIP settings that a ROM-set boot here would not. `build`
+    /// returns the machine ready to run, as of the start of the timeline;
+    /// the host swaps in a new `Host` boot when it starts a new timeline (a
+    /// hard reset).
+    Host {
+        machine: String,
+        /// What `status` shows on the boot line.
+        description: String,
+        build: HostBuild,
+    },
+}
+
+/// A host's cold boot, for [`Boot::Host`].
+#[derive(Clone)]
+pub struct HostBuild(
+    pub std::sync::Arc<dyn Fn() -> Result<Box<dyn FrontendMachine>, String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for HostBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostBuild(..)")
+    }
 }
 
 impl Boot {
@@ -239,6 +262,7 @@ impl Boot {
                 let target = flat_target(machine)?;
                 Ok(DebugSession::from_machine((target.build)(&bytes)))
             }
+            Boot::Host { build, .. } => (build.0)().map(DebugSession::from_machine),
         }
     }
 
@@ -260,9 +284,10 @@ impl Boot {
 
     fn machine(&self) -> &str {
         match self {
-            Boot::Rom { machine, .. } | Boot::Bare { machine } | Boot::Flat { machine, .. } => {
-                machine
-            }
+            Boot::Rom { machine, .. }
+            | Boot::Bare { machine }
+            | Boot::Flat { machine, .. }
+            | Boot::Host { machine, .. } => machine,
         }
     }
 
@@ -294,6 +319,7 @@ impl Boot {
                 }
             }
             Boot::Bare { .. } => "bare (no ROMs loaded)".to_string(),
+            Boot::Host { description, .. } => description.clone(),
             Boot::Flat { image, digest, .. } => {
                 let shown = image.display();
                 match modified(image).and_then(|t| t.elapsed().ok()) {
@@ -319,7 +345,7 @@ impl Boot {
         let (path, what) = match self {
             Boot::Rom { rom_path, .. } => (Path::new(rom_path), "ROM zip"),
             Boot::Flat { image, .. } => (image.as_path(), "image"),
-            Boot::Bare { .. } => return None,
+            Boot::Bare { .. } | Boot::Host { .. } => return None,
         };
         if !path.is_file() {
             return None;
@@ -722,8 +748,31 @@ impl Engine {
     /// Build the machine. `cancel` is the flag a running `run_frames` checks
     /// once per frame.
     pub fn new(boot: Boot, elfs: Vec<PathBuf>, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        let session = Rc::new(RefCell::new(boot.build()?));
+        Self::with_session(boot, elfs, session, cancel)
+    }
+
+    /// Wrap a machine a host already runs, sharing its session: the frontend
+    /// keeps driving and drawing the machine, and the engine works on the
+    /// same one. `boot` must build the machine the session started from,
+    /// since `run_to_frame` rebuilds with it; a host's own rebuild goes in a
+    /// [`Boot::Host`].
+    pub fn attach(
+        boot: Boot,
+        elfs: Vec<PathBuf>,
+        session: Rc<RefCell<DebugSession>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::with_session(boot, elfs, session, cancel)
+    }
+
+    fn with_session(
+        boot: Boot,
+        elfs: Vec<PathBuf>,
+        session: Rc<RefCell<DebugSession>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let symbols = Symbols::load(&elfs)?;
-        let session = boot.build()?;
         if let Some(warning) = boot.staleness(&elfs) {
             log::warn!("{warning}");
         }
@@ -732,7 +781,7 @@ impl Engine {
             boot,
             elfs,
             symbols,
-            session: Rc::new(RefCell::new(session)),
+            session,
             log: Vec::new(),
             cursor: 0,
             watches: Vec::new(),
@@ -1395,6 +1444,13 @@ impl Engine {
     /// armed, as on `reload`. The path and digest are kept, never the bytes:
     /// `run_to_frame` and `reload` read the file again.
     pub fn load_image(&mut self, path: &str) -> ToolResult {
+        if matches!(self.boot, Boot::Host { .. }) {
+            return Err(
+                "the host (the frontend) boots this machine itself, so load_image cannot \
+                 replace it; flat images are for a headless phosphor-mcp session"
+                    .to_string(),
+            );
+        }
         let machine = self.boot.machine().to_string();
         // An unsupported machine is the answer whatever the path says.
         flat_target(&machine)?;
