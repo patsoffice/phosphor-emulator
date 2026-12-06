@@ -236,8 +236,8 @@ const VECTOR_TAIL: usize = 60;
 /// boot got partway and stalled — which a single end-of-run sample would miss.
 fn assert_vector_display_is_live(dir: &Path, machine: &str) {
     let entry = registry::find(machine).unwrap_or_else(|| panic!("{machine} is not registered"));
-    for rev in 0..entry.revisions.len() {
-        let label = format!("{} [{}]", machine, entry.revisions[rev].set());
+    for (rev, revision) in entry.revisions.iter().enumerate() {
+        let label = format!("{} [{}]", machine, revision.set());
         let Some(mut harness) = boot_revision(dir, machine, rev) else {
             continue;
         };
@@ -522,8 +522,8 @@ fn the_galaxian_family_draws_a_populated_frame() {
     for machine in ["galaxian", "mooncresta", "pisces", "uniwars"] {
         let entry =
             registry::find(machine).unwrap_or_else(|| panic!("{machine} is not registered"));
-        for rev in 0..entry.revisions.len() {
-            let label = format!("{} [{}]", machine, entry.revisions[rev].set());
+        for (rev, revision) in entry.revisions.iter().enumerate() {
+            let label = format!("{} [{}]", machine, revision.set());
             let Some(mut harness) = boot_revision(&dir, machine, rev) else {
                 continue;
             };
