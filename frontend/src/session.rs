@@ -291,6 +291,8 @@ pub struct EnableCtx {
     pub dip_option_counts: Vec<usize>,
     pub paused: bool,
     pub debug_open: bool,
+    /// Whether the debug socket is on, which owns sub-frame stepping.
+    pub debug_socket: bool,
 }
 
 /// Whether a command may run, or the display-ready reason it may not. A
@@ -345,6 +347,16 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
     // Capability and state checks.
     match cmd {
         SessionCommand::StepInstruction | SessionCommand::StepCycle => {
+            // A sub-frame step moves the machine part way into a frame
+            // behind the debug engine's timeline, and its next replay would
+            // land somewhere else.
+            if ctx.debug_socket {
+                return Err(
+                    "Instruction and cycle steps are off while the debug socket is on; the \
+                     agent's run_until and trace step instead"
+                        .to_string(),
+                );
+            }
             // Debugger-modal, like the keys and the panel buttons: a step
             // queued while the debugger is open but drained after it closes
             // (one event batch can hold both) must be refused, or the armed
@@ -449,6 +461,7 @@ impl SessionState {
         let mut effects = Effects {
             resync_input: false,
             rebuild: None,
+            applied: Vec::new(),
         };
         let mut rejections = Vec::new();
 
@@ -465,6 +478,7 @@ impl SessionState {
                     .collect(),
                 paused: paused(ctx.debug),
                 debug_open: ctx.debug.active,
+                debug_socket: ctx.debug_socket,
             };
             if let Err(reason) = enable(&snapshot, &cmd) {
                 rejections.push(Rejection { cmd, reason });
@@ -475,6 +489,7 @@ impl SessionState {
                     ctx.machine.reset();
                     ctx.debug.frame_count = 0;
                     effects.resync_input = true;
+                    effects.applied.push(cmd);
                 }
                 SessionCommand::ResetHard => {
                     effects.rebuild = Some(Rebuild::HardReset);
@@ -529,6 +544,7 @@ impl SessionState {
                             ctx.notices.info("State loaded");
                             ctx.debug.frame_count = 0;
                             effects.resync_input = true;
+                            effects.applied.push(SessionCommand::LoadState);
                         }
                         Err(e) => {
                             log::error!("load state failed: {e}");
@@ -611,8 +627,12 @@ impl SessionState {
                     if let Some(bus) = ctx.machine.debug_bus_mut() {
                         bus.poke(cpu, addr, value);
                     }
+                    effects
+                        .applied
+                        .push(SessionCommand::PokeMemory { cpu, addr, value });
                 }
                 SessionCommand::DeviceControl(action) => {
+                    effects.applied.push(SessionCommand::DeviceControl(action));
                     if let Some(bus) = ctx.machine.debug_bus_mut() {
                         match action {
                             crate::debug_ui::DeviceAction::Reset(device_index) => {
@@ -634,6 +654,11 @@ impl SessionState {
                     ctx.machine.set_dip_option(bank, option, value);
                     ctx.movies
                         .push_dip(bank as u8, ctx.machine.dip_bank_value(bank));
+                    effects.applied.push(SessionCommand::SetDipOption {
+                        bank,
+                        option,
+                        value,
+                    });
                 }
                 SessionCommand::MovieRecordToggle => {
                     if ctx.movies.is_recording() {
@@ -710,6 +735,8 @@ pub struct LoopCtx<'a> {
     pub movies: &'a mut crate::movie::MovieCapture,
     pub overlay: Option<&'a crate::screen_overlay::ScreenOverlay>,
     pub notices: &'a mut crate::overlay::Notices,
+    /// Whether the debug socket is on (`--debug-socket`).
+    pub debug_socket: bool,
 }
 
 /// Paused in either of the old senses: the debugger closed and holding, or
@@ -727,6 +754,10 @@ fn paused(debug: &crate::debug_ui::DebugState) -> bool {
 pub struct Effects {
     pub resync_input: bool,
     pub rebuild: Option<Rebuild>,
+    /// The commands that changed the machine outside the input stream and
+    /// took effect (a soft reset, a state load, a DIP change, a memory edit,
+    /// a device control), in order, for the debug engine's history.
+    pub applied: Vec<SessionCommand>,
 }
 
 /// A rebuild the loop services at its top, where the machine is not
@@ -816,7 +847,20 @@ mod tests {
             dip_option_counts: vec![1],
             paused: true,
             debug_open: true,
+            debug_socket: false,
         }
+    }
+
+    /// The debug socket owns sub-frame stepping; a frame step still works.
+    #[test]
+    fn the_debug_socket_refuses_sub_frame_steps() {
+        let mut ctx = live();
+        ctx.debug_socket = true;
+        for cmd in [SessionCommand::StepInstruction, SessionCommand::StepCycle] {
+            let err = enable(&ctx, &cmd).unwrap_err();
+            assert!(err.contains("debug socket"), "{err}");
+        }
+        assert!(enable(&ctx, &SessionCommand::StepFrame).is_ok());
     }
 
     /// Disabled commands return their reason with nothing enqueued or
@@ -981,6 +1025,7 @@ mod tests {
                 movies,
                 overlay: None,
                 notices,
+                debug_socket: false,
             };
             s.drain(&mut ctx, replaying)
         };
@@ -1283,10 +1328,19 @@ mod tests {
                 movies: &mut movies,
                 overlay: None,
                 notices: &mut notices,
+                debug_socket: false,
             };
             s.drain(&mut ctx, false)
         };
         assert_eq!(save_file.exists(), supports_save);
+        // The reset and a load that took effect are reported for the debug
+        // engine's history; the save and the capture change no machine.
+        let applied: Vec<&str> = effects.applied.iter().map(|c| meta(c).label).collect();
+        let mut want = vec![meta(&SessionCommand::ResetSoft).label];
+        if supports_save {
+            want.push(meta(&SessionCommand::LoadState).label);
+        }
+        assert_eq!(applied, want);
         if supports_save {
             assert!(rejections.is_empty());
             assert!(effects.resync_input);
@@ -1368,6 +1422,7 @@ mod tests {
                 movies,
                 overlay: None,
                 notices,
+                debug_socket: false,
             };
             s.drain(&mut ctx, replaying)
         };
@@ -1452,6 +1507,7 @@ mod tests {
                 movies: &mut movies,
                 overlay: None,
                 notices: &mut notices,
+                debug_socket: false,
             };
             let (_, rejections) = s.drain(&mut ctx, false);
             assert!(rejections.is_empty(), "{rejections:?}");

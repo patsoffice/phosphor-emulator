@@ -1375,6 +1375,7 @@ pub fn run(
                 movies: &mut movie_capture,
                 overlay: screen_overlay.as_ref(),
                 notices: &mut notices,
+                debug_socket: false,
             };
             // Only `replaying` crosses the drain: the recording half is
             // re-derived per command, so a stop in the batch unfreezes
