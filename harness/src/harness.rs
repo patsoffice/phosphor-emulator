@@ -112,6 +112,39 @@ impl Harness {
         presses: &[PressSpec],
         motions: &[MotionSpec],
     ) -> Result<Self, String> {
+        Self::build_inner(
+            machine, path, rom_set, nvram, coin_at, presses, motions, false,
+        )
+    }
+
+    /// Lenient counterpart of [`build`](Self::build): CRC32 checks are
+    /// skipped, so modified or development-build ROMs boot as long as every
+    /// file is present at the right size. Only callers that opt in come here;
+    /// everything else stays on the strict path.
+    pub fn build_lenient(
+        machine: &str,
+        path: &str,
+        rom_set: Option<&str>,
+        nvram: Option<&Path>,
+        coin_at: Option<usize>,
+        presses: &[PressSpec],
+        motions: &[MotionSpec],
+    ) -> Result<Self, String> {
+        Self::build_inner(
+            machine, path, rom_set, nvram, coin_at, presses, motions, true,
+        )
+    }
+
+    fn build_inner(
+        machine: &str,
+        path: &str,
+        rom_set: Option<&str>,
+        nvram: Option<&Path>,
+        coin_at: Option<usize>,
+        presses: &[PressSpec],
+        motions: &[MotionSpec],
+        lenient: bool,
+    ) -> Result<Self, String> {
         let entry = registry::find(machine).ok_or_else(|| {
             let avail: Vec<&str> = registry::all().iter().map(|e| e.name).collect();
             format!(
@@ -120,7 +153,11 @@ impl Harness {
             )
         })?;
 
-        let resolved = resolve(entry, path, rom_set)?;
+        let resolved = if lenient {
+            crate::resolve_lenient(entry, path, rom_set)?
+        } else {
+            resolve(entry, path, rom_set)?
+        };
         let mut machine_box = resolved.machine;
 
         machine_box.reset();

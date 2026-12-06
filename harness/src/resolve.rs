@@ -87,10 +87,40 @@ pub fn resolve(
     path: &str,
     rom_set: Option<&str>,
 ) -> Result<Resolved, String> {
+    resolve_inner(entry, path, rom_set, false)
+}
+
+/// Lenient counterpart of [`resolve`]: the loaded [`RomSet`] skips CRC32
+/// verification, so a directory of modified or development-build ROMs boots
+/// as long as every file is present at the right size. Strict stays the
+/// default; only callers that opt in (the script runner's `--no-verify` /
+/// `open_lenient`) come here.
+pub fn resolve_lenient(
+    entry: &'static MachineEntry,
+    path: &str,
+    rom_set: Option<&str>,
+) -> Result<Resolved, String> {
+    resolve_inner(entry, path, rom_set, true)
+}
+
+fn resolve_inner(
+    entry: &'static MachineEntry,
+    path: &str,
+    rom_set: Option<&str>,
+    lenient: bool,
+) -> Result<Resolved, String> {
     match rom_set {
-        Some(name) => resolve_explicit(entry, path, name),
-        None => resolve_default(entry, path),
+        Some(name) => resolve_explicit(entry, path, name, lenient),
+        None => resolve_default(entry, path, lenient),
     }
+}
+
+/// Mark a freshly loaded set lenient when the caller opted in.
+fn maybe_lenient(mut set: RomSet, lenient: bool) -> RomSet {
+    if lenient {
+        set.set_lenient(true);
+    }
+    set
 }
 
 /// Revisions that could load from `path`: those with at least one archive
@@ -288,6 +318,7 @@ fn resolve_explicit(
     entry: &'static MachineEntry,
     path: &str,
     name: &str,
+    lenient: bool,
 ) -> Result<Resolved, String> {
     let rev = entry.find_revision(name).ok_or_else(|| {
         format!(
@@ -323,8 +354,9 @@ fn resolve_explicit(
     } else {
         name
     };
-    let set =
-        load_rom_set(path, &[archive]).map_err(|e| format!("loading ROM set {archive}: {e}"))?;
+    let set = load_rom_set(path, &[archive])
+        .map(|set| maybe_lenient(set, lenient))
+        .map_err(|e| format!("loading ROM set {archive}: {e}"))?;
     let machine = (entry.create)(&set, rev).map_err(|e| {
         format!(
             "creating machine '{}' from ROM set '{archive}': {e}",
@@ -341,10 +373,15 @@ fn resolve_explicit(
     })
 }
 
-fn resolve_default(entry: &'static MachineEntry, path: &str) -> Result<Resolved, String> {
+fn resolve_default(
+    entry: &'static MachineEntry,
+    path: &str,
+    lenient: bool,
+) -> Result<Resolved, String> {
     // Pointed straight at an archive there is nothing to choose between.
     if !Path::new(path).is_dir() {
         let set = load_rom_set(path, &entry.archive_names())
+            .map(|set| maybe_lenient(set, lenient))
             .map_err(|e| format!("loading ROM set {path}: {e}"))?;
         // A stem naming an accepted archive pins the revision before any
         // loader runs: `mhavocp.zip` boots the prototype even where an
@@ -382,7 +419,7 @@ fn resolve_default(entry: &'static MachineEntry, path: &str) -> Result<Resolved,
                 continue;
             }
             let set = match load_rom_set(path, &[name]) {
-                Ok(set) => set,
+                Ok(set) => maybe_lenient(set, lenient),
                 Err(e) => {
                     first_error.get_or_insert(format!("loading ROM set {name}.zip: {e}"));
                     if rev == 0 {
@@ -427,6 +464,7 @@ fn resolve_default(entry: &'static MachineEntry, path: &str) -> Result<Resolved,
         Some(e) => Err(e),
         None => {
             let set = load_rom_set(path, &entry.archive_names())
+                .map(|set| maybe_lenient(set, lenient))
                 .map_err(|e| format!("loading ROM set {path}: {e}"))?;
             let (revision, machine) = first_accepting(entry, &set)
                 .map_err(|e| format!("creating machine '{}': {e}", entry.name))?;
@@ -565,6 +603,44 @@ mod tests {
         );
         let resolved = resolve(&TOY, dir.to_str().unwrap(), Some("rev1a")).unwrap();
         assert_eq!(resolved.source.revision, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A toy create that only builds from a lenient set, proving the flag
+    /// travels from `resolve_lenient` through to the machine's loader.
+    fn toy_lenient_create(
+        set: &RomSet,
+        rev: usize,
+    ) -> Result<Box<dyn FrontendMachine>, RomLoadError> {
+        if !set.is_lenient() {
+            return Err(RomLoadError::MissingFile("lenient".to_string()));
+        }
+        toy_create(set, rev)
+    }
+
+    static TOY_LENIENT: MachineEntry = MachineEntry::new(
+        "toy-lenient",
+        TOY_REVISIONS,
+        toy_lenient_create,
+        toy_bare,
+        toy_bare_revision,
+        &[],
+    );
+
+    #[test]
+    fn lenient_resolve_marks_the_set_strict_does_not() {
+        let dir = scratch();
+        write_zip(&dir, "rev0a", &[("rev0.bin", &[1, 2, 3])]);
+        // The strict path leaves the flag off, so the create refuses.
+        let Err(err) = resolve(&TOY_LENIENT, dir.to_str().unwrap(), None) else {
+            panic!("strict resolve must not mark the set lenient");
+        };
+        assert!(err.contains("creating machine"), "unexpected error: {err}");
+        // The lenient path marks it, so the same bytes boot.
+        let resolved = resolve_lenient(&TOY_LENIENT, dir.to_str().unwrap(), None).unwrap();
+        assert_eq!(resolved.source.revision, 0);
+        let resolved = resolve_lenient(&TOY_LENIENT, dir.to_str().unwrap(), Some("rev0a")).unwrap();
+        assert_eq!(resolved.source.revision, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

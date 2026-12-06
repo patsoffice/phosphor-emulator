@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::debug_hang::{HangDetector, HangReport};
 use phosphor_core::core::debug_trace::DebugEvent;
 use phosphor_core::core::machine::{
@@ -46,6 +47,12 @@ pub struct DebugSession {
     /// Accumulated audio, `Some` once a script calls `capture_audio`. The ring
     /// is drained every frame either way; this decides whether to keep it.
     audio: Option<Vec<i16>>,
+    /// Each CPU's exception count when last polled (see
+    /// [`drain_exceptions`](Self::drain_exceptions)).
+    exceptions_seen: Vec<u64>,
+    /// Exceptions noticed since boot, most recent last, drained from the CPUs
+    /// after every frame/step so a burst survives the CPUs' own finite record.
+    exceptions: Vec<SeenException>,
     /// Per-frame PC-sampling hang detector, `Some` once a script enables it.
     hang: Option<HangDetector>,
     /// Hang reports collected while running frames.
@@ -57,6 +64,46 @@ pub struct DebugSession {
     /// a frame boundary. Counted here because a machine has no generic way
     /// to say where in a frame its clock is.
     frame_tick: u64,
+}
+
+/// One exception noticed since boot, with the frame it was noticed in.
+#[derive(Clone, Debug)]
+pub struct SeenException {
+    /// Frame count when the exception was drained into the accumulator.
+    pub frame: u64,
+    /// Index into the debug bus's CPU list.
+    pub cpu: usize,
+    /// What the CPU reported.
+    pub exception: DebugException,
+}
+
+/// Render one exception as a single line, mirroring the debugger engine's
+/// `exception_line`: frame, CPU, sequence, kind and label, the faulting PC,
+/// the access for a bus or address error, the saved PC and SR, and the
+/// handler. Plain hex here (the script session has no symbol table, so
+/// addresses cannot resolve to `file:line` the way the engine's do).
+pub fn exception_line(frame: u64, cpu: usize, e: &DebugException) -> String {
+    let kind = match e.kind {
+        ExceptionKind::Fault => "fault",
+        ExceptionKind::Trap => "trap",
+        ExceptionKind::Interrupt => "interrupt",
+        ExceptionKind::Halt => "HALT",
+    };
+    let mut s = format!(
+        "frame {frame:>6}  cpu{cpu} #{} {kind}: {}  pc 0x{:X}",
+        e.seq, e.label, e.pc
+    );
+    if let Some((addr, write)) = e.access {
+        s.push_str(&format!(
+            "  access 0x{addr:X} {}",
+            if write { "write" } else { "read" }
+        ));
+    }
+    s.push_str(&format!("  frame pc 0x{:X}  sr ${:04X}", e.frame_pc, e.sr));
+    if e.kind != ExceptionKind::Halt {
+        s.push_str(&format!("  -> handler 0x{:X}", e.handler));
+    }
+    s
 }
 
 /// Why a locked session refuses a call, reported to the caller.
@@ -91,6 +138,25 @@ impl DebugSession {
         Ok(Self::wrap(harness))
     }
 
+    /// Lenient counterpart of [`open`](Self::open): CRC32 checks are skipped,
+    /// so modified or development-build ROMs boot as long as every file is
+    /// present at the right size. Only callers that opt in come here.
+    pub fn open_lenient(machine_name: &str, rom_path: &str) -> Result<Self, String> {
+        let harness = Harness::build_lenient(machine_name, rom_path, None, None, None, &[], &[])?;
+        Ok(Self::wrap(harness))
+    }
+
+    /// Lenient counterpart of [`open_set`](Self::open_set).
+    pub fn open_set_lenient(
+        machine_name: &str,
+        rom_path: &str,
+        rom_set: &str,
+    ) -> Result<Self, String> {
+        let harness =
+            Harness::build_lenient(machine_name, rom_path, Some(rom_set), None, None, &[], &[])?;
+        Ok(Self::wrap(harness))
+    }
+
     /// Wrap a booted [`Harness`], building the stable-name → `InputId` index.
     pub(crate) fn wrap(mut harness: Harness) -> Self {
         let input_ids = harness
@@ -106,6 +172,8 @@ impl DebugSession {
             hits: Vec::new(),
             events: Vec::new(),
             audio: None,
+            exceptions_seen: Vec::new(),
+            exceptions: Vec::new(),
             hang: None,
             hang_reports: Vec::new(),
             locked: false,
@@ -131,6 +199,7 @@ impl DebugSession {
         let mask = self.harness.machine_mut().debug_tick();
         self.drain_watchpoint_hits();
         self.drain_trace_events();
+        self.drain_exceptions();
         if cpf > 0 {
             self.frame_tick += 1;
             if self.frame_tick == cpf {
@@ -255,6 +324,58 @@ impl DebugSession {
             machine.clear_trace_events();
             self.events.extend(batch);
         }
+    }
+
+    /// Move newly taken exceptions out of the CPUs and into `self.exceptions`,
+    /// tagged with the current frame. A CPU keeps only its most recent ones,
+    /// so draining after every frame/step is what keeps a burst from being
+    /// lost; the counts stay exact either way.
+    fn drain_exceptions(&mut self) {
+        let counts: Vec<u64> = match self.harness.machine_mut().debug_bus() {
+            Some(bus) => bus
+                .cpus()
+                .iter()
+                .map(|(_, c)| c.debug_exception_count())
+                .collect(),
+            None => return,
+        };
+        let frame = self.harness.frame_count() as u64;
+        for (cpu, &count) in counts.iter().enumerate() {
+            let seen = self.exceptions_seen.get(cpu).copied().unwrap_or(0);
+            if count <= seen {
+                continue;
+            }
+            let recent = match self.harness.machine_mut().debug_bus() {
+                Some(bus) => bus
+                    .cpus()
+                    .get(cpu)
+                    .map(|(_, c)| c.debug_recent_exceptions())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for e in recent.into_iter().filter(|e| e.seq > seen) {
+                self.exceptions.push(SeenException {
+                    frame,
+                    cpu,
+                    exception: e,
+                });
+            }
+        }
+        self.exceptions_seen = counts;
+    }
+
+    /// Forget accumulated exceptions and re-sync the per-CPU counts, so a
+    /// reset does not re-report what the CPUs took before it.
+    fn clear_exceptions(&mut self) {
+        self.exceptions.clear();
+        self.exceptions_seen = match self.harness.machine_mut().debug_bus() {
+            Some(bus) => bus
+                .cpus()
+                .iter()
+                .map(|(_, c)| c.debug_exception_count())
+                .collect(),
+            None => Vec::new(),
+        };
     }
 
     /// Sample each CPU's PC once and feed the hang detector, collecting reports.
@@ -473,6 +594,7 @@ impl SessionMut<'_> {
             session.drain_audio();
             session.drain_watchpoint_hits();
             session.drain_trace_events();
+            session.drain_exceptions();
             session.sample_hang();
         }
         Ok(())
@@ -555,6 +677,7 @@ impl SessionMut<'_> {
         // exists; keeping them would silently mix two timelines.
         session.hits.clear();
         session.events.clear();
+        session.clear_exceptions();
         session.hang_reports.clear();
         Ok(())
     }
@@ -684,6 +807,29 @@ impl SessionMut<'_> {
         Ok(std::mem::take(&mut self.session.hang_reports))
     }
 
+    /// Drain and return every exception noticed since boot (or the last take),
+    /// most recent last, at most `count` (at least one). `cpu` is a CPU index
+    /// filter (`None` keeps every CPU); `interrupts` decides whether hardware
+    /// interrupts are listed at all, since a game takes one or more a frame.
+    /// Leaves the accumulator empty, like [`take_hits`](Self::take_hits).
+    pub fn take_exceptions(
+        &mut self,
+        cpu: Option<usize>,
+        interrupts: bool,
+        count: usize,
+    ) -> Result<Vec<SeenException>, String> {
+        let session = &mut *self.session;
+        session.drain_exceptions();
+        let all = std::mem::take(&mut session.exceptions);
+        let shown: Vec<SeenException> = all
+            .into_iter()
+            .filter(|x| cpu.is_none_or(|c| x.cpu == c))
+            .filter(|x| interrupts || x.exception.kind != ExceptionKind::Interrupt)
+            .collect();
+        let skip = shown.len().saturating_sub(count.max(1));
+        Ok(shown.into_iter().skip(skip).collect())
+    }
+
     /// Restore a snapshot taken by
     /// [`save_state`](DebugSession::save_state). The session takes it to be a
     /// frame boundary: a save carries no record of how far into a frame it
@@ -706,6 +852,7 @@ impl SessionMut<'_> {
         session.frame_tick = 0;
         session.hits.clear();
         session.events.clear();
+        session.clear_exceptions();
         session.hang_reports.clear();
         if let Some(detector) = session.hang.as_mut() {
             detector.reset();

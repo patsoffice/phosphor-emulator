@@ -14,7 +14,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use rhai::Scope;
 
-use phosphor_script::{build_engine, open_machine, open_machine_set};
+use phosphor_script::{
+    build_engine, open_machine, open_machine_lenient, open_machine_set, open_machine_set_lenient,
+};
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +48,12 @@ enum Command {
         /// declared revisions. Defaults to the first declared revision.
         #[arg(long, value_name = "NAME")]
         rom_set: Option<String>,
+        /// Boot the pre-bound machine without CRC32 verification, for
+        /// modified or development-build ROMs (sizes are still enforced).
+        /// Same effect as `open_lenient` for machines the script opens
+        /// itself; without it every open verifies.
+        #[arg(long)]
+        no_verify: bool,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -76,6 +84,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             machine,
             rompath_flag,
             rom_set,
+            no_verify,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
@@ -86,6 +95,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 machine.as_deref(),
                 run.rompath.as_deref(),
                 rom_set.as_deref(),
+                no_verify,
             )
         }
     }
@@ -203,15 +213,18 @@ fn run_script(
     machine: Option<&str>,
     rompath: Option<&str>,
     rom_set: Option<&str>,
+    no_verify: bool,
 ) -> Result<String, String> {
     let engine = build_engine();
     let mut scope = Scope::new();
 
     match (machine, rompath) {
         (Some(name), Some(path)) => {
-            let m = match rom_set {
-                Some(set) => open_machine_set(name, path, set)?,
-                None => open_machine(name, path)?,
+            let m = match (rom_set, no_verify) {
+                (Some(set), true) => open_machine_set_lenient(name, path, set)?,
+                (Some(set), false) => open_machine_set(name, path, set)?,
+                (None, true) => open_machine_lenient(name, path)?,
+                (None, false) => open_machine(name, path)?,
             };
             scope.push("m", m);
         }

@@ -20,5 +20,8 @@ pub mod session;
 #[cfg(test)]
 mod test_support;
 
-pub use rhai_api::{Machine, build_engine, open_machine, open_machine_set};
-pub use session::{DebugSession, SessionMut};
+pub use rhai_api::{
+    Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
+    open_machine_set_lenient,
+};
+pub use session::{DebugSession, SeenException, SessionMut, exception_line};

@@ -23,7 +23,7 @@ use phosphor_core::core::watchpoint::{
     DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind,
 };
 
-use crate::session::DebugSession;
+use crate::session::{DebugSession, SeenException, exception_line};
 
 /// A script-visible machine handle.
 ///
@@ -55,6 +55,24 @@ pub fn open_machine_set(
     rom_set: &str,
 ) -> Result<Machine, String> {
     DebugSession::open_set(machine_name, rom_path, rom_set).map(|s| Rc::new(RefCell::new(s)))
+}
+
+/// Lenient counterpart of [`open_machine`]: CRC32 checks are skipped, for
+/// modified or development-build ROMs. The Rust counterpart of the script's
+/// `open_lenient(machine_name, rom_path)`.
+pub fn open_machine_lenient(machine_name: &str, rom_path: &str) -> Result<Machine, String> {
+    DebugSession::open_lenient(machine_name, rom_path).map(|s| Rc::new(RefCell::new(s)))
+}
+
+/// Lenient counterpart of [`open_machine_set`]: the Rust counterpart of the
+/// script's `open_lenient(machine_name, rom_path, rom_set)`.
+pub fn open_machine_set_lenient(
+    machine_name: &str,
+    rom_path: &str,
+    rom_set: &str,
+) -> Result<Machine, String> {
+    DebugSession::open_set_lenient(machine_name, rom_path, rom_set)
+        .map(|s| Rc::new(RefCell::new(s)))
 }
 
 /// Build a Rhai [`Engine`] with the v1 machine bindings, stdout `print`/`debug`
@@ -89,6 +107,20 @@ fn register_machine(engine: &mut Engine) {
         "open",
         |name: &str, path: &str, rom_set: &str| -> Result<Machine, Box<EvalAltResult>> {
             open_machine_set(name, path, rom_set).map_err(|e| e.into())
+        },
+    );
+    // Lenient opens: boot without CRC32 verification, for modified or
+    // development-build ROMs. Same two arities as `open`.
+    engine.register_fn(
+        "open_lenient",
+        |name: &str, path: &str| -> Result<Machine, Box<EvalAltResult>> {
+            open_machine_lenient(name, path).map_err(|e| e.into())
+        },
+    );
+    engine.register_fn(
+        "open_lenient",
+        |name: &str, path: &str, rom_set: &str| -> Result<Machine, Box<EvalAltResult>> {
+            open_machine_set_lenient(name, path, rom_set).map_err(|e| e.into())
         },
     );
 
@@ -357,6 +389,29 @@ fn register_machine(engine: &mut Engine) {
         },
     );
 
+    // --- Exceptions ---
+    // What the CPUs took since boot (or the last call): `exceptions(cpu,
+    // interrupts, count)` drains into an array of maps, in the `hits()` /
+    // `events()` style. `cpu` is an index, or negative for every CPU;
+    // `interrupts` decides whether hardware interrupts are listed at all,
+    // since a game takes one or more a frame; `count` caps how many of the
+    // most recent are returned. Empty on a clean boot.
+    engine.register_fn(
+        "exceptions",
+        |m: &mut Machine,
+         cpu: i64,
+         interrupts: bool,
+         count: i64|
+         -> Result<Array, Box<EvalAltResult>> {
+            m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
+                let filter = if cpu < 0 { None } else { Some(cpu as usize) };
+                s.take_exceptions(filter, interrupts, count.max(0) as usize)
+                    .map(|excs| excs.iter().map(exception_to_map).collect())
+                    .map_err(|e| e.into())
+            })
+        },
+    );
+
     // --- Save state / reset ---
     engine.register_fn(
         "save_state",
@@ -571,6 +626,31 @@ fn dip_option_to_map(option: &DipOption) -> Dynamic {
         })
         .collect();
     map.insert("choices".into(), Dynamic::from_array(choices));
+    Dynamic::from_map(map)
+}
+
+/// Convert one noticed exception into a script-visible map:
+/// `{ frame, cpu, kind, label, pc, seq, line }`. `kind` is one of `"fault"`,
+/// `"trap"`, `"halt"`, `"interrupt"`; `line` is the rendered line the
+/// debugger engine formats for the same exception.
+fn exception_to_map(seen: &SeenException) -> Dynamic {
+    let mut map = Map::new();
+    map.insert("frame".into(), (seen.frame as i64).into());
+    map.insert("cpu".into(), (seen.cpu as i64).into());
+    let kind = match seen.exception.kind {
+        phosphor_core::core::debug::ExceptionKind::Fault => "fault",
+        phosphor_core::core::debug::ExceptionKind::Trap => "trap",
+        phosphor_core::core::debug::ExceptionKind::Halt => "halt",
+        phosphor_core::core::debug::ExceptionKind::Interrupt => "interrupt",
+    };
+    map.insert("kind".into(), kind.into());
+    map.insert("label".into(), seen.exception.label.clone().into());
+    map.insert("pc".into(), (seen.exception.pc as i64).into());
+    map.insert("seq".into(), (seen.exception.seq as i64).into());
+    map.insert(
+        "line".into(),
+        exception_line(seen.frame, seen.cpu, &seen.exception).into(),
+    );
     Dynamic::from_map(map)
 }
 
@@ -933,6 +1013,187 @@ mod tests {
         assert!(
             matches!(*err, EvalAltResult::ErrorTooManyOperations(_)),
             "expected ErrorTooManyOperations, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn exceptions_empty_on_clean_boot() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        engine
+            .run_with_scope(&mut scope, "m.run_frames(3);")
+            .unwrap();
+        // The stub CPU takes no exceptions, so both filter settings agree.
+        for interrupts in ["false", "true"] {
+            let excs = engine
+                .eval_with_scope::<Array>(
+                    &mut scope,
+                    &format!("m.exceptions(-1, {interrupts}, 32)"),
+                )
+                .unwrap();
+            assert!(excs.is_empty(), "interrupts={interrupts}");
+        }
+        // Draining: a second call is empty too.
+        assert!(
+            engine
+                .eval_with_scope::<Array>(&mut scope, "m.exceptions(-1, false, 32)")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exception_to_map_fields() {
+        use phosphor_core::core::debug::{DebugException, ExceptionKind};
+
+        let seen = SeenException {
+            frame: 600,
+            cpu: 1,
+            exception: DebugException {
+                seq: 7,
+                kind: ExceptionKind::Fault,
+                vector: 2,
+                label: "bus error".to_string(),
+                pc: 0x1000,
+                frame_pc: 0x1006,
+                sr: 0x2700,
+                handler: 0x2000,
+                access: Some((0x3000, true)),
+            },
+        };
+        let map = exception_to_map(&seen).cast::<Map>();
+        assert_eq!(map["frame"].as_int().unwrap(), 600);
+        assert_eq!(map["cpu"].as_int().unwrap(), 1);
+        assert_eq!(map["kind"].clone().into_string().unwrap(), "fault");
+        assert_eq!(map["label"].clone().into_string().unwrap(), "bus error");
+        assert_eq!(map["pc"].as_int().unwrap(), 0x1000);
+        assert_eq!(map["seq"].as_int().unwrap(), 7);
+        let line = map["line"].clone().into_string().unwrap();
+        assert!(line.contains("bus error"), "{line}");
+        assert!(line.contains("0x1000"), "{line}");
+        assert!(line.contains("write"), "{line}");
+
+        // Every kind maps to the lowercase name the binding documents.
+        for (kind, name) in [
+            (ExceptionKind::Fault, "fault"),
+            (ExceptionKind::Trap, "trap"),
+            (ExceptionKind::Halt, "halt"),
+            (ExceptionKind::Interrupt, "interrupt"),
+        ] {
+            let mut e = seen.clone();
+            e.exception.kind = kind;
+            e.exception.access = None;
+            let map = exception_to_map(&e).cast::<Map>();
+            assert_eq!(map["kind"].clone().into_string().unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn exceptions_binding_reports_a_forced_fault() {
+        use phosphor_core::core::debug::{DebugException, ExceptionKind};
+
+        use crate::test_support::stub_session_with_exceptions;
+
+        fn canned() -> Vec<DebugException> {
+            vec![
+                DebugException {
+                    seq: 1,
+                    kind: ExceptionKind::Fault,
+                    vector: 2,
+                    label: "bus error".to_string(),
+                    pc: 0x1000,
+                    frame_pc: 0x1006,
+                    sr: 0x2700,
+                    handler: 0x2000,
+                    access: Some((0x3000, true)),
+                },
+                DebugException {
+                    seq: 2,
+                    kind: ExceptionKind::Interrupt,
+                    vector: 24,
+                    label: "VBLANK".to_string(),
+                    pc: 0x2000,
+                    frame_pc: 0x2000,
+                    sr: 0x2000,
+                    handler: 0x2100,
+                    access: None,
+                },
+            ]
+        }
+
+        // Fresh session over the canned history, then one `exceptions` call.
+        // No frames are run: the take drains the CPUs itself, tagging frame 0.
+        fn query(cpu: i64, interrupts: bool, count: i64) -> Array {
+            let (session, _rec) = stub_session_with_exceptions(true, canned());
+            let m: Machine = Rc::new(RefCell::new(session));
+            let mut scope = Scope::new();
+            scope.push("m", m);
+            build_engine()
+                .eval_with_scope::<Array>(
+                    &mut scope,
+                    &format!("m.exceptions({cpu}, {interrupts}, {count})"),
+                )
+                .unwrap()
+        }
+
+        // Interrupts included: both, most recent last.
+        let all = query(-1, true, 32);
+        assert_eq!(all.len(), 2);
+        let first = all[0].clone().cast::<Map>();
+        let second = all[1].clone().cast::<Map>();
+        assert_eq!(first["kind"].clone().into_string().unwrap(), "fault");
+        assert_eq!(first["frame"].as_int().unwrap(), 0);
+        assert_eq!(second["kind"].clone().into_string().unwrap(), "interrupt");
+        assert!(
+            second["line"]
+                .clone()
+                .into_string()
+                .unwrap()
+                .contains("VBLANK"),
+            "{}",
+            second["line"].clone().into_string().unwrap()
+        );
+
+        // Interrupts left out: only the fault.
+        let faults = query(-1, false, 32);
+        assert_eq!(faults.len(), 1);
+        assert_eq!(
+            faults[0].clone().cast::<Map>()["kind"]
+                .clone()
+                .into_string()
+                .unwrap(),
+            "fault"
+        );
+
+        // The CPU filter selects, and the count cap keeps the most recent.
+        assert!(query(1, true, 32).is_empty());
+        let capped = query(-1, true, 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(
+            capped[0].clone().cast::<Map>()["kind"]
+                .clone()
+                .into_string()
+                .unwrap(),
+            "interrupt"
+        );
+
+        // The take drains: a second call on the same session is empty.
+        let (session, _rec) = stub_session_with_exceptions(true, canned());
+        let m: Machine = Rc::new(RefCell::new(session));
+        let mut scope = Scope::new();
+        scope.push("m", m);
+        let engine = build_engine();
+        assert_eq!(
+            engine
+                .eval_with_scope::<Array>(&mut scope, "m.exceptions(-1, true, 32)")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            engine
+                .eval_with_scope::<Array>(&mut scope, "m.exceptions(-1, true, 32)")
+                .unwrap()
+                .is_empty()
         );
     }
 

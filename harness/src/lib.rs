@@ -21,7 +21,8 @@ pub use movie::{
 };
 pub use resolve::{
     ReplayBoot, Resolved, RomSource, check_movie_rom_set, infer_rom_set, load_revision_set,
-    movie_boot_set, present_archive, present_revisions, replay_boot, resolve, stem_revision,
+    movie_boot_set, present_archive, present_revisions, replay_boot, resolve, resolve_lenient,
+    stem_revision,
 };
 pub use rom_path::load_rom_set;
 

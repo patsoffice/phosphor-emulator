@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use phosphor_core::core::debug::{BusDebug, DebugCpu, DebugRegister, Debuggable};
+use phosphor_core::core::debug::{BusDebug, DebugCpu, DebugException, DebugRegister, Debuggable};
 use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind, DebugTrace};
 use phosphor_core::core::machine::{
     AudioSource, DipApplyTiming, DipChoice, DipOption, DipSwitchBank, DipSwitches, FrontendMachine,
@@ -38,7 +38,11 @@ pub struct Recorder {
 }
 
 /// A tiny CPU: fixed PC, two registers, and a one-byte `NOP` disassembly.
-struct StubCpu;
+/// `exceptions` are canned reports the session drains like real CPU
+/// exception history, so the `exceptions` binding is exercisable without ROMs.
+struct StubCpu {
+    exceptions: Vec<DebugException>,
+}
 
 impl Debuggable for StubCpu {
     fn debug_registers(&self) -> Vec<DebugRegister> {
@@ -60,6 +64,12 @@ impl Debuggable for StubCpu {
 impl DebugCpu for StubCpu {
     fn debug_pc(&self) -> u32 {
         0x1234
+    }
+    fn debug_exception_count(&self) -> u64 {
+        self.exceptions.len() as u64
+    }
+    fn debug_recent_exceptions(&self) -> Vec<DebugException> {
+        self.exceptions.clone()
     }
     fn debug_at_instruction_boundary(&self) -> bool {
         true
@@ -337,11 +347,20 @@ impl Profilable for StubMachine {}
 
 /// Build the stub machine and the recorder that observes it.
 pub fn stub_machine(has_debug: bool) -> (Box<dyn FrontendMachine>, Rc<RefCell<Recorder>>) {
+    stub_machine_with_exceptions(has_debug, Vec::new())
+}
+
+/// Build the stub machine whose CPU reports `exceptions` as its exception
+/// history, so the `exceptions` binding sees a forced fault without ROMs.
+pub fn stub_machine_with_exceptions(
+    has_debug: bool,
+    exceptions: Vec<DebugException>,
+) -> (Box<dyn FrontendMachine>, Rc<RefCell<Recorder>>) {
     let rec = Rc::new(RefCell::new(Recorder::default()));
     let machine = StubMachine {
         rec: Rc::clone(&rec),
         bus: StubBus {
-            cpu: StubCpu,
+            cpu: StubCpu { exceptions },
             poked: std::collections::HashMap::new(),
             watched_writes: Vec::new(),
             hits: VecDeque::new(),
@@ -359,5 +378,15 @@ pub fn stub_machine(has_debug: bool) -> (Box<dyn FrontendMachine>, Rc<RefCell<Re
 /// seam), returning the recorder for assertions.
 pub fn stub_session(has_debug: bool) -> (DebugSession, Rc<RefCell<Recorder>>) {
     let (machine, rec) = stub_machine(has_debug);
+    (DebugSession::wrap(Harness::from_machine(machine)), rec)
+}
+
+/// Wrap a stub machine whose CPU reports `exceptions`, returning the
+/// recorder for assertions.
+pub fn stub_session_with_exceptions(
+    has_debug: bool,
+    exceptions: Vec<DebugException>,
+) -> (DebugSession, Rc<RefCell<Recorder>>) {
+    let (machine, rec) = stub_machine_with_exceptions(has_debug, exceptions);
     (DebugSession::wrap(Harness::from_machine(machine)), rec)
 }

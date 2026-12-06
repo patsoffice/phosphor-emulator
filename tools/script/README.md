@@ -24,7 +24,9 @@ With `--machine <name> <rompath>`, a machine is booted and pre-bound as the
 global `m`. Without them, the script opens its own machine(s) via `open(...)` —
 which also lets one script open several machines for in-repo A/B comparisons.
 `--rom-set <name>` boots one revision of the pre-bound machine instead of the
-default, matching the three-argument `open`.
+default, matching the three-argument `open`. `--no-verify` boots it without
+CRC32 verification, for modified or development-build ROMs (sizes are still
+enforced), matching `open_lenient`.
 
 ```bash
 # Snapshot galaga after 3100 frames (writes out.png in the current directory)
@@ -87,6 +89,8 @@ method maps 1:1 onto a `DebugSession` accessor. The one remaining gap is
 |---|---|
 | `open(machine_name, rom_path)` | Boot a machine and return a `Machine` handle. Throws on failure. |
 | `open(machine_name, rom_path, rom_set)` | Boot one ROM revision of a machine (strict: no fallback). The set names are the machine's declared revisions; see `phosphor <machine> --list`. |
+| `open_lenient(machine_name, rom_path)` | Like `open`, but skips CRC32 verification (sizes still enforced), for modified or development-build ROMs. Throws on failure. |
+| `open_lenient(machine_name, rom_path, rom_set)` | Like `open_lenient`, but boots one ROM revision (strict: no fallback). |
 
 ### `Machine` methods (`m`)
 
@@ -346,6 +350,7 @@ threshold); `detect_hangs(window, threshold)` overrides them.
 |---|---|
 | `m.detect_hangs()` / `m.detect_hangs(window, threshold)` | `()` — enable |
 | `m.hangs()` | `[Map]` — drains reports (`cpu`, `pc`, `window_lo`, `window_hi`, `frames_stuck`) |
+| `m.exceptions(cpu, interrupts, count)` | `[Map]`: drains exceptions taken since boot (`frame`, `cpu`, `kind`, `label`, `pc`, `seq`, `line`). `cpu` is an index, or negative for every CPU; `interrupts` includes hardware interrupts (left out by default, since a game takes one or more a frame); `count` caps how many of the most recent are returned. `kind` is one of `"fault"`, `"trap"`, `"halt"`, `"interrupt"`. |
 
 `run_frames` samples every CPU once per frame; a CPU whose PC stays within
 `window` bytes for `threshold` frames reports once, then stays quiet until it
@@ -361,7 +366,7 @@ scripted run cheap to re-enter without replaying from reset. The snapshot is a
 |---|---|
 | `m.save_state()` | `Blob` — a snapshot (throws if the machine has no save-state support) |
 | `m.load_state(blob)` | `()` — restore a snapshot (throws on a bad/incompatible blob) |
-| `m.reset()` | `()` — power-on reset; zeroes the frame counter and clears the watchpoint/event/hang accumulators |
+| `m.reset()` | `()`: power-on reset; zeroes the frame counter and clears the watchpoint/event/hang/exception accumulators |
 
 ```rhai
 m.run_frames(3100);

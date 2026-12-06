@@ -119,6 +119,12 @@ pub struct RomSet {
     files: HashMap<String, Vec<u8>>,
     /// Whether this is the synthetic set from [`RomSet::blank`].
     blank: bool,
+    /// Skip CRC32 verification on [`load`](RomRegion::load) and
+    /// [`load_erased`](RomRegion::load_erased), accepting files by name and
+    /// size alone. For modified/hacked ROMs or development builds whose bytes
+    /// differ from the dumped originals; sizes are still enforced. Off by
+    /// default: the strict path verifies unless the caller opts in.
+    lenient: bool,
 }
 
 impl RomSet {
@@ -144,6 +150,7 @@ impl RomSet {
         Ok(Self {
             files,
             blank: false,
+            lenient: false,
         })
     }
 
@@ -158,6 +165,7 @@ impl RomSet {
         Self {
             files,
             blank: false,
+            lenient: false,
         }
     }
 
@@ -166,6 +174,7 @@ impl RomSet {
         Self {
             files: entries.into_iter().collect(),
             blank: false,
+            lenient: false,
         }
     }
 
@@ -199,12 +208,31 @@ impl RomSet {
         Self {
             files: HashMap::new(),
             blank: true,
+            lenient: false,
         }
     }
 
     /// Whether this is the synthetic set from [`blank`](Self::blank).
     pub fn is_blank(&self) -> bool {
         self.blank
+    }
+
+    /// Whether CRC32 verification is skipped on [`load`](RomRegion::load) and
+    /// [`load_erased`](RomRegion::load_erased). Off unless the caller opts in.
+    pub fn is_lenient(&self) -> bool {
+        self.lenient
+    }
+
+    /// Opt into (or back out of) skipping CRC32 verification, keeping the
+    /// size checks. Builder form: `RomSet::from_directory(&dir)?.with_lenient(true)`.
+    pub fn with_lenient(mut self, lenient: bool) -> Self {
+        self.lenient = lenient;
+        self
+    }
+
+    /// Opt into (or back out of) skipping CRC32 verification, in place.
+    pub fn set_lenient(&mut self, lenient: bool) {
+        self.lenient = lenient;
     }
 
     /// Get a ROM file's data by name.
@@ -349,8 +377,9 @@ impl RomRegion {
                     // Fall back to name-based lookup
                     let data = rom_set.require_sized(entry.name, entry.size)?;
                     // All-zero data matches no real CRC, so a blank set would
-                    // fail every checksummed entry.
-                    if verify_checksums && !rom_set.is_blank() {
+                    // fail every checksummed entry. A lenient set opts out the
+                    // same way: sizes are still enforced, names still resolve.
+                    if verify_checksums && !rom_set.is_blank() && !rom_set.is_lenient() {
                         let actual_crc = crc32(data);
                         if !entry.crc32.contains(&actual_crc) {
                             return Err(RomLoadError::ChecksumMismatch {
@@ -526,6 +555,39 @@ mod tests {
         let result = region.load_skip_checksums(&rom_set);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), vec![0x01, 0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn lenient_set_loads_modified_bytes_strict_still_rejects() {
+        static ENTRIES: [RomEntry; 1] = [RomEntry {
+            name: "test.rom",
+            size: 4,
+            offset: 0,
+            crc32: &[0xDEAD_BEEF], // wrong checksum
+        }];
+        let region = RomRegion {
+            size: 4,
+            entries: &ENTRIES,
+        };
+        let bytes: &[u8] = &[0x01, 0x02, 0x03, 0x04];
+        // Strict by default: modified bytes fail.
+        let strict = RomSet::from_slices(&[("test.rom", bytes)]);
+        assert!(!strict.is_lenient());
+        assert!(matches!(
+            region.load(&strict),
+            Err(RomLoadError::ChecksumMismatch { .. })
+        ));
+        // Lenient: the same bytes load by name and size.
+        let lenient = RomSet::from_slices(&[("test.rom", bytes)]).with_lenient(true);
+        assert!(region.load(&lenient).is_ok());
+        assert_eq!(region.load(&lenient).unwrap(), vec![0x01, 0x02, 0x03, 0x04]);
+        assert!(region.load_erased(&lenient, 0xFF).is_ok());
+        // Sizes are still enforced on a lenient set.
+        let short = RomSet::from_slices(&[("test.rom", &[0x01, 0x02])]).with_lenient(true);
+        assert!(matches!(
+            region.load(&short),
+            Err(RomLoadError::SizeMismatch { .. })
+        ));
     }
 
     #[test]
