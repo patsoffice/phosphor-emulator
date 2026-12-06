@@ -25,4 +25,4 @@ pub mod remote;
 pub mod symbols;
 pub mod tools;
 
-pub use engine::{Boot, Engine, HostBuild, Out, ToolResult};
+pub use engine::{Boot, Engine, FrameHook, HostBuild, Out, ToolResult};

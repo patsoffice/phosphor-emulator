@@ -249,3 +249,31 @@ fn the_movie_lock_refuses_the_agent_but_not_the_player() {
     );
     assert!(text(e.history(false)).contains("p1_start press"));
 }
+
+/// The frame hook sees every frame an agent's call runs, and none of the
+/// host's own.
+#[test]
+fn the_frame_hook_sees_the_agents_frames() {
+    let (mut e, _, _) = attached();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    e.set_frame_hook(Some(Box::new(move |s: &DebugSession| {
+        log.borrow_mut().push(s.frame_count());
+    })));
+    text(e.run_frames(3, false));
+    assert_eq!(*seen.borrow(), [1, 2, 3]);
+    e.host_frame().unwrap();
+    assert_eq!(seen.borrow().len(), 3, "the host presents its own frames");
+
+    // run_until steps cycle by cycle, and still reports each boundary.
+    let until = phosphor_debugger::engine::Until {
+        pcs: vec![(0, 0xFF_FFFE)],
+        ..Default::default()
+    };
+    text(e.run_until(&until, 2));
+    assert_eq!(*seen.borrow(), [1, 2, 3, 5, 6]);
+
+    e.set_frame_hook(None);
+    text(e.run_frames(1, false));
+    assert_eq!(seen.borrow().len(), 5);
+}

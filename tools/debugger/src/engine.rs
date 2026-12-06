@@ -767,7 +767,13 @@ pub struct Engine {
     /// Why the timeline can no longer be replayed exactly (a save state was
     /// loaded), until the next rebuild starts a new one.
     unreplayable: Option<String>,
+    /// Called after each frame a tool call runs, so a host with a window can
+    /// show an agent's run as it goes. Not called for the host's own frames.
+    frame_hook: Option<FrameHook>,
 }
+
+/// A host's per-frame callback, given the session after each frame.
+pub type FrameHook = Box<dyn FnMut(&DebugSession)>;
 
 impl Engine {
     /// Build the machine. `cancel` is the flag a running `run_frames` checks
@@ -821,6 +827,7 @@ impl Engine {
             exceptions: VecDeque::new(),
             host_notes: Vec::new(),
             unreplayable: None,
+            frame_hook: None,
         };
         engine.track_fresh_machine();
         Ok(engine)
@@ -1561,6 +1568,20 @@ impl Engine {
     // the session's movie lock lifted: the lock refuses an agent's changes
     // during a take, and these are the player's, which a take records.
 
+    /// Install or remove the per-frame hook. The frontend installs one around
+    /// each call it serves, to present the frames an agent's run produces.
+    pub fn set_frame_hook(&mut self, hook: Option<FrameHook>) {
+        self.frame_hook = hook;
+    }
+
+    /// Give the hook the frame just finished, if one is installed.
+    fn after_frame(&mut self) {
+        if let Some(mut hook) = self.frame_hook.take() {
+            hook(&self.session.borrow());
+            self.frame_hook = Some(hook);
+        }
+    }
+
     /// Run `f` with the session's lock lifted, then put it back.
     fn as_host<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         let was = self.s().is_locked();
@@ -2104,6 +2125,7 @@ impl Engine {
                 break;
             }
             self.finish_frame()?;
+            self.after_frame();
             let frame = self.frame();
             for hit in self.take_hits()? {
                 hits.push((frame, hit));
@@ -2292,6 +2314,7 @@ impl Engine {
                 }
             }
             frames += 1;
+            self.after_frame();
             let frame = self.frame();
             // A CPU that halted mid-frame reached no boundary to be noticed
             // at; look once more at the frame's end.
