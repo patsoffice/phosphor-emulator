@@ -45,7 +45,8 @@ quickly; the general tool falls out of doing that one job well.
   harness change.
 - **Skyhook's ELF files are unstripped.** `game.elf` (cartridge at `$10000`)
   and `bios.elf` (shim at `$0`) carry full symbol tables. There is no DWARF
-  yet; the build does not pass `-g`.
+  yet; the build does not pass `-g`. (Since `.6`, a `-g` build gets source
+  lines and `where`.)
 
 ### What the first watchdog hunt showed
 
@@ -350,12 +351,46 @@ What building it settled:
   asked for. Run reports count by kind and list the non-interrupts; `trace`
   shows them inline; `status` carries a summary.
 
+## Source lines and `where` (`.6`)
+
+A game built with `-g` carries DWARF line tables and `.debug_frame` call
+frame information in its ELF file, while `objcopy -O binary` drops them, so
+the binary the machine runs is byte-identical (checked on the Sisyphus
+skeleton: the `.text` of a `-g` build matches the shipped one). `gimli`
+reads both sections when the ELF files are read, on `open` and every
+`reload`; a file without them still gives symbols, and status says which
+files carry what.
+
+- **An address is on the line of the last row at or below it**, inside its
+  sequence. Code addresses print with their line everywhere a PC appears
+  (exceptions, watch hits, the watchdog report), `cpu_state` and stop
+  reports show the line's text, and `trace` and `disassemble` put a
+  `file:line: text` header where the line changes, as `objdump -l` does.
+- **A `file:line` is an address.** As a `run_until` breakpoint it covers every
+  place the line starts (the first row of each block of that line, so an
+  unrolled loop stops in each copy and a continuation row does not stop
+  twice); anywhere else it is the lowest of them. A line with no code moves
+  to the next line that has some, and the report says so. A file is matched
+  by its recorded name, then by path suffix, then by base name, and two
+  equal matches are refused with both listed.
+- **`where` unwinds with the CFI**, from the CPU's registers mapped to DWARF
+  numbers (D0-D7 are 0-7, A0-A7 are 8-15, gcc's return column is 24).
+  Above frame 0 the address is a return address, and its function and line
+  are looked up one byte back, inside the call. The walk ends at code with
+  no CFI, which on these games is the startup and interrupt assembly, at a
+  zero return address, or where the stack stops moving up. Only M68k CFI is
+  unwound; only CFA rules of register plus offset are supported, which is
+  all gcc emits for the 68000.
+
+The test fixture is a three-deep call chain built by gcc with the game's own
+flags plus `-g` (`tools/mcp/tests/fixtures/lines`, rebuilt by its
+`build.sh`), turned into a Marble flat image in the test and run, so the
+assertions are against the line tables and frames gcc actually emits.
+
 ## Later slices
 
 Each has its own beads child with the details.
 
-- **`.6` Source lines from DWARF**, once Skyhook builds with `-g` (the binary
-  is unchanged; `objcopy -O binary` drops debug sections).
 - **`.7` Reproducible state across builds**: the input log saved as a movie,
   markers, replay onto a new build with the digest check bypassed on request,
   named save slots.

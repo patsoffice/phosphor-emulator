@@ -31,7 +31,9 @@ status says where. Numbers: a JSON number is decimal, a string \
 must start with 0x or $ and is hex, and a bare digit string such as \"880001\" is \
 refused as ambiguous. With ELF files open, an address can also be a symbol, such as \
 \"main\" or \"vblank_count+1\" (offsets are hex with 0x or $, or a single digit), and \
-output names addresses as $0100FC <_vblank+$4>. Default cpu is 0. Inputs and memory \
+output names addresses as $0100FC <_vblank+$4>. With -g line tables, code addresses \
+also show file:line, a \"file:line\" works as a breakpoint or address, and where \
+gives a backtrace. Default cpu is 0. Inputs and memory \
 writes you send are logged against the frame and cycle they arrive at, and run_to_frame \
 rebuilds the machine and replays that log: it is the way back in time.";
 
@@ -78,7 +80,8 @@ pub struct RunUntilArgs {
     #[serde(default)]
     pub cpu: usize,
     /// Breakpoints: stop when the CPU is about to execute an instruction at
-    /// one of these addresses (numbers, hex strings or symbols).
+    /// one of these addresses (numbers, hex strings, symbols, or "file:line"
+    /// with -g line tables, which covers every place the line starts).
     #[serde(default)]
     pub pc: Vec<Num>,
     /// Frames to search before giving up. Default 600, at most 18000.
@@ -218,6 +221,15 @@ pub struct SymbolsArgs {
     /// Case-insensitive substring of the name. Omit to list every symbol.
     #[serde(default)]
     pub filter: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WhereArgs {
+    /// CPU to unwind. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Source lines to show either side of the top frame's line. Default 3.
+    pub context: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -393,10 +405,8 @@ impl PhosphorServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.call_cancelable(ct, move |s| {
             let e = s.engine()?;
-            let pcs =
-                a.pc.iter()
-                    .map(|n| e.addr_arg(a.cpu, n, "pc").map(|addr| (a.cpu, addr)))
-                    .collect::<Result<Vec<_>, String>>()?;
+            let (pcs, notes) = e.pc_args(a.cpu, &a.pc)?;
+            let pcs = pcs.into_iter().map(|addr| (a.cpu, addr)).collect();
             let max = a.max_frames.unwrap_or(600);
             if max > engine::MAX_UNTIL_FRAMES {
                 return Err(format!(
@@ -410,6 +420,7 @@ impl PhosphorServer {
                 on_watch: a.stop_on_watch,
                 on_watchdog: a.stop_on_watchdog,
                 on_exceptions: exception_kinds(a.stop_on.as_deref())?,
+                notes,
             };
             e.run_until(&until, max)
         })
@@ -563,6 +574,18 @@ impl PhosphorServer {
         Parameters(a): Parameters<SymbolsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(move |s| s.engine()?.symbols(&a.filter)).await
+    }
+
+    #[tool(
+        name = "where",
+        description = "Backtrace of one CPU from where it stands: each frame's address, function and file:line with the source text, unwound with the ELF files' call frame information (build with -g), then the source around the top frame. Ends at code with no call frame information, such as startup or interrupt assembly."
+    )]
+    async fn where_tool(
+        &self,
+        Parameters(a): Parameters<WhereArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.backtrace(a.cpu, a.context.unwrap_or(3)))
+            .await
     }
 
     #[tool(

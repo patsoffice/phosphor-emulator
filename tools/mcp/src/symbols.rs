@@ -1,8 +1,10 @@
 //! Symbols from the game's ELF files, so the tools speak in C names.
 //!
-//! The ELF files are read for their symbol tables only (no DWARF yet). A
-//! symbol labels addresses on the CPUs that run its file's architecture:
-//! `game.elf` for an M68k names 68000 addresses and never the sound CPU's.
+//! The ELF files are read for their symbol tables, and for DWARF line
+//! tables and call frame information when they were built with `-g` (see
+//! [`crate::lines`]). A symbol labels addresses on the CPUs that run its
+//! file's architecture: `game.elf` for an M68k names 68000 addresses and
+//! never the sound CPU's. Lines follow the same rule.
 //!
 //! Three rules decide what an address is called:
 //!
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 use object::{
     Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolSection,
 };
+
+use crate::lines::{LineTarget, Lines, Loc, Regs};
 
 /// What a symbol is, as far as labeling cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +102,10 @@ pub struct ElfFile {
     pub arch: Architecture,
     pub little_endian: bool,
     pub symbols: usize,
+    /// DWARF line rows read from the file; 0 without `-g`.
+    pub line_rows: usize,
+    /// Whether the file carries `.debug_frame`, which `where` unwinds with.
+    pub frames: bool,
 }
 
 /// Every symbol from every ELF file, searchable by address and by name.
@@ -108,6 +116,7 @@ pub struct Symbols {
     /// preferred, so a backward walk meets the best name first.
     syms: Vec<Symbol>,
     by_name: HashMap<String, Vec<usize>>,
+    lines: Lines,
 }
 
 impl Symbols {
@@ -181,14 +190,61 @@ impl Symbols {
             });
             count += 1;
         }
+        self.lines.add(index, path, &file)?;
+        let (line_rows, frames) = self.lines.summary(index);
         self.files.push(ElfFile {
             path: path.to_path_buf(),
             arch: file.architecture(),
             little_endian: file.is_little_endian(),
             symbols: count,
+            line_rows,
+            frames,
         });
         self.reindex();
         Ok(())
+    }
+
+    /// The DWARF lines and frames, for formatting.
+    pub fn lines(&self) -> &Lines {
+        &self.lines
+    }
+
+    /// The source line of code address `addr` on a CPU.
+    pub fn line_at(&self, cpu: usize, cpu_name: &str, addr: u32) -> Option<Loc> {
+        self.lines
+            .locate(addr, |elf| self.applies(elf, cpu, cpu_name))
+    }
+
+    /// Resolve a `file:line` argument on a CPU; `Ok(None)` when `spec` is
+    /// not of that shape.
+    pub fn line_target(
+        &self,
+        cpu: usize,
+        cpu_name: &str,
+        spec: &str,
+    ) -> Result<Option<LineTarget>, String> {
+        self.lines
+            .resolve(spec, |elf| self.applies(elf, cpu, cpu_name))
+    }
+
+    /// Unwind one frame on a CPU; see [`Lines::unwind`].
+    pub fn unwind(
+        &self,
+        cpu: usize,
+        cpu_name: &str,
+        pc: u32,
+        regs: &Regs,
+        read: impl FnMut(u32) -> Option<u32>,
+    ) -> Result<(Regs, u16), String> {
+        self.lines
+            .unwind(pc, regs, |elf| self.applies(elf, cpu, cpu_name), read)
+    }
+
+    /// The name of the symbol containing `addr`, without an offset: the
+    /// function a backtrace frame is in.
+    pub fn function_at(&self, cpu: usize, cpu_name: &str, addr: u32) -> Option<&str> {
+        self.containing(cpu, cpu_name, addr)
+            .map(|s| s.name.as_str())
     }
 
     fn reindex(&mut self) {

@@ -36,6 +36,7 @@ use phosphor_script::DebugSession;
 use sha2::{Digest, Sha256};
 
 use crate::args::Num;
+use crate::lines::{self, Loc, Regs};
 use crate::symbols::{Kind, Symbols};
 
 /// Largest `read_memory` result, in bytes.
@@ -53,6 +54,8 @@ pub const MAX_TRACE: usize = 2000;
 pub const MAX_HITS: usize = 500;
 /// Most lines one `disassemble` returns.
 pub const MAX_DISASM: usize = 256;
+/// Most frames one `where` lists.
+pub const MAX_FRAMES: usize = 32;
 /// Widest `watch` range, in bytes.
 pub const MAX_WATCH_LEN: u32 = 4096;
 /// How many frames of cycles a `trace` may run before giving up on finding
@@ -542,6 +545,8 @@ pub struct Until {
     /// Stop when a CPU takes an exception of one of these kinds, with the CPU
     /// at the handler's first instruction. A halt counts as a fault.
     pub on_exceptions: Vec<ExceptionKind>,
+    /// Lines for the top of the report: where each `file:line` landed.
+    pub notes: Vec<String>,
 }
 
 /// How many exceptions the engine's history keeps.
@@ -746,7 +751,7 @@ impl Engine {
             "frame {frame:>6}  cpu{cpu} #{} {kind}: {}  pc {}",
             e.seq,
             e.label,
-            self.at(cpu, e.pc)
+            self.code_at(cpu, e.pc)
         );
         if let Some((addr, write)) = e.access {
             let _ = write!(
@@ -759,11 +764,11 @@ impl Engine {
         let _ = write!(
             s,
             "  frame pc {}  sr ${:04X}",
-            self.at(cpu, e.frame_pc),
+            self.code_at(cpu, e.frame_pc),
             e.sr
         );
         if e.kind != ExceptionKind::Halt {
-            let _ = write!(s, "  -> handler {}", self.at(cpu, e.handler));
+            let _ = write!(s, "  -> handler {}", self.code_at(cpu, e.handler));
         }
         s
     }
@@ -922,14 +927,93 @@ impl Engine {
         }
     }
 
+    /// A code address on `cpu`, as [`at`](Self::at) writes it, followed by
+    /// its source line when the line tables have one:
+    /// `$000114 <leaf+$4> main.c:12`.
+    fn code_at(&self, cpu: usize, pc: u32) -> String {
+        let at = self.at(cpu, pc);
+        match self.line_name(cpu, pc) {
+            Some(l) => format!("{at} {l}"),
+            None => at,
+        }
+    }
+
+    /// `main.c:12` for a code address, if the line tables cover it.
+    fn line_name(&self, cpu: usize, pc: u32) -> Option<String> {
+        let loc = self.symbols.line_at(cpu, self.cpu_name(cpu), pc)?;
+        Some(format!(
+            "{}:{}",
+            self.symbols.lines().file(loc.file).display,
+            loc.line
+        ))
+    }
+
+    /// `main.c:12:    depth_seen = x;` for a code address: the line and its
+    /// text, or the line alone when the source cannot be read. Returns the
+    /// location too, so a listing can print it only when it changes.
+    fn source_header(&self, cpu: usize, pc: u32) -> Option<(Loc, String)> {
+        let loc = self.symbols.line_at(cpu, self.cpu_name(cpu), pc)?;
+        let lines = self.symbols.lines();
+        let name = format!("{}:{}", lines.file(loc.file).display, loc.line);
+        let header = match lines.source_line(loc.file, loc.line) {
+            Some(text) => format!("{name}: {}", text.trim_end()),
+            None => name,
+        };
+        Some((loc, header))
+    }
+
+    /// Resolve breakpoint arguments for `cpu`: each a number, a symbol, or a
+    /// `file:line`, which may stand for several addresses (an unrolled
+    /// loop). Returns the addresses and a note for each `file:line` saying
+    /// where it landed.
+    pub fn pc_args(&self, cpu: usize, ns: &[Num]) -> Result<(Vec<u32>, Vec<String>), String> {
+        let mut pcs = Vec::new();
+        let mut notes = Vec::new();
+        for n in ns {
+            if let Num::Str(s) = n
+                && let Some(t) = self
+                    .symbols
+                    .line_target(cpu, self.cpu_name(cpu), s.trim())?
+            {
+                let display = &self.symbols.lines().file(t.file).display;
+                let places: Vec<String> = t.addrs.iter().map(|&a| self.at(cpu, a)).collect();
+                let moved = if t.line == t.asked {
+                    String::new()
+                } else {
+                    format!(
+                        " (line {} has no code; the next line with code is {})",
+                        t.asked, t.line
+                    )
+                };
+                notes.push(format!(
+                    "breakpoint {display}:{}{moved} at {}",
+                    t.line,
+                    places.join(", ")
+                ));
+                pcs.extend(t.addrs);
+                continue;
+            }
+            pcs.push(self.addr_arg(cpu, n, "pc")?);
+        }
+        Ok((pcs, notes))
+    }
+
     /// Resolve an address argument for `cpu`: a number by the number rule,
-    /// or a string that starts like a name (`main`, `vblank_count+1`) by the
-    /// symbol table.
+    /// a `file:line` by the line tables (the lowest address the line starts
+    /// at), or a string that starts like a name (`main`, `vblank_count+1`)
+    /// by the symbol table.
     pub fn addr_arg(&self, cpu: usize, n: &Num, what: &str) -> Result<u32, String> {
         let Num::Str(s) = n else {
             return n.addr(what);
         };
         let t = s.trim();
+        if let Some(target) = self
+            .symbols
+            .line_target(cpu, self.cpu_name(cpu), t)
+            .map_err(|e| format!("{what}: {e}"))?
+        {
+            return Ok(target.addrs[0]);
+        }
         if !t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') {
             return n.addr(what);
         }
@@ -1016,9 +1100,20 @@ impl Engine {
                 } else {
                     format!("labels cpu {}", cpus.join(", "))
                 };
+                let dwarf = match (f.line_rows, f.frames) {
+                    (0, false) => "no DWARF (build with -g for source lines and where)".to_string(),
+                    (rows, frames) => format!(
+                        "{rows} line row(s), {}",
+                        if frames {
+                            "call frame info"
+                        } else {
+                            "no call frame info (where shows one frame)"
+                        }
+                    ),
+                };
                 let _ = writeln!(
                     s,
-                    "  {}: {:?} {}-endian, {} symbol(s), {labels}",
+                    "  {}: {:?} {}-endian, {} symbol(s), {dwarf}, {labels}",
                     f.path.display(),
                     f.arch,
                     if f.little_endian { "little" } else { "big" },
@@ -1404,8 +1499,10 @@ impl Engine {
         }
 
         let now = self.pos();
-        let mut s = format!(
-            "ran from frame {} cycle {} to frame {} cycle {}; stopped: {}\n",
+        let mut s: String = until.notes.iter().map(|n| format!("{n}\n")).collect();
+        let _ = writeln!(
+            s,
+            "ran from frame {} cycle {} to frame {} cycle {}; stopped: {}",
             first.0,
             first.1,
             now.0,
@@ -1424,6 +1521,9 @@ impl Engine {
                 now.0 + 1,
                 self.at(cpu, pc)
             );
+            if let Some((_, header)) = self.source_header(cpu, pc) {
+                let _ = writeln!(s, "at {header}");
+            }
             if let Some(hit) = hit {
                 let _ = writeln!(
                     s,
@@ -1579,7 +1679,10 @@ impl Engine {
         {
             let cols: Vec<String> = live
                 .iter()
-                .filter_map(|&i| pcs.get(i).map(|&pc| format!("cpu{i} {}", self.at(i, pc))))
+                .filter_map(|&i| {
+                    pcs.get(i)
+                        .map(|&pc| format!("cpu{i} {}", self.code_at(i, pc)))
+                })
                 .collect();
             let note = if *f == frame {
                 "  (after the reset)"
@@ -1612,6 +1715,9 @@ impl Engine {
             let _ = write!(s, "  {}", line.text);
         }
         s.push('\n');
+        if let Some((_, header)) = self.source_header(cpu, pc) {
+            let _ = writeln!(s, "at {header}");
+        }
         if let Some(note) = self.mid_note() {
             let _ = writeln!(s, "{note}");
         }
@@ -1704,12 +1810,21 @@ impl Engine {
         {
             let _ = writeln!(s, "{l}:");
         }
+        let mut last_loc: Option<Loc> = None;
         for _ in 0..shown {
             let Some(line) = self.disasm_line(cpu, at) else {
                 break;
             };
             if let Some(sym) = self.symbols.starting_at(cpu, self.cpu_name(cpu), at) {
                 let _ = writeln!(s, "{}:", sym.name);
+            }
+            // A source line header where the line changes, as objdump -l
+            // writes them.
+            if let Some((loc, header)) = self.source_header(cpu, at)
+                && last_loc.as_ref() != Some(&loc)
+            {
+                let _ = writeln!(s, "    {header}");
+                last_loc = Some(loc);
             }
             let mark = if at == pc { ">" } else { " " };
             let _ = writeln!(s, "{mark} ${at:06X}  {:<20}  {}", line.raw, line.text);
@@ -2036,6 +2151,8 @@ impl Engine {
 
         let budget = TRACE_FRAME_BUDGET * cpf;
         let mut ticks = 0u64;
+        // The source line last headed, so a header appears where it changes.
+        let mut last_loc: Option<Loc> = None;
         while ticks < budget && shown < want {
             let mask = self.step()?;
             ticks += 1;
@@ -2044,6 +2161,12 @@ impl Engine {
                 && !self.servicing_interrupt(cpu)
             {
                 if let Some(line) = line {
+                    if let Some((loc, header)) = self.source_header(cpu, pc)
+                        && last_loc.as_ref() != Some(&loc)
+                    {
+                        let _ = writeln!(s, "    {header}");
+                        last_loc = Some(loc);
+                    }
                     let pc = self.at(cpu, pc);
                     let _ = writeln!(s, "{}", trace_line(at, &pc, &line));
                     shown += 1;
@@ -2171,6 +2294,127 @@ impl Engine {
         text(format!("{header}{}", s.trim_end()))
     }
 
+    /// `where`: a backtrace of `cpu` from where it stands, unwound with the
+    /// ELF files' call frame information, and the source around the top
+    /// frame, `context` lines either side.
+    ///
+    /// Frame 0 is the PC. Every frame above it is a return address; its
+    /// function and line are looked up one byte back, inside the call
+    /// instruction, so a call that ends a function is not blamed on the next
+    /// one. The walk ends at code with no call frame information (startup
+    /// assembly, an interrupt handler written in assembly), at a zero return
+    /// address, or where the stack stops moving up.
+    pub fn backtrace(&mut self, cpu: usize, context: u32) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let name = self.cpu_name(cpu).to_string();
+        let pc = self.session.pc(cpu).unwrap_or(0);
+        let mut regs = Regs::new();
+        if let Some(bus) = self.session.machine_mut().debug_bus()
+            && let Some((_, c)) = bus.cpus().get(cpu)
+        {
+            for r in c.debug_registers() {
+                if let (Some(n), Ok(v)) = (lines::m68k_dwarf_reg(r.name), u32::try_from(r.value)) {
+                    regs.insert(n, v);
+                }
+            }
+        }
+        regs.insert(lines::M68K_PC, pc);
+
+        let mut s = format!(
+            "backtrace of cpu {cpu} ({name}) at frame {}\n",
+            self.frame()
+        );
+        if let Some(note) = self.mid_note() {
+            let _ = writeln!(s, "{note}");
+        }
+        // (address shown, address looked up)
+        let mut frames: Vec<(u32, u32)> = vec![(pc, pc)];
+        let mut cur = regs;
+        let ending = loop {
+            if frames.len() >= MAX_FRAMES {
+                break format!("(stopped at {MAX_FRAMES} frames)");
+            }
+            let lookup = frames[frames.len() - 1].1;
+            let symbols = &self.symbols;
+            let session = &mut self.session;
+            let read = |a: u32| -> Option<u32> {
+                (0..4).try_fold(0u32, |v, i| {
+                    Some(v << 8 | u32::from(session.read(cpu, a.wrapping_add(i))?))
+                })
+            };
+            match symbols.unwind(cpu, &name, lookup, &cur, read) {
+                Ok((caller, ra_reg)) => {
+                    let ra = caller[&ra_reg];
+                    let up = caller.get(&lines::M68K_SP).copied();
+                    if ra == 0 {
+                        break "(the return address is 0: this is the outermost frame)".to_string();
+                    }
+                    if up <= cur.get(&lines::M68K_SP).copied() {
+                        break format!(
+                            "(the stack did not move up unwinding #{}: the frame chain looks \
+                             corrupt, so the walk stops)",
+                            frames.len() - 1
+                        );
+                    }
+                    frames.push((ra, ra.wrapping_sub(1)));
+                    cur = caller;
+                }
+                Err(why) => {
+                    break format!("(the backtrace ends at #{}: {why})", frames.len() - 1);
+                }
+            }
+        };
+        for (i, &(shown, lookup)) in frames.iter().enumerate() {
+            let func = self
+                .symbols
+                .function_at(cpu, &name, lookup)
+                .unwrap_or("??")
+                .to_string();
+            let line = self
+                .source_header(cpu, lookup)
+                .map_or_else(|| "(no line info)".to_string(), |(_, h)| h);
+            let _ = writeln!(s, "#{i:<2} ${shown:06X} in {func}  {line}");
+        }
+        let _ = writeln!(s, "{ending}");
+        if frames.len() > 1 {
+            let _ = writeln!(
+                s,
+                "(above #0 the addresses are return addresses, and the lines are the calls)"
+            );
+        }
+        if !self.symbols.lines().has_lines() {
+            let _ = writeln!(
+                s,
+                "no DWARF is loaded: build with -g and give the ELF file to open for lines and \
+                 a full backtrace"
+            );
+        }
+        if let Some(loc) = self.symbols.line_at(cpu, &name, pc) {
+            let lines = self.symbols.lines();
+            let file = lines.file(loc.file);
+            let from = loc.line.saturating_sub(context).max(1);
+            let mut listed = String::new();
+            for n in from..=loc.line.saturating_add(context) {
+                let Some(text) = lines.source_line(loc.file, n) else {
+                    break;
+                };
+                let mark = if n == loc.line { ">" } else { " " };
+                let _ = writeln!(listed, "{mark}{n:>5} | {text}");
+            }
+            if listed.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "source {} is not readable at {}",
+                    file.display,
+                    file.path.display()
+                );
+            } else {
+                let _ = write!(s, "{}:\n{listed}", file.display);
+            }
+        }
+        text(s.trim_end().to_string())
+    }
+
     /// `read_var`: a variable's bytes, `size` of them from its symbol. One,
     /// two and four byte variables are also shown as a number in the ELF
     /// file's byte order, and a four-byte value that lands on a symbol is
@@ -2263,7 +2507,7 @@ impl Engine {
             let _ = write!(s, "  cycle +{c}");
         }
         if let Some(pc) = hit.pc {
-            let _ = write!(s, "  pc {}", self.at(hit.cpu_index, pc));
+            let _ = write!(s, "  pc {}", self.code_at(hit.cpu_index, pc));
         }
         if let Some(r) = hit.region {
             let _ = write!(s, "  [{r}]");

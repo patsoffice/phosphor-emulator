@@ -448,7 +448,10 @@ fn status_lists_the_elf_and_the_cpus_it_labels() {
     let mut e = with_symbols("status");
     let s = text(e.status());
     assert!(
-        s.contains("M68k big-endian, 3 symbol(s), labels cpu 0 (M68010)"),
+        s.contains(
+            "M68k big-endian, 3 symbol(s), no DWARF (build with -g for source lines and \
+             where), labels cpu 0 (M68010)"
+        ),
         "the 6502 is not labeled from a 68000 file: {s}"
     );
 }
@@ -606,6 +609,7 @@ fn break_at(addr: u32) -> Until {
         on_watch: false,
         on_watchdog: false,
         on_exceptions: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -692,6 +696,7 @@ fn a_watch_hit_stops_after_the_accessing_instruction() {
         on_watch: true,
         on_watchdog: false,
         on_exceptions: Vec::new(),
+        ..Default::default()
     };
     let r = text(e.run_until(&until, 5));
     assert!(r.contains("stopped: watch hit"), "{r}");
@@ -744,6 +749,7 @@ fn run_until_stops_on_the_watchdog_when_asked() {
         on_watch: false,
         on_watchdog: true,
         on_exceptions: Vec::new(),
+        ..Default::default()
     };
     let r = text(e.run_until(&until, 30));
     assert!(r.contains("stopped: watchdog fired"), "{r}");
@@ -764,6 +770,7 @@ fn run_until_needs_something_to_stop_on() {
         on_watch: true,
         on_watchdog: false,
         on_exceptions: Vec::new(),
+        ..Default::default()
     };
     let err = e.run_until(&watch_only, 5).unwrap_err();
     assert!(err.contains("no watch is armed"), "{err}");

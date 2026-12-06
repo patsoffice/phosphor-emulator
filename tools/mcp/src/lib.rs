@@ -8,6 +8,8 @@
 //! - [`engine`]: every tool as a synchronous method on one booted machine.
 //! - [`symbols`]: names from the game's ELF files, for labels and address
 //!   arguments.
+//! - [`lines`]: DWARF line tables and call frame information from the same
+//!   files, for source lines, `file:line` breakpoints and `where`.
 //! - [`worker`]: the thread the machine lives on, behind a channel.
 //! - [`server`]: the rmcp tool router.
 //!
@@ -16,6 +18,7 @@
 
 pub mod args;
 pub mod engine;
+pub mod lines;
 pub mod server;
 pub mod symbols;
 pub mod worker;

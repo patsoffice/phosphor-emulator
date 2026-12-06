@@ -113,6 +113,7 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `screenshot` | | The current frame as PNG image content |
 | `symbols` | `filter` | Symbols from the ELF files whose name contains `filter` |
 | `read_var` | `cpu`, `name` | A C variable by name, sized from its symbol, shown as a number |
+| `where` | `cpu`, `context` | Backtrace with file:line per frame, and the source around the top one (needs `-g`) |
 
 ### Flat images
 
@@ -181,6 +182,51 @@ one global definition, or is refused with the candidates listed.
 
 Watches keep the address they were armed at across a `reload`: a variable
 that moved in the rebuild does not take its watch with it.
+
+### Source lines
+
+Build the game with `-g` and give the same ELF files to `open`: the binary
+does not change (`objcopy -O binary` drops the debug sections), and the
+server reads the DWARF line tables and call frame information beside the
+symbols. `status` says which files carry them.
+
+Every code address then carries its line, `$000114 <leaf+$4> main.c:12`, in
+exception, watch-hit and watchdog reports. `cpu_state` and a `run_until`
+stop show the line with its text, and `trace` and `disassemble` head each
+change of line, as `objdump -l` does:
+
+```text
+leaf:
+    main.c:11: {
+> $000110  202F0004              MOVE.L $4(A7),D0
+    main.c:12:     depth_seen = x;
+  $000114  33C000400000          MOVE.W D0,$00400000.L  ; depth_seen
+```
+
+A `"file:line"` works wherever an address does. As a `run_until` breakpoint it
+stops at every place the line starts, so a loop the compiler unrolled stops
+in each copy; anywhere else it is the first of those places. A line with no
+code (a comment, a blank line) moves to the next line that has some, and the
+report says so. The file can be its name as compiled (`main.c`, `src/x.c`),
+any tail of its path, or its base name if that is unique.
+
+`where` unwinds the CPU's stack with the call frame information and lists
+each frame's address, function and line, then the source around the top
+frame:
+
+```text
+#0  $000114 in leaf  main.c:12:     depth_seen = x;
+#1  $00012A in middle  main.c:18:     int y = leaf(x * 2);
+#2  $00014C in main  main.c:27:         counter = middle(counter);
+#3  $00010A in _start  crt0.S:12:     jsr main
+(the backtrace ends at #3: no call frame information covers it ...)
+```
+
+Above frame 0 the addresses are return addresses and the lines are the
+calls. Assembly carries no call frame information unless it was written
+with `.cfi` directives, so the walk ends at the startup code or at an
+interrupt handler written in assembly; stopped inside one, `where` shows
+just that frame.
 
 ### Going back
 
@@ -283,6 +329,10 @@ PHOSPHOR_SKYHOOK_ZIP=../project-skyhook/build/skyhook.zip cargo test -p phosphor
 The in-process tests drive the tool layer on Skyhook built with no ROMs, poking
 a few 68000 instructions into its blank ROM where a test needs the CPU to write
 memory or kick the watchdog. The flat image tests boot Marble Madness from a
-synthetic image of the same kind of program. The stdio test runs the binary
-and checks that stdout carries nothing but JSON-RPC frames. The Skyhook ROM
-test skips unless `PHOSPHOR_SKYHOOK_ZIP` is set.
+synthetic image of the same kind of program. The source line tests run a
+small gcc `-O2 -g` build on Marble (`tests/fixtures/lines`, with the sources
+and the `build.sh` that rebuilt the committed ELF file), so lines,
+breakpoints and backtraces are checked against real compiler output. The
+stdio test runs the binary and checks that stdout carries nothing but
+JSON-RPC frames. The Skyhook ROM test skips unless `PHOSPHOR_SKYHOOK_ZIP` is
+set.

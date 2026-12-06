@@ -132,6 +132,7 @@ fn a_full_round_trip_writes_only_protocol_frames_to_stdout() {
         "open",
         "reload",
         "load_image",
+        "where",
         "run_frames",
         "run_to_frame",
         "cpu_state",
