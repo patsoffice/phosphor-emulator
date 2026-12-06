@@ -1347,7 +1347,6 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
- "phosphor-core",
  "phosphor-debugger",
  "rmcp",
  "schemars",

@@ -13,10 +13,13 @@
 //!   arguments.
 //! - [`lines`]: DWARF line tables and call frame information from the same
 //!   files, for source lines, `file:line` breakpoints and `where`.
+//! - [`tools`]: every tool by name, its argument type, and [`tools::dispatch`],
+//!   which runs a call that arrives as a name and JSON arguments.
 
 pub mod args;
 pub mod engine;
 pub mod lines;
 pub mod symbols;
+pub mod tools;
 
 pub use engine::{Boot, Engine, HostBuild, Out, ToolResult};

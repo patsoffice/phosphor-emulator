@@ -12,7 +12,6 @@ name = "phosphor_mcp"
 path = "src/lib.rs"
 
 [dependencies]
-phosphor-core = { path = "../../core" }
 # The engine: every tool as a synchronous method.
 phosphor-debugger = { path = "../debugger" }
 # tokio, rmcp and their tree stay in this crate: nothing in core, machines,
@@ -30,6 +29,5 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 env_logger.workspace = true
 log.workspace = true
-
-[dev-dependencies]
+# Tool arguments travel to the engine's dispatch as JSON.
 serde_json = "1"

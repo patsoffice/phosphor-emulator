@@ -7,13 +7,13 @@
 //! Refusing costs the caller one retry; guessing cost a whole hunt.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// An address or value as a tool argument: a decimal JSON number, or a hex
 /// string with a `0x` or `$` prefix. Where an address is wanted, a string
 /// that starts with a letter, `_` or `.` is a symbol instead, resolved by
 /// the engine against the loaded ELF files.
-#[derive(Debug, Clone, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(untagged)]
 pub enum Num {
     /// A JSON number, read as decimal.
