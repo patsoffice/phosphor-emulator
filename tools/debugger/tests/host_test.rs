@@ -220,7 +220,7 @@ fn hits_and_watchdog_fires_in_host_frames_reach_the_agents_next_report() {
 fn a_loaded_state_ends_replay_until_a_rebuild() {
     let (mut e, session, builds) = attached();
     e.host_frame().unwrap();
-    e.host_state_loaded();
+    e.host_unreplayable("a save state was loaded");
     let err = e.run_to_frame(1).unwrap_err();
     assert!(err.contains("a save state was loaded at frame 1"), "{err}");
     assert!(e.reload_replay(None).is_err());

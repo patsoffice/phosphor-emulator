@@ -1719,15 +1719,16 @@ impl Engine {
         self.as_host(|e| e.arm_watches())
     }
 
-    /// The host loaded a save state. It cannot be replayed from a cold
-    /// boot, so the history stops being a way back until the next rebuild.
-    pub fn host_state_loaded(&mut self) {
+    /// The host did something a cold boot cannot replay (`what`: "a save
+    /// state was loaded", "a debugger device control was used"), so the
+    /// history stops being a way back until the next rebuild.
+    pub fn host_unreplayable(&mut self, what: &str) {
         let frame = self.frame();
-        self.unreplayable = Some(format!("a save state was loaded at frame {frame}"));
+        self.unreplayable = Some(format!("{what} at frame {frame}"));
         self.stop_at = None;
         self.host_notes.push(format!(
-            "a save state was loaded at frame {frame}: run_to_frame and reload {{replay}} are \
-             refused until a rebuild starts a new timeline"
+            "{what} at frame {frame}: run_to_frame and reload {{replay}} are refused until a \
+             rebuild starts a new timeline"
         ));
     }
 
