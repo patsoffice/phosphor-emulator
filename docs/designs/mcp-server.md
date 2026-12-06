@@ -106,6 +106,14 @@ One machine per server process.
   path into a new machine through `Harness::build`, so a rebuilt zip is
   picked up and the starting state is exactly that of a cold boot. It also
   re-reads the ELF files. The server never loads or writes NVRAM files.
+- **A flat image is a boot, not a poke.** `load_image {path}` rebuilds the
+  open machine from one flat program file (Marble Madness's 0x88000-byte
+  `maincpu` image, other ROMs blank) and resets it, so a homebrew build
+  needs no ROM zip. The boot keeps the path and the file's SHA-256, never
+  the bytes: `run_to_frame` reads the file again and refuses a changed
+  digest rather than replay different code, and `reload` reads it again
+  and takes the new digest. A second flat-bootable board is one row in the
+  engine's table of targets.
 - **Going back is replay.** The emulator is deterministic and its movies
   depend on that. The server logs every input the agent sends as `(frame,
   event)`. `run_to_frame {n}` builds a fresh machine and replays the log up

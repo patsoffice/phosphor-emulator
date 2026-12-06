@@ -95,7 +95,8 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 |---|---|---|
 | `status` | | Machine, ROM path, frame, CPUs, input names, watchdog support, ELF files, replay log, watches |
 | `open` | `machine`, `rom_path` (omit for no ROMs), `elf` | Boot a machine; replaces any open one and clears the replay log and watches |
-| `reload` | | Cold boot from the same path (picks up a rebuilt zip); clears the replay log, keeps watches |
+| `reload` | | Cold boot from the same path (picks up a rebuilt zip or image); clears the replay log, keeps watches |
+| `load_image` | `path` | Boot the open machine from a flat program image instead of its ROM set (see [Flat images](#flat-images)) |
 | `run_frames` | `n`, `stop_on_watchdog` | Run frames; reports hits, exceptions and any watchdog fire |
 | `run_until` | `cpu`, `pc`, `max_frames`, `stop_on_watch`, `stop_on`, `stop_on_watchdog` | Step until a breakpoint, a watch hit, an exception or a watchdog fire |
 | `exceptions` | `cpu`, `interrupts`, `count` | Exceptions taken since the build, most recent last |
@@ -112,6 +113,33 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 | `screenshot` | | The current frame as PNG image content |
 | `symbols` | `filter` | Symbols from the ELF files whose name contains `filter` |
 | `read_var` | `cpu`, `name` | A C variable by name, sized from its symbol, shown as a number |
+
+### Flat images
+
+A homebrew build that produces one flat program image boots without a ROM
+zip: `open` the machine (with no `rom_path`, or with one), then
+`load_image {path}` with the image's absolute path. The server reads the
+file itself, checks that its length is exactly the board's image length,
+rebuilds the machine from it and resets it. Only Marble Madness takes one
+so far: 0x88000 bytes, the 68010 program at `$000000-$07FFFF` and then the
+32 KB slapstic ROM, with the alpha, tile and sound ROMs left blank.
+
+```json
+{"machine": "marblemadness", "elf": ["/home/me/game/build/game.elf"]}
+{"path": "/home/me/game/build/test.bin"}
+```
+
+Loading is a new boot: the replay log is cleared, the ELF files are read
+again and the watches stay armed, as on `reload`. The boot keeps the path
+and the file's SHA-256, not its bytes. `run_to_frame` reads the file again
+and refuses to rebuild if the digest changed, since replaying different code
+would look like a nondeterministic machine; `status` warns as soon as the
+file on disk differs. `reload` reads the file again and takes its new
+digest, which is how a rebuilt image comes in. An ELF file newer than the
+image draws the same staleness warning as one newer than a zip.
+
+A wrong length, a missing file, or a machine that has no flat layout is a
+tool error, and the open machine is left as it was.
 
 ### Symbols
 
@@ -254,6 +282,7 @@ PHOSPHOR_SKYHOOK_ZIP=../project-skyhook/build/skyhook.zip cargo test -p phosphor
 
 The in-process tests drive the tool layer on Skyhook built with no ROMs, poking
 a few 68000 instructions into its blank ROM where a test needs the CPU to write
-memory or kick the watchdog. The stdio test runs the binary and checks that
-stdout carries nothing but JSON-RPC frames. The Skyhook ROM test skips unless
-`PHOSPHOR_SKYHOOK_ZIP` is set.
+memory or kick the watchdog. The flat image tests boot Marble Madness from a
+synthetic image of the same kind of program. The stdio test runs the binary
+and checks that stdout carries nothing but JSON-RPC frames. The Skyhook ROM
+test skips unless `PHOSPHOR_SKYHOOK_ZIP` is set.

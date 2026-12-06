@@ -22,7 +22,9 @@ use crate::worker::{Slot, Worker};
 const INSTRUCTIONS: &str = "\
 Drive and debug one emulated machine. Start with open {machine, rom_path, elf}, using \
 absolute paths (a relative path resolves against the server's working directory, which \
-the client chooses); after rebuilding the ROM zip, call reload. Frame N means after N \
+the client chooses); after rebuilding the ROM zip, call reload. For a homebrew flat \
+image, open the machine (rom_path may be omitted), then load_image {path}; reload \
+reads the image again. Frame N means after N \
 frames have run. run_frames and run_to_frame end on a frame boundary; run_until and \
 trace step cycle by cycle and can leave the machine part way through a frame, and \
 status says where. Numbers: a JSON number is decimal, a string \
@@ -46,6 +48,14 @@ pub struct OpenArgs {
     /// status warns that the zip may be stale.
     #[serde(default)]
     pub elf: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LoadImageArgs {
+    /// Absolute path to the flat program image, read on the server's side.
+    /// Its length must be exactly what the board takes (marblemadness:
+    /// 0x88000 bytes, the 68010 program then the slapstic ROM).
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -349,6 +359,16 @@ impl PhosphorServer {
     )]
     async fn reload(&self) -> Result<CallToolResult, ErrorData> {
         self.call(|s| s.engine()?.reload()).await
+    }
+
+    #[tool(
+        description = "Boot the open machine from a flat program image file instead of its ROM set, for homebrew (marblemadness only: open it, bare is fine, then load_image). The file is read server-side and must be exactly the board's image length; the machine is rebuilt from it and reset. Clears the replay log, keeps watches and the ELF files (read again). run_to_frame rebuilds from the same file and refuses if it changed; reload reads it again, which is how a rebuilt image comes in. Returns status."
+    )]
+    async fn load_image(
+        &self,
+        Parameters(a): Parameters<LoadImageArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.load_image(&a.path)).await
     }
 
     #[tool(

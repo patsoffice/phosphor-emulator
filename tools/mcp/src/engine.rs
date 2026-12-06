@@ -22,14 +22,18 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
+use phosphor_core::core::machine::{FrontendMachine, MachineCore};
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
+use phosphor_machines::MarbleSystem;
 use phosphor_machines::registry;
+use phosphor_machines::rom_loader::RomSet;
 use phosphor_script::DebugSession;
+use sha2::{Digest, Sha256};
 
 use crate::args::Num;
 use crate::symbols::{Kind, Symbols};
@@ -62,6 +66,96 @@ const PC_RING: usize = 64;
 /// A convention rather than a trait: any board that adopts them gets
 /// `stop_on_watchdog` with no change here.
 const WATCHDOG_DEVICE: &str = "Watchdog";
+/// Largest file `load_image` reads. Every image a board takes is far smaller;
+/// the cap only stops a wrong path from reading a disk image into memory.
+pub const MAX_IMAGE: u64 = 4 << 20;
+
+/// A machine that can boot from one flat program image instead of its ROM
+/// set. A second one is a new row here.
+struct FlatTarget {
+    machine: &'static str,
+    /// The exact length an image must have. The board slices the image by
+    /// fixed offsets, so a short one would panic rather than fail.
+    len: usize,
+    /// What the bytes are, for the length error.
+    layout: &'static str,
+    /// Build the machine from a checked image, reset and ready to run.
+    build: fn(&[u8]) -> Box<dyn FrontendMachine>,
+}
+
+const FLAT_TARGETS: &[FlatTarget] = &[FlatTarget {
+    machine: "marblemadness",
+    len: 0x88000,
+    layout: "the 68010 program at $000000-$07FFFF, then the 32 KB slapstic ROM",
+    build: flat_marble,
+}];
+
+/// Marble Madness from a flat `maincpu` image: the bare build (blank alpha,
+/// tile and sound ROMs), the image installed where the board's own loader
+/// puts the de-interleaved chips, then a reset so the 68010 fetches its
+/// vectors from the image. The same steps as the board's slapstic trace
+/// harness, with the image in place of the ROM set.
+fn flat_marble(image: &[u8]) -> Box<dyn FrontendMachine> {
+    let mut sys = MarbleSystem::new();
+    // A blank set loads every region as zeros and cannot fail.
+    let _ = sys.load_rom_set(&RomSet::blank());
+    sys.board.load_program(image);
+    MachineCore::reset(&mut sys);
+    Box::new(sys)
+}
+
+fn flat_target(machine: &str) -> Result<&'static FlatTarget, String> {
+    FLAT_TARGETS
+        .iter()
+        .find(|t| t.machine == machine)
+        .ok_or_else(|| {
+            let known: Vec<&str> = FLAT_TARGETS.iter().map(|t| t.machine).collect();
+            format!(
+                "{machine} cannot boot from a flat image (only {} can); boot it from its ROM \
+                 set with open {{machine, rom_path}}",
+                known.join(", ")
+            )
+        })
+}
+
+/// Read a flat image for `machine`: the length is checked against the
+/// metadata before reading and against the bytes after. Returns the bytes
+/// and their SHA-256.
+fn read_flat(machine: &str, path: &Path) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let target = flat_target(machine)?;
+    let shown = path.display();
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read image {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("image {shown} is not a file"));
+    }
+    let wrong_len = |len: u64| {
+        format!(
+            "image {shown} is {len} bytes; a {machine} image is exactly {} (${:X}) bytes: {}",
+            target.len, target.len, target.layout
+        )
+    };
+    if meta.len() > MAX_IMAGE {
+        return Err(format!(
+            "{}; load_image reads at most {MAX_IMAGE} bytes",
+            wrong_len(meta.len())
+        ));
+    }
+    if meta.len() != target.len as u64 {
+        return Err(wrong_len(meta.len()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read image {shown}: {e}"))?;
+    // Checked again: the file can be rewritten between the two looks.
+    if bytes.len() != target.len {
+        return Err(wrong_len(bytes.len() as u64));
+    }
+    let digest = Sha256::digest(&bytes).into();
+    Ok((bytes, digest))
+}
+
+/// The first eight bytes of a digest as hex, enough to tell builds apart.
+fn short_hex(digest: &[u8; 32]) -> String {
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// How to build the machine. Kept so `reload` and `run_to_frame` can build it
 /// again from scratch.
@@ -72,6 +166,17 @@ pub enum Boot {
     /// A registered machine built with no ROMs (`MachineEntry::create_bare`):
     /// for tests, and for exploring a board's map without a dump.
     Bare { machine: String },
+    /// A registered machine booted from one flat program image (`load_image`),
+    /// for homebrew. A rebuild reads the file again and refuses to go on if
+    /// its SHA-256 no longer matches `digest`: a homebrew binary changes with
+    /// every compile, and replaying different code would look like a
+    /// nondeterministic machine. `reload` takes the new digest.
+    Flat {
+        machine: String,
+        /// Absolute: resolved when the image was loaded.
+        image: PathBuf,
+        digest: [u8; 32],
+    },
 }
 
 impl Boot {
@@ -90,12 +195,49 @@ impl Boot {
                 m.reset();
                 Ok(DebugSession::from_machine(m))
             }
+            Boot::Flat {
+                machine,
+                image,
+                digest,
+            } => {
+                let (bytes, now) = read_flat(machine, image)?;
+                if now != *digest {
+                    return Err(format!(
+                        "image {} has changed since it was loaded (sha256 {} then, {} now), so \
+                         a rebuild would run different code; call reload to boot the new image \
+                         (it clears the replay log)",
+                        image.display(),
+                        short_hex(digest),
+                        short_hex(&now)
+                    ));
+                }
+                let target = flat_target(machine)?;
+                Ok(DebugSession::from_machine((target.build)(&bytes)))
+            }
+        }
+    }
+
+    /// The same boot with any file-derived state read again: a flat image's
+    /// digest, for `reload`. ROM and bare boots have none.
+    fn refreshed(&self) -> Result<Boot, String> {
+        match self {
+            Boot::Flat { machine, image, .. } => {
+                let (_, digest) = read_flat(machine, image)?;
+                Ok(Boot::Flat {
+                    machine: machine.clone(),
+                    image: image.clone(),
+                    digest,
+                })
+            }
+            other => Ok(other.clone()),
         }
     }
 
     fn machine(&self) -> &str {
         match self {
-            Boot::Rom { machine, .. } | Boot::Bare { machine } => machine,
+            Boot::Rom { machine, .. } | Boot::Bare { machine } | Boot::Flat { machine, .. } => {
+                machine
+            }
         }
     }
 
@@ -113,33 +255,72 @@ impl Boot {
                 }
             }
             Boot::Bare { .. } => "bare (no ROMs loaded)".to_string(),
+            Boot::Flat { image, digest, .. } => {
+                let shown = image.display();
+                match modified(image).and_then(|t| t.elapsed().ok()) {
+                    Some(age) => format!(
+                        "flat image {shown} (sha256 {}, modified {} ago; other ROMs blank)",
+                        short_hex(digest),
+                        ago(age)
+                    ),
+                    None => format!(
+                        "flat image {shown} (sha256 {}; other ROMs blank)",
+                        short_hex(digest)
+                    ),
+                }
+            }
         }
     }
 
-    /// A warning when an ELF file is newer than the ROM zip, which means the
-    /// zip was packed before the last compile and the machine is running old
-    /// code. Only for a zip: a directory's own time says nothing about the
-    /// files in it.
+    /// A warning when an ELF file is newer than the ROM zip or the flat
+    /// image, which means it was packed before the last compile and the
+    /// machine is running old code. Not for a directory: its own time says
+    /// nothing about the files in it.
     fn staleness(&self, elfs: &[PathBuf]) -> Option<String> {
-        let Boot::Rom { rom_path, .. } = self else {
-            return None;
+        let (path, what) = match self {
+            Boot::Rom { rom_path, .. } => (Path::new(rom_path), "ROM zip"),
+            Boot::Flat { image, .. } => (image.as_path(), "image"),
+            Boot::Bare { .. } => return None,
         };
-        if !std::path::Path::new(rom_path).is_file() {
+        if !path.is_file() {
             return None;
         }
-        let zip = modified(rom_path)?;
+        let built = modified(path)?;
         let newer: Vec<String> = elfs
             .iter()
-            .filter(|e| modified(e).is_some_and(|t| t > zip))
+            .filter(|e| modified(e).is_some_and(|t| t > built))
             .map(|e| e.display().to_string())
             .collect();
         (!newer.is_empty()).then(|| {
             format!(
-                "warning: {} is newer than the ROM zip, so the zip may predate the last \
-                 build and the machine may be running old code; rebuild the zip, then reload",
+                "warning: {} is newer than the {what}, so the {what} may predate the last \
+                 build and the machine may be running old code; rebuild the {what}, then reload",
                 newer.join(", ")
             )
         })
+    }
+
+    /// A warning when the flat image on disk is no longer the one booted,
+    /// since `run_to_frame` will then refuse to rebuild.
+    fn drift(&self) -> Option<String> {
+        let Boot::Flat {
+            machine,
+            image,
+            digest,
+        } = self
+        else {
+            return None;
+        };
+        let why = match read_flat(machine, image) {
+            Ok((_, now)) if now == *digest => return None,
+            Ok((_, now)) => format!("has changed on disk (sha256 now {})", short_hex(&now)),
+            Err(e) => format!("can no longer be read ({e})"),
+        };
+        Some(format!(
+            "warning: image {} {why} since it was booted; run_to_frame refuses to rebuild \
+             from it until reload boots the file as it is now",
+            image.display()
+        ))
     }
 }
 
@@ -629,7 +810,14 @@ impl Engine {
     /// Build a fresh machine from the same boot, keeping the replay log and the
     /// watches. The log is replayed from frame 0 by whoever runs frames next.
     fn rebuild(&mut self) -> Result<(), String> {
-        self.session = self.boot.build()?;
+        let session = self.boot.build()?;
+        self.install(session)
+    }
+
+    /// Put a freshly built machine in place, re-arm the watches and deliver
+    /// what the log has due at frame 0.
+    fn install(&mut self, session: DebugSession) -> Result<(), String> {
+        self.session = session;
         self.stop_at = None;
         self.cursor = 0;
         self.track_fresh_machine();
@@ -768,6 +956,9 @@ impl Engine {
         if let Some(warning) = self.boot.staleness(&self.elfs) {
             let _ = writeln!(s, "{warning}");
         }
+        if let Some(warning) = self.boot.drift() {
+            let _ = writeln!(s, "{warning}");
+        }
         let _ = writeln!(s, "frame: {}", self.frame());
         if let Some(note) = self.mid_note() {
             let _ = writeln!(s, "{note}");
@@ -873,17 +1064,70 @@ impl Engine {
         text(s)
     }
 
-    /// `reload`: a fresh build from the same ROM path, with the replay log
-    /// cleared and the ELF files read again. Watches stay armed, at the
-    /// addresses they were armed at: a symbol that moved in the rebuild does
-    /// not take its watch with it.
+    /// `reload`: a fresh build from the same ROM path or flat image, with the
+    /// replay log cleared and the ELF files read again. A flat image is read
+    /// again too, and its new digest becomes the one `run_to_frame` checks.
+    /// Watches stay armed, at the addresses they were armed at: a symbol that
+    /// moved in the rebuild does not take its watch with it.
     pub fn reload(&mut self) -> ToolResult {
-        // Read the symbols first: if an ELF file is mid-write or gone, the
-        // machine and the old names stay as they were.
-        self.symbols = Symbols::load(&self.elfs)?;
+        // Read and build everything before replacing anything: if an ELF
+        // file or the image is mid-write or gone, the machine, the log and
+        // the old names stay as they were.
+        let symbols = Symbols::load(&self.elfs)?;
+        let boot = self.boot.refreshed()?;
+        let session = boot.build()?;
+        self.symbols = symbols;
+        self.boot = boot;
         self.log.clear();
-        self.rebuild()?;
+        self.install(session)?;
         self.status()
+    }
+
+    /// `load_image`: boot the open machine from a flat program image instead
+    /// of its ROM set. The machine is built afresh from the image and reset,
+    /// so this is a new boot: the replay log is cleared (its events belonged
+    /// to the old one), the ELF files are read again, and the watches stay
+    /// armed, as on `reload`. The path and digest are kept, never the bytes:
+    /// `run_to_frame` and `reload` read the file again.
+    pub fn load_image(&mut self, path: &str) -> ToolResult {
+        let machine = self.boot.machine().to_string();
+        // An unsupported machine is the answer whatever the path says.
+        flat_target(&machine)?;
+        let image = std::fs::canonicalize(path).map_err(|e| {
+            let cwd = std::env::current_dir()
+                .map_or_else(|_| "?".to_string(), |p| p.display().to_string());
+            format!("cannot open image {path}: {e} (a relative path resolves against {cwd})")
+        })?;
+        let (bytes, digest) = read_flat(&machine, &image)?;
+        let symbols = Symbols::load(&self.elfs)?;
+        let session = DebugSession::from_machine((flat_target(&machine)?.build)(&bytes));
+        let cleared = self.log.len();
+        self.symbols = symbols;
+        self.boot = Boot::Flat {
+            machine,
+            image,
+            digest,
+        };
+        self.log.clear();
+        self.install(session)?;
+
+        let mut s = format!(
+            "loaded {} bytes and reset the machine; run_to_frame rebuilds from this image, \
+             and reload reads it again (a rebuilt file comes in that way)\n",
+            bytes.len()
+        );
+        if cleared > 0 {
+            let _ = writeln!(
+                s,
+                "cleared {cleared} logged event(s): they belonged to the previous boot"
+            );
+        }
+        for o in self.status()? {
+            if let Out::Text(t) = o {
+                s.push_str(&t);
+            }
+        }
+        text(s)
     }
 
     /// `run_frames`.
