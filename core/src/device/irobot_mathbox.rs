@@ -135,7 +135,7 @@ impl IrobotMathbox {
     #[allow(clippy::identity_op)]
     fn decode_microcode(&mut self, mb: &[u8]) {
         let g = |off: usize| -> u32 { *mb.get(off).unwrap_or(&0) as u32 };
-        for i in 0..NUM_OPS {
+        for (i, op) in self.ops.iter_mut().enumerate().take(NUM_OPS) {
             let mut func = (g(0x0800 + i) & 0x0f) << 5;
             func |= (g(0x0c00 + i) & 0x0f) << 1;
             func |= (g(0x1000 + i) & 0x08) >> 3;
@@ -173,7 +173,7 @@ impl IrobotMathbox {
             }
 
             // A register comes from plane 0, B from plane 0x400.
-            self.ops[i] = IrmbOp {
+            *op = IrmbOp {
                 areg: (g(0x0000 + i) & 0x0f) as usize,
                 breg: (g(0x0400 + i) & 0x0f) as usize,
                 func,

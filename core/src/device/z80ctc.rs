@@ -693,14 +693,11 @@ mod tests {
         ctc2.load_state(&mut r).unwrap();
 
         assert_eq!(ctc2.vector_base, ctc.vector_base);
-        for i in 0..4 {
-            assert_eq!(ctc2.channels[i].control, ctc.channels[i].control);
-            assert_eq!(ctc2.channels[i].down_counter, ctc.channels[i].down_counter);
-            assert_eq!(ctc2.channels[i].running, ctc.channels[i].running);
-            assert_eq!(
-                ctc2.channels[i].prescaler_count,
-                ctc.channels[i].prescaler_count
-            );
+        for (got, want) in ctc2.channels.iter().zip(ctc.channels.iter()) {
+            assert_eq!(got.control, want.control);
+            assert_eq!(got.down_counter, want.down_counter);
+            assert_eq!(got.running, want.running);
+            assert_eq!(got.prescaler_count, want.prescaler_count);
         }
     }
 }

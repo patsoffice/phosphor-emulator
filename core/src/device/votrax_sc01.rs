@@ -1795,9 +1795,9 @@ mod tests {
         // b[0] should be nonzero (used as divisor in apply_filter)
         assert!(b[0].abs() > 0.0, "b[0] must be nonzero for filter division");
         // All coefficients should be finite
-        for i in 0..4 {
-            assert!(a[i].is_finite(), "a[{i}] is not finite: {}", a[i]);
-            assert!(b[i].is_finite(), "b[{i}] is not finite: {}", b[i]);
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(x.is_finite(), "a[{i}] is not finite: {x}");
+            assert!(y.is_finite(), "b[{i}] is not finite: {y}");
         }
     }
 
@@ -1862,9 +1862,9 @@ mod tests {
             a[0],
             a[2]
         );
-        for i in 0..3 {
-            assert!(a[i].is_finite(), "a[{i}] is not finite");
-            assert!(b[i].is_finite(), "b[{i}] is not finite");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(x.is_finite(), "a[{i}] is not finite");
+            assert!(y.is_finite(), "b[{i}] is not finite");
         }
     }
 

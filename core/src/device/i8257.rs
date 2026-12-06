@@ -217,8 +217,8 @@ impl I8257 {
     /// True when any enabled channel has an active DREQ.
     pub fn hrq(&self) -> bool {
         let enable_mask = self.mode & MODE_CH_ENABLE_MASK;
-        for ch in 0..4 {
-            if self.dreq[ch] && (enable_mask & (1 << ch)) != 0 {
+        for (ch, &active) in self.dreq.iter().enumerate() {
+            if active && (enable_mask & (1 << ch)) != 0 {
                 return true;
             }
         }
@@ -301,8 +301,8 @@ impl I8257 {
             }
         } else {
             // Fixed priority: channel 0 is highest
-            for ch in 0..4 {
-                if self.dreq[ch] && (enable_mask & (1 << ch)) != 0 {
+            for (ch, &active) in self.dreq.iter().enumerate() {
+                if active && (enable_mask & (1 << ch)) != 0 {
                     return Some(ch);
                 }
             }

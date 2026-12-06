@@ -1748,8 +1748,8 @@ mod tests {
         }
 
         let base = I8088::physical_addr(cpu.cs, cpu.ip) as usize;
-        for i in 0..MAX_INSTRUCTION {
-            cpu.instr[i] = bus.mem[(base + i) & 0xF_FFFF];
+        for (i, slot) in cpu.instr.iter_mut().enumerate() {
+            *slot = bus.mem[(base + i) & 0xF_FFFF];
         }
         // The opcode is passed separately by these tests, so the buffer holds
         // only what follows it. `opcode_at` points at the byte before the

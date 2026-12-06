@@ -126,8 +126,8 @@ mod tests {
         // cabinet switches on lines the MCU reads as something else.
         let mut c = Namco51Lle::new();
         c.update_inputs(0xFF, 0xFF);
-        for port in 0..4 {
-            assert_eq!(c.mcu.r_input[port], 0x0F, "port {port}");
+        for (port, &got) in c.mcu.r_input.iter().enumerate() {
+            assert_eq!(got, 0x0F, "port {port}");
         }
     }
 
@@ -146,9 +146,9 @@ mod tests {
             c.update_inputs(in0, in1);
             let port = (bit / 4) as usize;
             let line = 1u8 << (bit % 4);
-            for p in 0..4 {
+            for (p, &got) in c.mcu.r_input.iter().enumerate() {
                 let want = if p == port { line } else { 0 };
-                assert_eq!(c.mcu.r_input[p], want, "bit {bit} showed up on port {p}");
+                assert_eq!(got, want, "bit {bit} showed up on port {p}");
             }
         }
     }
@@ -158,8 +158,8 @@ mod tests {
         let mut c = Namco51Lle::new();
         c.update_inputs(0xFF, 0xFF);
         c.update_inputs(0x00, 0x00);
-        for port in 0..4 {
-            assert_eq!(c.mcu.r_input[port], 0, "port {port} held a stale value");
+        for (port, &got) in c.mcu.r_input.iter().enumerate() {
+            assert_eq!(got, 0, "port {port} held a stale value");
         }
     }
 

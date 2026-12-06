@@ -255,7 +255,7 @@ impl Namco58 {
         }
         // The arguments XOR in the fixed order 11, 10, 9, 15, 14, 13, 12.
         let args = [11, 10, 9, 15, 14, 13, 12].map(|i| !self.ram[i] & 0x0F);
-        for i in 1..8 {
+        for slot in &mut self.ram[1..8] {
             let mut rng = seed;
             let mut n = 0u8;
             for (k, &arg) in args.iter().enumerate() {
@@ -267,7 +267,7 @@ impl Namco58 {
                     seed = rng;
                 }
             }
-            self.ram[i] = !n & 0x0F;
+            *slot = !n & 0x0F;
         }
         self.ram[0] = 0x0;
         // MAME parity for Gaplus, which runs the check with all-0xF
