@@ -966,9 +966,9 @@ impl CoinLatch {
     /// credit by pulsing that line low then high, so this must run on every
     /// write to the latch, not only on the bit that changed.
     pub fn apply_enables(&mut self, enables: u8) {
-        for n in 0..3 {
+        for (n, slot) in self.status.iter_mut().enumerate() {
             if (enables >> n) & 1 == 0 {
-                self.status[n] = false;
+                *slot = false;
             }
         }
     }

@@ -299,8 +299,8 @@ fn generate_opcode(rng: &mut impl Rng, instr: &InstrDef) -> Vec<I8035TestCase> {
         }
 
         // Randomize internal RAM (first 64 bytes)
-        for i in 0..RAM_SIZE {
-            cpu.ram[i] = rng.random();
+        for slot in cpu.ram.iter_mut().take(RAM_SIZE) {
+            *slot = rng.random();
         }
 
         // For indirect addressing, R0/R1 must point within RAM range

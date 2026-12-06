@@ -200,9 +200,9 @@ fn generate_opcode(rng: &mut impl Rng, instr: &InstrDef) -> Vec<Mb88xxTestCase> 
             cpu.si = rng.random_range(0..=3u8);
         }
 
-        for i in 0..4 {
+        for slot in cpu.stack.iter_mut() {
             // Stack entries: 10-bit PC + 3 flag bits in upper bits
-            cpu.stack[i] = rng.random_range(0..=0xFFFFu16);
+            *slot = rng.random_range(0..=0xFFFFu16);
         }
 
         // Place opcode at current PC

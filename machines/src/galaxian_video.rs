@@ -949,8 +949,8 @@ mod tests {
     #[test]
     fn bullet_colors_white_then_yellow() {
         let v = GalaxianVideo::new();
-        for i in 0..7 {
-            assert_eq!(v.bullet_color[i], (0xff, 0xff, 0xff));
+        for color in v.bullet_color.iter().take(7) {
+            assert_eq!(*color, (0xff, 0xff, 0xff));
         }
         assert_eq!(v.bullet_color[7], (0xff, 0xff, 0x00));
     }

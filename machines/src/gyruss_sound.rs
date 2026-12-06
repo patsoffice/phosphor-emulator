@@ -114,9 +114,9 @@ impl VoiceFilter {
         let fs = host_sample_rate() as f64;
         let decay = (-1.0 / (r_th * c * fs)).exp() as f32;
         let v = target + (v0 - target) * decay;
-        for i in 0..2 {
+        for (i, slot) in self.held.iter_mut().enumerate() {
             if sel & (1 << i) != 0 {
-                self.held[i] = v;
+                *slot = v;
             }
         }
         v
