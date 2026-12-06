@@ -10,8 +10,8 @@ via shallow clone (last MAME release with simple legacy CPU cores).
 
 | CPU    | Reference Emulator | Result                    | Notes                                                                                          |
 |--------|--------------------|---------------------------|------------------------------------------------------------------------------------------------|
-| M6809  | MAME 0.148         | 264,090/266,000 (99.28%)  | DAA CC diffs (683); EXG/TFR undefined regs (967); indexed mode cycle table FIXME (260)         |
-| M6800  | MAME 0.148         | 192,000/192,000 (100%)    | CC bits 6-7 masked (undefined on M6800)                                                        |
+| M6809  | MAME 0.148         | 264,723/266,000 (99.5%)   | [n] extended-indirect cycle overcount (274); mixed-size TFR/EXG (1,003)                         |
+| M6800  | MAME 0.148         | 191,996/192,000 (99.998%) | 4 BRA branch-to-self failures; CC bits 6-7 masked (undefined on M6800)                         |
 | I8035  | MAME 0.148         | 228,966/229,000 (99.985%) | PSW bit 3 masked; expander port ops skip P2/A; 34 DA A failures (MAME carry bug)               |
 | MB88XX | MAME 0.148         | 256,000/256,000 (100%)    |                                                                                                |
 

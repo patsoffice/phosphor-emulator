@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-5610%20passing-brightgreen.svg)](core/tests/)
+[![Tests](https://img.shields.io/badge/tests-5918%20passing-brightgreen.svg)](core/tests/)
 
 A modular emulator framework for retro CPUs, designed for extensibility and educational purposes. Features a trait-based architecture that allows easy addition of new CPUs, peripherals, and complete systems.
 
@@ -15,14 +15,14 @@ This is purely a project for fun and experimentation as a cycle-accurate emulato
 ### Prerequisites
 
 - Rust 1.85+ and Cargo. 1.85 is the floor the 2024 edition sets. CI builds and
-  tests on **1.98.1** and again on current stable, so versions in between are
+  tests on **1.99.1** and again on current stable, so versions in between are
   untested rather than known-good.
 - SDL3, for the frontend only (`brew install sdl3` on macOS). The core and
   machines crates have no external C dependencies, so `cargo test -p
   phosphor-core` needs nothing installed.
 
 **Optional: a Nix dev shell.** `flake.nix` pins the toolchain, SDL3, clang,
-pkg-config, libGL and the other build tools, and provides the same 1.98.1 that
+pkg-config, libGL and the other build tools, and provides the same 1.99.1 that
 CI pins, so a clean local `clippy` and a clean CI `clippy` mean the same thing.
 It is a convenience rather than a requirement; a system Rust and SDL3 work fine.
 
@@ -250,7 +250,7 @@ cargo run -p phosphor-disasm --bin disasm -- machines
 
 ### Macros Crate (`phosphor-macros`)
 
-Proc macro crate providing `#[derive(BusDebug)]`, `#[derive(DebugTrace)]`, and `#[derive(MemoryRegion)]`. `BusDebug` auto-generates bus-level debug discovery, device register writes, watchpoint routing, and device reset dispatch from struct annotations (`#[debug_cpu(...)]`, `#[debug_device(...)]`, `#[debug_map(...)]`). When `#[debug_cpu]` omits explicit read/write methods, debug memory access is auto-routed through the matching `#[debug_map]` field's `AddressSpace16` backing store. `DebugTrace` generates the event-tracing capability from a `#[debug_events]`-annotated `DebugTraceBuffer` field. `MemoryRegion` generates `From<Region> for u8` and SCREAMING_SNAKE_CASE `u8` constants from `#[repr(u8)]` region enums.
+Proc macro crate providing `#[derive(BusDebug)]`, `#[derive(DebugTrace)]`, `#[derive(MemoryRegion)]`, and `#[derive(Saveable)]`. `BusDebug` auto-generates bus-level debug discovery, device register writes, watchpoint routing, and device reset dispatch from struct annotations (`#[debug_cpu(...)]`, `#[debug_device(...)]`, `#[debug_map(...)]`). When `#[debug_cpu]` omits explicit read/write methods, debug memory access is auto-routed through the matching `#[debug_map]` field's `AddressSpace16` backing store. `DebugTrace` generates the event-tracing capability from a `#[debug_events]`-annotated `DebugTraceBuffer` field. `MemoryRegion` generates `From<Region> for u8` and SCREAMING_SNAKE_CASE `u8` constants from `#[repr(u8)]` region enums. `Saveable` generates save-state serialization for structs (`#[save_version(N)]`, field skips, and TLV extension).
 
 ### Frontend Crate (`phosphor-frontend`)
 
@@ -275,15 +275,15 @@ SDL3 + egui windowed frontend (external dependencies: SDL3, zip, egui):
 - **Z80** — 1604 opcodes, 1,604,000 test vectors, validated against [SingleStepTests/z80](https://github.com/SingleStepTests/z80) with full register/flag/timing verification. See [cpu-validation/README_z80.md](cpu-validation/README_z80.md).
 - **I8035** — 229 opcodes, 229,000 test vectors, cross-validated against MAME 0.148 MCS-48. See [cpu-validation/README_i8035.md](cpu-validation/README_i8035.md).
 - **I8088** — 279 opcodes, 2,577,000 test vectors, validated against [SingleStepTests/8088](https://github.com/SingleStepTests/8088) with full register/flag/memory verification. See [cpu-validation/README_i8088.md](cpu-validation/README_i8088.md).
-- **M68000**: complete instruction set (74 mnemonics), validated against two independently generated suites: [SingleStepTests/680x0](https://github.com/SingleStepTests/680x0) for state, 1,000,058 vectors (every file, every vector incl. address-error aborts), and [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000) for the per-cycle bus trace, exact on instruction length across all 317,500 cases and 98.48% on transfer placement, with 126 of its 127 instructions exact on both (every vector compared except 2 known-bad ASL.b skips). The 68010 variant's timing is datasheet-derived and has no oracle. See [core/src/cpu/m68000/README.md](core/src/cpu/m68000/README.md).
+- **M68000**: complete instruction set (74 mnemonics), validated against two independently generated suites: [SingleStepTests/680x0](https://github.com/SingleStepTests/680x0) for state, 1,000,058 of 1,000,060 vectors across all 124 files (every vector compared except 2 known-bad ASL.b skips, address-error aborts included), and [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000) for the per-cycle bus trace, exact on instruction length across all 317,500 cases and 98.48% on transfer placement, with 126 of its 127 instructions exact on both (the exception is TAS, which that suite excludes). The 68010 variant's timing is datasheet-derived and has no oracle. See [core/src/cpu/m68000/README.md](core/src/cpu/m68000/README.md).
 - **MB88xx** — 256 opcodes, 256,000 test vectors, cross-validated against MAME 0.148 (256,000/256,000). See [cpu-validation/README_mb88xx.md](cpu-validation/README_mb88xx.md).
 
 ### Cross-Validation (`cross-validation/`)
 
 C++ harnesses that validate phosphor-core's test vectors against independent reference emulators. Compares registers, memory, and cycle counts.
 
-- **M6809** — 264,090/266,000 tests pass (99.28%) vs MAME 0.148 (DAA flag, EXG/TFR undefined-register, and indexed cycle-table divergences; the per-CPU README reports its own run)
-- **M6800** — 192,000/192,000 tests pass (100%) vs MAME 0.148 (CC bits 6-7 masked as undefined)
+- **M6809**: 264,723/266,000 tests pass (99.5%) vs MAME 0.148 ([n] extended-indirect cycle overcount and mixed-size TFR/EXG divergences; the per-CPU README reports its own run)
+- **M6800**: 191,996/192,000 tests pass (99.998%) vs MAME 0.148 (4 BRA branch-to-self failures; CC bits 6-7 masked as undefined)
 - **M6502** — 1,510,000/1,510,000 tests pass (100%) — via SingleStepTests/65x02 reference vectors
 - **Z80** — 1,604,000/1,604,000 tests pass (100%) — via SingleStepTests/z80 reference vectors
 - **I8035** — 228,966/229,000 tests pass (99.985%) vs MAME 0.148 (PSW bit 3 masked; 34 DA A failures from a MAME carry bug)
@@ -321,10 +321,11 @@ drawn one line high, a scroll latch read from the wrong register. On a mismatch
 the actual frame is written to `harness/tests/golden/actual/` for `disasm
 imgdiff`. See [docs/designs/frame-regression.md](docs/designs/frame-regression.md).
 
-> Two machines are currently `[[unpinned]]`: donkeykongjunior, whose named
-> ROM revision is in neither ZIP the reference collection supplies, and
-> lunarba1, whose ROM set is not in the collection. Pin each once a matching
-> dump is available.
+> Three machines are currently `[[unpinned]]`: donkeykongjunior, whose named
+> ROM revision is in neither ZIP the reference collection supplies, lunarba1,
+> whose ROM set is not in the collection, and skyhook, whose homebrew build
+> outputs are not in the collection. Pin each once a matching dump is
+> available.
 
 ### Discrete Audio Coverage (`tools/sound-compare/targets.toml`)
 
@@ -408,7 +409,7 @@ phosphor-emulator/
 ├── machines/                    # phosphor-machines — arcade board implementations
 │   └── src/                     #   Shared boards (Williams, TKG-04, Namco Pac, MCR II, Gottlieb)
 │                                #   + per-game wiring (Joust, Robotron, Pac-Man, DK, Q*Bert, ...)
-├── macros/                      # phosphor-macros — #[derive(BusDebug)], #[derive(MemoryRegion)]
+├── macros/                      # phosphor-macros: #[derive(BusDebug)], #[derive(DebugTrace)], #[derive(MemoryRegion)], #[derive(Saveable)]
 ├── frontend/                    # phosphor-frontend: SDL3 + egui windowed emulator
 │   └── src/                     #   Main loop, video, audio, input, debug panel, overlay
 ├── cpu-validation/              # phosphor-cpu-validation — test vector generation & validation
@@ -500,7 +501,7 @@ let mut bus = TestBus::new();
 
 bus.load(0, &[0x86, 0x42, 0x97, 0x10]);  // LDA #$42; STA $10
 
-for _ in 0..5 {
+for _ in 0..6 {
     cpu.tick_with_bus(&mut bus, BusMaster::Cpu(0));
 }
 

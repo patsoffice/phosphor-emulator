@@ -9,7 +9,7 @@ time/RNG, built-in operation limits), which keeps the emulator's replay honesty
 intact. The trade-off — no MAME-script portability — is accepted.
 
 The crate is split into a **library** (the engine builder + bindings, also
-embedded by the in-frontend console) and this **binary**.
+embedded by the frontend's live console) and this **binary**.
 
 ## Usage
 
@@ -78,10 +78,11 @@ stdin as `<stdin>` — e.g. `phosphor-script: <inline>: Syntax error: …`.
 ## API
 
 The surface observes and drives a machine: memory read/poke, CPU pc/regs,
-disassemble, run/step, inputs by stable name, screenshot, watchpoints, event
-trace, hang detection, save/load state, and DIP editing (all below). Every
-method maps 1:1 onto a `DebugSession` accessor. The one remaining gap is
-**register** pokes (memory pokes exist); see the source crate's issues.
+disassemble, run/step, inputs by stable name, screenshot, audio capture,
+watchpoints, event trace, hang detection, save/load state, and DIP editing
+(all below). Every method maps 1:1 onto a `DebugSession` accessor. The one
+remaining gap is **register** pokes (memory pokes exist); see the source
+crate's issues.
 
 ### Global functions
 
@@ -108,6 +109,8 @@ method maps 1:1 onto a `DebugSession` accessor. The one remaining gap is
 | `m.input_axis(name, v)` | `input_axis` | `()` — immediate analog value (`-1.0..=1.0`) |
 | `m.input_relative(name, d)` | `input_relative` | `()` — immediate relative motion delta (trackball / spinner) |
 | `m.screenshot(path)` | `screenshot` | `()` — render current frame to an RGB PNG. Throws on error |
+| `m.capture_audio()` | `capture_audio` | `()`: start accumulating audio |
+| `m.write_audio(path)` | `write_audio` | `int`: stop, write a 16-bit WAV at the machine's channel count, return the sample count. Throws if `capture_audio()` was never called |
 | `m.frame_count()` | `frame_count` | `int` — frames run so far |
 | `m.id()` | `machine_id` | `String` — machine's short id |
 | `m.display_size()` | `display_size` | `[int; 2]` — native `[width, height]` |
@@ -426,15 +429,16 @@ choice is deliberately reversible (epic decision deferred to build time).
 
 Kept separate because:
 
-- Scripting is a distinct capability — programmatically *driving* a machine —
+- Scripting is a distinct capability: programmatically *driving* a machine,
   versus what `disasm` does: disassembly plus one-shot *analysis/capture*
   (`frameshot`, `trace`, `imgdiff`, `gfxview`, `rom`). A tool named for what it
-  does is more discoverable than a ninth subcommand under `disasm`.
-- `disasm` already carries eight subcommands; folding scripting in would grow an
-  already-broad CLI.
-- The real reuse point is the **library**, not this binary: the in-frontend
-  console (`frontend/src/console_ui.rs`) embeds the engine builder directly, and
-  a second binary entry point adds no leverage there.
+  does is more discoverable than a seventeenth subcommand under `disasm`.
+- `disasm` already carries sixteen subcommands; folding scripting in would grow
+  an already-broad CLI.
+- The real reuse point is the **library**, not this binary: the frontend's
+  emulator loop (`frontend/src/emulator.rs`) embeds the engine builder directly
+  for the live console (`console_ui.rs` is only the input/scrollback panel),
+  and a second binary entry point adds no leverage there.
 
 To reverse this later (if usage shows people want scripting where they already
 run `trace`/`frameshot`), add a `script` subcommand to `tools/disasm` that
