@@ -16,8 +16,9 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::args::Num;
-use crate::engine::{self, Boot, Out, ToolResult, WatchKind};
+use crate::engine::{self, Boot, HangCheck, Out, Target, ToolResult, WatchKind};
 use crate::worker::{Slot, Worker};
+use phosphor_core::core::debug_trace::DebugEventKind;
 
 const INSTRUCTIONS: &str = "\
 Drive and debug one emulated machine. Start with open {machine, rom_path, elf}, using \
@@ -35,7 +36,9 @@ output names addresses as $0100FC <_vblank+$4>. With -g line tables, code addres
 also show file:line, a \"file:line\" works as a breakpoint or address, and where \
 gives a backtrace. Default cpu is 0. Inputs and memory \
 writes you send are logged against the frame and cycle they arrive at, and run_to_frame \
-rebuilds the machine and replays that log: it is the way back in time.";
+rebuilds the machine and replays that log: it is the way back in time. mark names a \
+place in the log to come back to exactly; reload {replay: true} replays the log onto a \
+rebuilt game.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenArgs {
@@ -68,6 +71,66 @@ pub struct RunFramesArgs {
     /// machine, and report where the CPUs were since the last kick.
     #[serde(default)]
     pub stop_on_watchdog: bool,
+    /// Stop when a running CPU's end-of-frame PC has stayed inside a small
+    /// window for this many frames in a row (an idle or hung loop). Pick it
+    /// longer than the game's legitimate waits.
+    pub stop_on_hang: Option<u32>,
+    /// The hang window in bytes. Default 8, a tight loop.
+    pub hang_window: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReloadArgs {
+    /// Keep the replay log and replay it onto the new build, by default to
+    /// where the session stood (frame and cycle). Default false: the log is
+    /// cleared.
+    #[serde(default)]
+    pub replay: bool,
+    /// With replay: replay to this frame instead.
+    pub to_frame: Option<u64>,
+    /// With replay: replay to this marker instead.
+    pub marker: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MarkArgs {
+    /// A name for the current place on the timeline. Reusing one moves it.
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HistoryArgs {
+    /// Return the whole log as a JSON document to keep and pass to replay
+    /// later, instead of the listing.
+    #[serde(default)]
+    pub json: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplayArgs {
+    /// A history {json: true} export, as the JSON text it returned.
+    pub history: String,
+    /// Replay to this frame. Default: where the history was exported.
+    pub to_frame: Option<u64>,
+    /// Replay to this marker instead.
+    pub marker: Option<String>,
+    /// Replay a history recorded on a different build (ROM zip or image).
+    /// The report says the build changed.
+    #[serde(default)]
+    pub allow_different_build: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EventsArgs {
+    /// Frames to run with the event trace on.
+    pub n: u64,
+    /// Event kinds to keep, by token: memwrite, memread, iowrite, ioread,
+    /// devwrite, devread, irqassert, irqclear, irqack, dmaread, dmawrite,
+    /// bank, watchdog, scanline, halt, resume, message. Default: all.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    /// Most events to list. Default 200, at most 2000.
+    pub max: Option<usize>,
 }
 
 fn default_true() -> bool {
@@ -133,7 +196,9 @@ pub struct ExceptionsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RunToFrameArgs {
     /// Frame to stop at, counted from a cold boot.
-    pub n: u64,
+    pub n: Option<u64>,
+    /// A marker to stop at instead, at its exact frame and cycle.
+    pub marker: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -367,10 +432,79 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Fresh cold boot from the same ROM path (picks up a rebuilt zip), and the ELF files read again. Clears the replay log; watches stay armed at their addresses."
+        description = "Fresh cold boot from the same ROM path or image (picks up a rebuilt zip or image), and the ELF files read again. Clears the replay log, unless replay is set: then the log is kept and replayed onto the new build, by default back to where the session stood (or to_frame, or a marker), and the report says whether the build changed. Watches stay armed at their addresses."
     )]
-    async fn reload(&self) -> Result<CallToolResult, ErrorData> {
-        self.call(|s| s.engine()?.reload()).await
+    async fn reload(
+        &self,
+        Parameters(a): Parameters<ReloadArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| {
+            let to = Target::from_args(a.to_frame, a.marker)?;
+            if !a.replay {
+                if to.is_some() {
+                    return Err("to_frame and marker only apply with replay: true".to_string());
+                }
+                return s.engine()?.reload();
+            }
+            s.engine()?.reload_replay(to)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Name the current place on the timeline (frame and cycle). Changes nothing; run_to_frame {marker} comes back to it exactly, reload {replay, marker} reaches it on a rebuilt game, and history lists it. Reusing a label moves it."
+    )]
+    async fn mark(&self, Parameters(a): Parameters<MarkArgs>) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.mark(&a.label)).await
+    }
+
+    #[tool(
+        description = "The replay log: every input, poke and marker with the frame and cycle it was logged at (at most 500 listed). With json: the whole log as a JSON document; keep it and pass it to replay in this session or a later one."
+    )]
+    async fn history(
+        &self,
+        Parameters(a): Parameters<HistoryArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(move |s| s.engine()?.history(a.json)).await
+    }
+
+    #[tool(
+        description = "Make a history {json} export the replay log, rebuild from a cold boot and replay it, by default to where it was exported (or to_frame, or a marker). The machine must match; a history from a different build is refused unless allow_different_build is set, and the report then says so."
+    )]
+    async fn replay(
+        &self,
+        Parameters(a): Parameters<ReplayArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| {
+            let to = Target::from_args(a.to_frame, a.marker)?;
+            s.engine()?.replay(&a.history, to, a.allow_different_build)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Run n frames with the board's bus-event trace on and list what it recorded (cycle, CPU and PC, kind, address and value, region), filtered by kinds, at most max (default 200). What a board records is its own: System 1 records bus writes."
+    )]
+    async fn events(
+        &self,
+        Parameters(a): Parameters<EventsArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_cancelable(ct, move |s| {
+            let kinds = a
+                .kinds
+                .iter()
+                .map(|k| {
+                    DebugEventKind::from_token(k).ok_or_else(|| {
+                        format!("kind {k:?} is not one of {}", DebugEventKind::token_list())
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            s.engine()?.events(a.n, &kinds, a.max.unwrap_or(200))
+        })
+        .await
     }
 
     #[tool(
@@ -384,15 +518,28 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Run n frames. Reports watchpoint hits (at most 500) and, if the watchdog fires, the fire frame, the last kick and per-frame PCs between them. stop_on_watchdog stops at the fire."
+        description = "Run n frames. Reports watchpoint hits (at most 500) and, if the watchdog fires, the fire frame, the last kick and per-frame PCs between them. stop_on_watchdog stops at the fire; stop_on_hang {frames} stops when a running CPU's end-of-frame PC stays in a hang_window-byte loop (default 8) that many frames in a row."
     )]
     async fn run_frames(
         &self,
         Parameters(a): Parameters<RunFramesArgs>,
         ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
-        self.call_cancelable(ct, move |s| s.engine()?.run_frames(a.n, a.stop_on_watchdog))
-            .await
+        self.call_cancelable(ct, move |s| {
+            let hang = match (a.stop_on_hang, a.hang_window) {
+                (Some(frames), w) => Some(HangCheck {
+                    frames: frames.max(1),
+                    window: w.unwrap_or(8),
+                }),
+                (None, Some(_)) => {
+                    return Err("hang_window needs stop_on_hang {frames}".to_string());
+                }
+                (None, None) => None,
+            };
+            s.engine()?
+                .run_frames_checked(a.n, a.stop_on_watchdog, hang)
+        })
+        .await
     }
 
     #[tool(
@@ -428,15 +575,19 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Rebuild the machine from a cold boot and replay the logged inputs and memory pokes up to frame n. This is how to go back: e.g. to a few frames before a watchdog fire, then trace."
+        description = "Rebuild the machine from a cold boot and replay the logged inputs and memory pokes up to frame n, or to a marker's exact frame and cycle. This is how to go back: e.g. to a few frames before a watchdog fire, then trace."
     )]
     async fn run_to_frame(
         &self,
         Parameters(a): Parameters<RunToFrameArgs>,
         ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
-        self.call_cancelable(ct, move |s| s.engine()?.run_to_frame(a.n))
-            .await
+        self.call_cancelable(ct, move |s| {
+            let target = Target::from_args(a.n, a.marker)?
+                .ok_or_else(|| "give n (a frame) or a marker".to_string())?;
+            s.engine()?.run_to(&target)
+        })
+        .await
     }
 
     #[tool(description = "PC, the instruction there, and every register of one CPU.")]

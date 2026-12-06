@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
+use phosphor_core::core::debug_hang::HangDetector;
+use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind};
 use phosphor_core::core::machine::{FrontendMachine, MachineCore};
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use phosphor_machines::MarbleSystem;
@@ -56,6 +58,8 @@ pub const MAX_HITS: usize = 500;
 pub const MAX_DISASM: usize = 256;
 /// Most frames one `where` lists.
 pub const MAX_FRAMES: usize = 32;
+/// Most lines one `events` returns.
+pub const MAX_EVENTS: usize = 2000;
 /// Widest `watch` range, in bytes.
 pub const MAX_WATCH_LEN: u32 = 4096;
 /// How many frames of cycles a `trace` may run before giving up on finding
@@ -160,6 +164,19 @@ fn short_hex(digest: &[u8; 32]) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A 64-digit hex digest back to bytes.
+fn parse_digest(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// How to build the machine. Kept so `reload` and `run_to_frame` can build it
 /// again from scratch.
 #[derive(Clone, Debug)]
@@ -241,6 +258,20 @@ impl Boot {
             Boot::Rom { machine, .. } | Boot::Bare { machine } | Boot::Flat { machine, .. } => {
                 machine
             }
+        }
+    }
+
+    /// What identifies the build this boot runs: a flat image's digest, or
+    /// the SHA-256 of a ROM zip. `None` for a directory (its files can change
+    /// one by one) or a bare machine, where the replay report says the build
+    /// is unknown rather than guessing.
+    fn build_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Boot::Flat { digest, .. } => Some(*digest),
+            Boot::Rom { rom_path, .. } if Path::new(rom_path).is_file() => std::fs::read(rom_path)
+                .ok()
+                .map(|b| Sha256::digest(&b).into()),
+            _ => None,
         }
     }
 
@@ -362,7 +393,16 @@ fn text(s: String) -> ToolResult {
 /// Pokes are logged because they change the machine as surely as an input
 /// does. Left out, `run_to_frame` would rebuild a machine without them and
 /// land somewhere the agent never was, which reads as nondeterminism.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// A marker changes nothing: it names a place on the timeline, so
+/// `run_to_frame {marker}` can come back to it exactly. It stands in for a
+/// save slot, which cannot be exact here (a load restarts the 68000's
+/// instruction in progress).
+///
+/// The serialized form is the `history` export, so a field renamed here
+/// breaks histories saved by an earlier server.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Logged {
     Button {
         name: String,
@@ -376,6 +416,9 @@ enum Logged {
         cpu: usize,
         addr: u32,
         bytes: Vec<u8>,
+    },
+    Marker {
+        label: String,
     },
 }
 
@@ -393,6 +436,58 @@ impl std::fmt::Display for Logged {
                     bytes.len()
                 )
             }
+            Logged::Marker { label } => write!(f, "marker {label:?}"),
+        }
+    }
+}
+
+/// One logged event with its place on the timeline, as `history` exports
+/// it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct HistoryEvent {
+    frame: u64,
+    cycle: u64,
+    #[serde(flatten)]
+    event: Logged,
+}
+
+/// The `history` export: the replay log plus what it was recorded on, so a
+/// later `replay` can say whether it is going onto the same build.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct History {
+    /// Format version; a later change that is not backward compatible bumps
+    /// it.
+    phosphor_mcp_history: u32,
+    machine: String,
+    /// SHA-256 of the ROM zip or flat image booted, hex; absent for a
+    /// directory or a bare machine.
+    #[serde(default)]
+    build: Option<String>,
+    /// Where the session stood at the export: the default replay target.
+    frame: u64,
+    cycle: u64,
+    events: Vec<HistoryEvent>,
+}
+
+const HISTORY_VERSION: u32 = 1;
+/// Most events the `history` listing shows; the JSON export has them all.
+pub const MAX_HISTORY: usize = 500;
+
+/// Where a replay goes: a frame boundary, or a marker's exact place.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Frame(u64),
+    Marker(String),
+}
+
+impl Target {
+    /// From a tool's optional `n` (or `to_frame`) and `marker`: at most one.
+    pub fn from_args(frame: Option<u64>, marker: Option<String>) -> Result<Option<Self>, String> {
+        match (frame, marker) {
+            (Some(_), Some(_)) => Err("give a frame or a marker, not both".to_string()),
+            (Some(n), None) => Ok(Some(Target::Frame(n))),
+            (None, Some(m)) => Ok(Some(Target::Marker(m))),
+            (None, None) => Ok(None),
         }
     }
 }
@@ -502,6 +597,9 @@ pub enum Stop {
     WatchHit,
     /// A `run_until` exception stop: at the handler, or at a halt.
     Exception,
+    /// A `run_frames` hang stop: a CPU's PC stayed in a small window for
+    /// the asked number of frames.
+    Hang,
 }
 
 impl Stop {
@@ -513,8 +611,17 @@ impl Stop {
             Stop::Breakpoint => "breakpoint",
             Stop::WatchHit => "watch hit",
             Stop::Exception => "exception",
+            Stop::Hang => "hang",
         }
     }
+}
+
+/// `run_frames` hang detection: stop once a running CPU's end-of-frame PC
+/// has stayed within `window` bytes for `frames` frames in a row.
+#[derive(Clone, Copy, Debug)]
+pub struct HangCheck {
+    pub window: u32,
+    pub frames: u32,
 }
 
 /// A place on the timeline: frames completed, then cycles into the next.
@@ -597,6 +704,9 @@ pub struct Engine {
     /// The exceptions noticed since the build, most recent last, at most
     /// [`EXCEPTION_HISTORY`].
     exceptions: VecDeque<SeenException>,
+    /// [`Boot::build_digest`] of what is booted, taken when it was booted,
+    /// so a replay after a rebuild can say the build changed.
+    build: Option<[u8; 32]>,
 }
 
 impl Engine {
@@ -609,6 +719,7 @@ impl Engine {
             log::warn!("{warning}");
         }
         let mut engine = Self {
+            build: boot.build_digest(),
             boot,
             elfs,
             symbols,
@@ -875,6 +986,7 @@ impl Engine {
         match rec {
             Logged::Button { name, pressed } => m.input(name, *pressed),
             Logged::Relative { name, delta } => m.input_relative(name, *delta),
+            Logged::Marker { .. } => Ok(()),
             Logged::Poke { cpu, addr, bytes } => {
                 for (i, &b) in bytes.iter().enumerate() {
                     m.poke(*cpu, addr.wrapping_add(i as u32), b)?;
@@ -1142,7 +1254,7 @@ impl Engine {
         let pending = self.log.len() - self.cursor;
         let _ = writeln!(
             s,
-            "replay log: {} event(s) (inputs and pokes), {pending} still to come",
+            "replay log: {} event(s) (inputs, pokes and markers), {pending} still to come",
             self.log.len()
         );
         if self.watches.is_empty() {
@@ -1165,17 +1277,86 @@ impl Engine {
     /// Watches stay armed, at the addresses they were armed at: a symbol that
     /// moved in the rebuild does not take its watch with it.
     pub fn reload(&mut self) -> ToolResult {
-        // Read and build everything before replacing anything: if an ELF
-        // file or the image is mid-write or gone, the machine, the log and
-        // the old names stay as they were.
+        self.fresh_build(false)?;
+        self.status()
+    }
+
+    /// `reload {replay}`: the same fresh build, but the replay log is kept and
+    /// replayed onto it, to `to` or by default to where the session stood
+    /// (frame and cycle). This is how a rebuilt game gets back to the moment
+    /// being debugged. The report says whether the build changed, since the
+    /// inputs then land on the same frames of a program that may react
+    /// differently, and warns that logged pokes carry the old build's
+    /// addresses.
+    pub fn reload_replay(&mut self, to: Option<Target>) -> ToolResult {
+        let was = self.pos();
+        let old_build = self.build;
+        if let Some(Target::Marker(label)) = &to {
+            self.marker_at(label)?;
+        }
+        self.fresh_build(true)?;
+        let mut s = String::from("reloaded and replayed the kept history onto the new build\n");
+        s.push_str(&self.build_change(old_build, "the previous build"));
+        let report = match to {
+            Some(t) => self.run_to_target(&t, None)?,
+            None => self.run_to_target(&Target::Frame(was.0), Some(was))?,
+        };
+        s.push_str(&report);
+        text(s)
+    }
+
+    /// Read the ELF files and the boot's files again and build the machine,
+    /// keeping the log (for a replay) or clearing it. Everything is read and
+    /// built before anything is replaced: if an ELF file or the image is
+    /// mid-write or gone, the machine, the log and the old names stay as
+    /// they were.
+    fn fresh_build(&mut self, keep_log: bool) -> Result<(), String> {
         let symbols = Symbols::load(&self.elfs)?;
         let boot = self.boot.refreshed()?;
         let session = boot.build()?;
         self.symbols = symbols;
+        self.build = boot.build_digest();
         self.boot = boot;
-        self.log.clear();
-        self.install(session)?;
-        self.status()
+        if !keep_log {
+            self.log.clear();
+        }
+        self.install(session)
+    }
+
+    /// One line saying whether a replay goes onto the build `old` was taken
+    /// from (`whose` names it), and a warning when pokes are being replayed
+    /// onto a different one.
+    fn build_change(&self, old: Option<[u8; 32]>, whose: &str) -> String {
+        let pokes = self
+            .log
+            .iter()
+            .filter(|(_, e)| matches!(e, Logged::Poke { .. }))
+            .count();
+        let short = |d: &[u8; 32]| short_hex(d);
+        let mut s = match (old, self.build) {
+            (Some(a), Some(b)) if a == b => {
+                format!("build: unchanged from {whose} (sha256 {})\n", short(&b))
+            }
+            (Some(a), Some(b)) => format!(
+                "build: CHANGED from {whose} (sha256 {} -> {}): the logged inputs land on the \
+                 same frames and cycles, but the program may react to them differently\n",
+                short(&a),
+                short(&b)
+            ),
+            _ => format!(
+                "build: cannot tell whether it differs from {whose} (a ROM directory or a bare \
+                 machine has no single digest)\n"
+            ),
+        };
+        let changed = !matches!((old, self.build), (Some(a), Some(b)) if a == b);
+        if changed && pokes > 0 {
+            let _ = writeln!(
+                s,
+                "warning: {pokes} replayed event(s) are memory pokes at the addresses they had \
+                 in {whose}; a variable or routine that moved will not get them"
+            );
+        }
+        s
     }
 
     /// `load_image`: boot the open machine from a flat program image instead
@@ -1203,6 +1384,7 @@ impl Engine {
             image,
             digest,
         };
+        self.build = Some(digest);
         self.log.clear();
         self.install(session)?;
 
@@ -1227,6 +1409,16 @@ impl Engine {
 
     /// `run_frames`.
     pub fn run_frames(&mut self, n: u64, stop_on_watchdog: bool) -> ToolResult {
+        self.run_frames_checked(n, stop_on_watchdog, None)
+    }
+
+    /// `run_frames` with optional hang detection.
+    pub fn run_frames_checked(
+        &mut self,
+        n: u64,
+        stop_on_watchdog: bool,
+        hang: Option<HangCheck>,
+    ) -> ToolResult {
         if stop_on_watchdog && self.watchdog.is_none() {
             return Err(format!(
                 "{} reports no Watchdog device, so stop_on_watchdog cannot work here; \
@@ -1234,19 +1426,324 @@ impl Engine {
                 self.boot.machine()
             ));
         }
-        text(self.run(n, stop_on_watchdog)?.text)
+        text(self.run_checked(n, stop_on_watchdog, hang)?.text)
     }
 
     /// `run_to_frame`: a fresh build, then the replay log replayed to frame `n`.
     /// The only way back in time; also a way forward.
     pub fn run_to_frame(&mut self, n: u64) -> ToolResult {
+        self.run_to(&Target::Frame(n))
+    }
+
+    /// `run_to_frame` to a frame or a marker.
+    pub fn run_to(&mut self, target: &Target) -> ToolResult {
+        if let Target::Marker(label) = target {
+            self.marker_at(label)?;
+        }
         self.rebuild()?;
-        let report = self.run(n, false)?;
-        let mut s = format!(
-            "rebuilt from a cold boot and replayed the logged inputs and pokes to frame {n}\n"
+        let report = self.run_to_target(target, None)?;
+        text(format!(
+            "rebuilt from a cold boot and replayed the logged inputs and pokes\n{report}"
+        ))
+    }
+
+    /// From a fresh build, replay to `target`: whole frames to a frame, or to
+    /// a marker's frame and then cycle by cycle to its exact place. `exact`
+    /// overrides a frame target with a full position (a replay back to where
+    /// the session stood). Returns the report.
+    fn run_to_target(&mut self, target: &Target, exact: Option<At>) -> Result<String, String> {
+        let (at, what) = match (exact, target) {
+            (Some(at), _) => (at, "where the session stood".to_string()),
+            (None, Target::Frame(n)) => ((*n, 0), format!("frame {n}")),
+            (None, Target::Marker(label)) => (self.marker_at(label)?, format!("marker {label:?}")),
+        };
+        let report = self.run(at.0, false)?;
+        let mut s = report.text;
+        if at.1 > 0 && self.frame() == at.0 {
+            while self.pos() < at {
+                self.step()?;
+            }
+            let _ = write!(
+                s,
+                "\nthen stepped {} cycles into frame {}, to {what}",
+                at.1,
+                at.0 + 1
+            );
+        } else {
+            let _ = write!(s, "\nreplayed to {what}");
+        }
+        Ok(s)
+    }
+
+    /// The place of the marker called `label`.
+    fn marker_at(&self, label: &str) -> Result<At, String> {
+        self.log
+            .iter()
+            .find(|(_, e)| matches!(e, Logged::Marker { label: l } if l == label))
+            .map(|(at, _)| *at)
+            .ok_or_else(|| {
+                let known: Vec<String> = self
+                    .log
+                    .iter()
+                    .filter_map(|(_, e)| match e {
+                        Logged::Marker { label } => Some(format!("{label:?}")),
+                        _ => None,
+                    })
+                    .collect();
+                if known.is_empty() {
+                    format!("no marker {label:?}: none is set (mark sets one)")
+                } else {
+                    format!("no marker {label:?}; the markers are {}", known.join(", "))
+                }
+            })
+    }
+
+    /// `mark`: name the current place on the timeline. Changes nothing and
+    /// drops nothing logged for later; `run_to_frame {marker}` comes back
+    /// here exactly, and `reload {replay, marker}` gets here on a rebuilt
+    /// game. A label already in use moves to here.
+    pub fn mark(&mut self, label: &str) -> ToolResult {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("label is empty: give the marker a name".to_string());
+        }
+        let now = self.pos();
+        let mut moved_from = None;
+        self.log.retain(|(at, e)| {
+            let same = matches!(e, Logged::Marker { label: l } if l == label);
+            if same {
+                moved_from = Some(*at);
+            }
+            !same
+        });
+        // Keep the cursor on the first undelivered event after the removal.
+        self.cursor = self.log.partition_point(|(at, _)| *at <= now);
+        self.log.insert(
+            self.cursor,
+            (
+                now,
+                Logged::Marker {
+                    label: label.to_string(),
+                },
+            ),
         );
-        s.push_str(&report.text);
+        self.cursor += 1;
+        let mut s = format!(
+            "marker {label:?} at frame {} cycle {} (run_to_frame {{marker: {label:?}}} comes back \
+             here exactly)",
+            now.0, now.1
+        );
+        if let Some((f, c)) = moved_from {
+            let _ = write!(s, "\nmoved from frame {f} cycle {c}");
+        }
         text(s)
+    }
+
+    /// `history`: the replay log, one event per line with its place, at most
+    /// [`MAX_HISTORY`]; or, with `json`, the whole log as a document that
+    /// `replay` takes back, in this session or a later one.
+    pub fn history(&self, json: bool) -> ToolResult {
+        if json {
+            let h = History {
+                phosphor_mcp_history: HISTORY_VERSION,
+                machine: self.boot.machine().to_string(),
+                build: self
+                    .build
+                    .map(|d| d.iter().map(|b| format!("{b:02x}")).collect()),
+                frame: self.pos().0,
+                cycle: self.pos().1,
+                events: self
+                    .log
+                    .iter()
+                    .map(|((frame, cycle), event)| HistoryEvent {
+                        frame: *frame,
+                        cycle: *cycle,
+                        event: event.clone(),
+                    })
+                    .collect(),
+            };
+            return serde_json::to_string(&h)
+                .map_err(|e| format!("encoding the history: {e}"))
+                .and_then(text);
+        }
+        let mut s = format!(
+            "history: {} event(s), {} delivered; the session is at frame {} cycle {}\n",
+            self.log.len(),
+            self.cursor,
+            self.pos().0,
+            self.pos().1
+        );
+        if self.log.is_empty() {
+            s.push_str("(nothing logged: inputs, pokes and markers are logged as they are sent)");
+            return text(s);
+        }
+        for (i, ((f, c), e)) in self.log.iter().take(MAX_HISTORY).enumerate() {
+            let due = if i < self.cursor { " " } else { "*" };
+            let _ = writeln!(s, "{due} frame {f:>6} +{c:>7}  {e}");
+        }
+        if self.log.len() > MAX_HISTORY {
+            let _ = writeln!(
+                s,
+                "(truncated: {} events, {MAX_HISTORY} shown; history {{json: true}} has them all)",
+                self.log.len()
+            );
+        }
+        if self.cursor < self.log.len() {
+            s.push_str("(* = not delivered yet: logged for later frames)\n");
+        }
+        text(s.trim_end().to_string())
+    }
+
+    /// `replay`: take a history exported by `history {json}`, make it the
+    /// replay log, rebuild, and replay to `to` (default: where the history
+    /// was exported). A history from another build is refused unless
+    /// `allow_different_build` is set, and then the report says so.
+    pub fn replay(
+        &mut self,
+        history: &str,
+        to: Option<Target>,
+        allow_different_build: bool,
+    ) -> ToolResult {
+        let h: History = serde_json::from_str(history)
+            .map_err(|e| format!("history is not a history {{json: true}} export: {e}"))?;
+        if h.phosphor_mcp_history != HISTORY_VERSION {
+            return Err(format!(
+                "history format {} is not the {HISTORY_VERSION} this server reads",
+                h.phosphor_mcp_history
+            ));
+        }
+        if h.machine != self.boot.machine() {
+            return Err(format!(
+                "the history was recorded on {}, but {} is open; open {} first",
+                h.machine,
+                self.boot.machine(),
+                h.machine
+            ));
+        }
+        let theirs: Option<[u8; 32]> = h.build.as_deref().and_then(parse_digest);
+        let differs = matches!((theirs, self.build), (Some(a), Some(b)) if a != b);
+        if differs && !allow_different_build {
+            return Err(format!(
+                "the history was recorded on another build (sha256 {} there, {} here); set \
+                 allow_different_build to replay it anyway",
+                theirs.map_or_else(|| "?".to_string(), |d| short_hex(&d)),
+                self.build
+                    .map_or_else(|| "?".to_string(), |d| short_hex(&d))
+            ));
+        }
+        let mut log: Vec<(At, Logged)> = h
+            .events
+            .into_iter()
+            .map(|e| ((e.frame, e.cycle), e.event))
+            .collect();
+        log.sort_by_key(|(at, _)| *at);
+        let old_log = std::mem::replace(&mut self.log, log);
+        if let Some(Target::Marker(label)) = &to
+            && let Err(e) = self.marker_at(label)
+        {
+            self.log = old_log;
+            return Err(e);
+        }
+        if let Err(e) = self.rebuild() {
+            self.log = old_log;
+            return Err(e);
+        }
+        let mut s = format!(
+            "replaced the replay log with the history's {} event(s), rebuilt, and replayed\n",
+            self.log.len()
+        );
+        s.push_str(&self.build_change(theirs, "the history's build"));
+        let exported = (h.frame, h.cycle);
+        let report = match to {
+            Some(t) => self.run_to_target(&t, None)?,
+            None => self.run_to_target(&Target::Frame(exported.0), Some(exported))?,
+        };
+        s.push_str(&report);
+        text(s)
+    }
+
+    /// `events`: run `n` frames with the board's bus-event trace on and list
+    /// what it recorded, keeping only `kinds` when given, at most `max`.
+    /// What a board records is its own choice (System 1 records bus writes
+    /// through its address map); one that records nothing says so.
+    pub fn events(&mut self, n: u64, kinds: &[DebugEventKind], max: usize) -> ToolResult {
+        self.session.mutate()?.set_trace(true)?;
+        let run = self.run(n, false);
+        let events = self.session.mutate()?.take_events();
+        self.session.mutate()?.set_trace(false)?;
+        let report = run?;
+        let events = events?;
+        let kept: Vec<&DebugEvent> = events
+            .iter()
+            .filter(|e| kinds.is_empty() || kinds.contains(&e.kind))
+            .collect();
+        let mut s = format!(
+            "{}\nevents: {} recorded, {} kept{}\n",
+            report.text,
+            events.len(),
+            kept.len(),
+            if kinds.is_empty() {
+                String::new()
+            } else {
+                let t: Vec<&str> = kinds.iter().map(|k| k.token()).collect();
+                format!(" (kinds {})", t.join(", "))
+            }
+        );
+        if events.is_empty() {
+            s.push_str(
+                "(this board recorded no events in those frames: it may record none, or nothing \
+                 of that kind happened)",
+            );
+            return text(s);
+        }
+        let shown = max.clamp(1, MAX_EVENTS);
+        let _ = writeln!(
+            s,
+            "columns: cycle, cpu and pc, kind, address = value, region"
+        );
+        for e in kept.iter().take(shown) {
+            let _ = writeln!(s, "{}", self.event_line(e));
+        }
+        if kept.len() > shown {
+            let _ = writeln!(
+                s,
+                "(truncated: {} kept, {shown} shown; narrow kinds or run fewer frames)",
+                kept.len()
+            );
+        }
+        text(s.trim_end().to_string())
+    }
+
+    fn event_line(&self, e: &DebugEvent) -> String {
+        let mut s = format!("{:>12}", e.cycle);
+        match (e.cpu_index, e.pc) {
+            (Some(cpu), Some(pc)) => {
+                let _ = write!(s, "  cpu{cpu} {}", self.code_at(cpu, pc));
+            }
+            (Some(cpu), None) => {
+                let _ = write!(s, "  cpu{cpu}");
+            }
+            _ => {}
+        }
+        let _ = write!(s, "  {}", e.kind.label());
+        if let Some(addr) = e.addr {
+            let cpu = e.cpu_index.unwrap_or(0);
+            let _ = write!(s, " {}", self.at(cpu, addr));
+        }
+        if let Some(v) = e.value {
+            let digits = usize::from(e.width.max(1)) * 2;
+            let _ = write!(s, " = ${v:0digits$X}");
+        }
+        if let Some(r) = e.region {
+            let _ = write!(s, "  [{r}]");
+        }
+        if let Some(d) = e.device {
+            let _ = write!(s, "  ({d})");
+        }
+        if let Some(d) = e.detail {
+            let _ = write!(s, "  {d}");
+        }
+        s
     }
 
     /// Run to the next frame boundary. A frame already part-run, or one with
@@ -1284,6 +1781,19 @@ impl Engine {
     /// part-run by a stop or a trace is finished first and counts as the
     /// first of the `n`.
     pub fn run(&mut self, n: u64, stop_on_watchdog: bool) -> Result<RunReport, String> {
+        self.run_checked(n, stop_on_watchdog, None)
+    }
+
+    /// [`run`](Self::run), stopping on a hang when `hang` is given: a CPU
+    /// that has started (one held in reset since the build would always
+    /// count) whose end-of-frame PC stays within the window for the frames.
+    /// The count starts with this run, and a watchdog reset starts it over.
+    pub fn run_checked(
+        &mut self,
+        n: u64,
+        stop_on_watchdog: bool,
+        hang: Option<HangCheck>,
+    ) -> Result<RunReport, String> {
         self.cancel.store(false, Ordering::SeqCst);
         self.stop_at = None;
         let start = self.frame();
@@ -1293,6 +1803,8 @@ impl Engine {
         let mut fires_seen = 0u64;
         let mut excs: Vec<(u64, usize, DebugException)> = Vec::new();
         let mut fire_report: Option<String> = None;
+        let mut detector = hang.map(|h| HangDetector::with_params(h.window, h.frames));
+        let mut hang_report: Option<String> = None;
 
         for _ in 0..n {
             if self.cancel.load(Ordering::SeqCst) {
@@ -1311,10 +1823,20 @@ impl Engine {
             if let Some(report) = self.observe_watchdog(frame) {
                 fires_seen += 1;
                 fire_report = Some(report);
+                if let Some(d) = detector.as_mut() {
+                    d.reset();
+                }
                 if stop_on_watchdog {
                     stop = Stop::Watchdog;
                     break;
                 }
+            }
+            if let Some(d) = detector.as_mut()
+                && let Some(report) = self.observe_hang(d, frame)
+            {
+                hang_report = Some(report);
+                stop = Stop::Hang;
+                break;
             }
         }
         self.deliver_due()?;
@@ -1341,6 +1863,9 @@ impl Engine {
                     "watchdog fired {fires_seen} times in this run; the last one:"
                 );
             }
+            s.push_str(&report);
+        }
+        if let Some(report) = hang_report {
             s.push_str(&report);
         }
         Ok(RunReport {
@@ -1611,6 +2136,30 @@ impl Engine {
              the CPU's own record could not hold between looks)"
         );
         text(s)
+    }
+
+    /// Feed the last PC sample to the hang detector, for CPUs that have
+    /// started; on a hang, the report.
+    fn observe_hang(&self, d: &mut HangDetector, frame: u64) -> Option<String> {
+        let (_, pcs) = self.samples.back()?;
+        for (i, &pc) in pcs.iter().enumerate() {
+            if !self.cpus.get(i).is_some_and(|c| c.started) {
+                continue;
+            }
+            if let Some(h) = d.observe(i, pc) {
+                return Some(format!(
+                    "hang: cpu{i} ({}) has ended {} frames in a row inside {}-{} (window {} \
+                     bytes), at frame {frame}: an idle loop or a hung one; where, trace and \
+                     disassemble show it\n",
+                    self.cpu_name(i),
+                    h.frames_stuck,
+                    self.code_at(i, h.window_lo),
+                    self.code_at(i, h.window_hi),
+                    h.window_hi - h.window_lo
+                ));
+            }
+        }
+        None
     }
 
     /// Record every CPU's PC after `frame`, and notice CPUs that start.

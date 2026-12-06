@@ -387,13 +387,40 @@ flags plus `-g` (`tools/mcp/tests/fixtures/lines`, rebuilt by its
 `build.sh`), turned into a Marble flat image in the test and run, so the
 assertions are against the line tables and frames gcc actually emits.
 
+## Reproducible state across builds (`.7`)
+
+The issue asked for the input log saved as a movie, markers, replay onto a
+new build with the digest check bypassed on request, named save slots, and
+capped event-trace and hang tools. Two of those changed shape on contact
+with what `.4` established and with this design's own non-goals:
+
+- **No save slots: markers.** A save is not exact at a frame boundary (a load
+  restarts the 68000's instruction in progress), so a named slot would put
+  the agent a few clocks off the timeline. A marker is a named place in the
+  replay log, frame and cycle, that changes nothing; `run_to_frame {marker}`
+  replays to it exactly, mid-frame included.
+- **No movie file: a JSON history returned inline.** The movie format is
+  frame-granular and has no pokes, so it cannot carry this log (pokes, and
+  inputs at a cycle) without loss, and writing a file at a path a tool
+  argument names is a non-goal. `history {json}` returns the log with the
+  machine, the build's SHA-256 and the place it was exported; `replay`
+  takes it back, refuses another machine, and refuses another build unless
+  `allow_different_build` is set, in which case the report says the build
+  changed.
+
+The rest is as asked. `reload {replay}` keeps the log, boots the rebuilt zip
+or image and replays onto it, back to where the session stood by default,
+and reports whether the build changed (the zip's or image's SHA-256, taken
+at boot) and how many replayed pokes carry the old build's addresses.
+`events` runs frames with the board's bus-event trace on and lists what it
+records, filtered by kind and capped. `run_frames {stop_on_hang}` feeds each
+started CPU's end-of-frame PC to core's `HangDetector` and stops on the first
+report; a watchdog reset starts the count over.
+
 ## Later slices
 
 Each has its own beads child with the details.
 
-- **`.7` Reproducible state across builds**: the input log saved as a movie,
-  markers, replay onto a new build with the digest check bypassed on request,
-  named save slots.
 - **`.8` System 1 video introspection**: the decoded motion-object list,
   scroll and bank state, screenshots by layer.
 - **`.9` Live attach to the SDL frontend**, through the session command

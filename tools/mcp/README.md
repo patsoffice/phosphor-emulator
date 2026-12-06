@@ -95,12 +95,16 @@ phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 |---|---|---|
 | `status` | | Machine, ROM path, frame, CPUs, input names, watchdog support, ELF files, replay log, watches |
 | `open` | `machine`, `rom_path` (omit for no ROMs), `elf` | Boot a machine; replaces any open one and clears the replay log and watches |
-| `reload` | | Cold boot from the same path (picks up a rebuilt zip or image); clears the replay log, keeps watches |
+| `reload` | `replay`, `to_frame`, `marker` | Cold boot from the same path (picks up a rebuilt zip or image); clears the replay log, or with `replay` replays it onto the new build; keeps watches |
 | `load_image` | `path` | Boot the open machine from a flat program image instead of its ROM set (see [Flat images](#flat-images)) |
-| `run_frames` | `n`, `stop_on_watchdog` | Run frames; reports hits, exceptions and any watchdog fire |
+| `run_frames` | `n`, `stop_on_watchdog`, `stop_on_hang`, `hang_window` | Run frames; reports hits, exceptions and any watchdog fire; can stop on a hang |
 | `run_until` | `cpu`, `pc`, `max_frames`, `stop_on_watch`, `stop_on`, `stop_on_watchdog` | Step until a breakpoint, a watch hit, an exception or a watchdog fire |
 | `exceptions` | `cpu`, `interrupts`, `count` | Exceptions taken since the build, most recent last |
-| `run_to_frame` | `n` | Rebuild from a cold boot and replay the logged inputs and pokes to frame `n` |
+| `run_to_frame` | `n` or `marker` | Rebuild from a cold boot and replay the logged inputs and pokes to frame `n`, or to a marker's exact place |
+| `mark` | `label` | Name the current place on the timeline |
+| `history` | `json` | The replay log with each event's place; `json` exports it whole |
+| `replay` | `history`, `to_frame`, `marker`, `allow_different_build` | Replay an exported history from a cold boot |
+| `events` | `n`, `kinds`, `max` | Run frames with the board's bus-event trace on and list what it recorded |
 | `cpu_state` | `cpu` | PC, the instruction there, registers |
 | `disassemble` | `cpu`, `addr` (default PC), `count` | Instructions, with the PC marked `>` |
 | `read_memory` | `cpu`, `addr`, `len` | Hexdump; unmapped and I/O bytes show as `--` |
@@ -245,6 +249,51 @@ Nothing here saves and loads machine state. A load restarts the 68000's
 instruction in progress, and a frame boundary almost always cuts one, so a
 machine that was saved and loaded ends a few clocks off the timeline it left.
 Replay is the only way back that is exact.
+
+That is also why there are no save slots. A **marker** does their job:
+`mark {label}` names the current frame and cycle in the log without changing
+anything, and `run_to_frame {marker}` rebuilds and replays to exactly there,
+mid-frame included. `history` lists the log, with each event's place and the
+ones still to come starred.
+
+### Across rebuilds
+
+A rebuild makes the old machine meaningless, but the inputs that reached a
+moment usually still reach it. `reload {replay: true}` keeps the log, boots
+the rebuilt zip or image, and replays onto it, by default back to where the
+session stood (or `to_frame`, or a `marker`). The report says whether the
+build changed, compared by the SHA-256 of the zip or image, since the inputs
+then land on the same frames and cycles of a program that may react
+differently. It also warns when the log holds pokes: they carry the old
+build's addresses, and a variable that moved does not get them. A plain
+`reload` still clears the log.
+
+To keep a session past the server's life, `history {json: true}` returns the
+whole log as a JSON document, with the machine and the build it ran on.
+`replay {history}` takes it back in a later session (the same machine must be
+open), rebuilds, and replays it, by default to where it was exported. A
+history from a different build is refused unless `allow_different_build` is
+set, and the report then says the build changed. The JSON is returned to
+the agent rather than written anywhere: the server writes no files.
+
+### Events and hangs
+
+`events {n, kinds, max}` runs `n` frames with the board's bus-event trace on
+and lists what it recorded, each with the machine cycle, the CPU and PC (and
+source line), the kind, the address and value, and the region. Which events a
+board records is its own choice; System 1 records bus writes through its
+address map. `kinds` takes the tokens `memwrite`, `memread`, `iowrite`,
+`ioread`, `devwrite`, `devread`, `irqassert`, `irqclear`, `irqack`, `dmaread`,
+`dmawrite`, `bank`, `watchdog`, `scanline`, `halt`, `resume` and `message`;
+the list is capped at `max` (default 200, at most 2000) and says what it
+dropped.
+
+`run_frames {stop_on_hang: F}` stops once a running CPU's end-of-frame PC has
+stayed inside a `hang_window`-byte span (default 8) for `F` frames in a row,
+and names the span. A CPU held in reset since the build is never counted, and
+a watchdog reset starts the count over. An idle loop that waits for an
+interrupt reads the same as a hung one, and so does a BIOS self-test wait, so
+pick `F` longer than the game's legitimate waits.
 
 ### The watchdog report
 
