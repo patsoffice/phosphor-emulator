@@ -1,11 +1,12 @@
 # Design: Attaching phosphor-mcp to a Running Frontend
 
-> **Status: proposed, not accepted.** Beads child
-> `phosphor-emulator-mcp-server-uim2.9` (P4, optional). It needs a decision
-> before any code: [`session-commands.md`](session-commands.md) lists an MCP
-> server among the frontend's non-goals, and this design would make the
-> frontend the first consumer of a control protocol, which that document
-> says must justify its own serialization. The open decisions are at the end.
+> **Status: accepted 2026-12-06.** Beads child
+> `phosphor-emulator-mcp-server-uim2.9`. The decisions at the end were taken
+> as proposed: the frontend becomes the first control-protocol consumer that
+> [`session-commands.md`](session-commands.md) foresaw, the engine moves to
+> its own synchronous crate, the user's inputs are logged, and every frame of
+> an agent's run is presented. [Implementation notes](#implementation-notes)
+> records what reading the frontend added.
 >
 > Related: [`mcp-server.md`](mcp-server.md) (the server and its engine),
 > [`input-movie.md`](input-movie.md) (the movie lock).
@@ -94,13 +95,42 @@ engine's mutating tools are refused with the reason, as the console's are.
 - No remote access. A TCP listener can come later as its own decision.
 - No change to the headless server's behavior or tool surface.
 
-## Decisions needed
+## Decisions
 
-1. **Lift the non-goal?** Make the frontend a control-protocol consumer, with
-   `serde_json` for the socket's framing, as `session-commands.md` foresaw.
-2. **Crate split:** `phosphor-debugger` as above, or a cargo feature on
-   `phosphor-mcp` that leaves rmcp and tokio out for the frontend.
-3. **User input while attached:** log it (proposed), lock it, or accept the
-   divergence.
-4. **Rendering during an agent's run:** present every frame (proposed; costs
-   the window's frame time on long runs), or only the last.
+1. **Lift the non-goal:** yes. The frontend is a control-protocol consumer,
+   with `serde_json` for the socket's framing.
+2. **Crate split:** `phosphor-debugger`, a synchronous crate both hosts use.
+3. **User input while attached:** logged into the engine's history.
+4. **Rendering during an agent's run:** every frame is presented.
+
+## Implementation notes
+
+Reading the frontend before writing it settled four things the proposal
+left open.
+
+- **Frames go through the engine whenever the socket is on.** The frontend
+  runs frames with `machine.run_frame()` inside `execute_frame`, which the
+  session's frame accounting never sees, and the engine's whole timeline is
+  that accounting. Running each frame the frontend plays through the engine
+  keeps the timeline counting, delivers events the agent logged for later
+  frames (the release of a timed press), and keeps watch hits and watchdog
+  fires for the agent's next report. The socket is enabled at launch, so
+  the history covers the session from power-on, and an agent that connects
+  late can still go back to frame 0.
+- **The frontend's sub-frame steps are refused while the socket is on.** An
+  instruction or cycle step moves the machine part way into a frame behind
+  the engine's back, and the next replay would land somewhere else. Pause
+  and frame advance still work; the agent's `run_until` and `trace` cover
+  stepping. The drain refuses the step with that reason, as it refuses
+  steps during a movie take.
+- **Everything the user does that changes the machine is logged, not only
+  input.** The reset button, a DIP change and a memory edit from the debug
+  panel become history events beside inputs, so `run_to_frame` reproduces
+  them. A hard reset or a movie arm rebuilds from ROM, which starts a new
+  timeline: the history is cleared, as `reload` clears it. A save-state load
+  cannot be replayed at all, so after one `run_to_frame` refuses with the
+  frame it happened at, until the next rebuild.
+- **The cold boot is the frontend's.** Its rebuild carries NVRAM and DIP
+  settings across from the running machine; a `Harness::build` would not, and
+  replay would start from a different machine. The engine takes the
+  frontend's rebuild as a host-supplied boot.

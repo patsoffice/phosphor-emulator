@@ -82,7 +82,10 @@ dispatch, and any command registry.
   control protocol or an external driver) appears, that epic justifies its
   own serialization.
 * No asynchronous event bus, actor system, plugin system, scripting language,
-  MCP server, or undo framework.
+  MCP server, or undo framework. (The MCP server later found its consumer:
+  [`mcp-frontend-attach.md`](mcp-frontend-attach.md) attaches it through a
+  local socket served at the console's point in the loop, with no async
+  runtime in the frontend.)
 * No renderer, SDL, or egui migration. `HostAction` and `DEFAULTS` remain
   the shortcut authority, untouched.
 * No new emulator features to populate the registry. Concretely: presets
