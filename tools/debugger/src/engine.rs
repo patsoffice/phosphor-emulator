@@ -20,9 +20,11 @@
 //!   frame an input is logged at, a watchpoint hit's frame and the watchdog
 //!   report all count the same way.
 
+use std::cell::{RefCell, RefMut};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -686,7 +688,11 @@ pub struct Engine {
     /// Read from `elfs` on `open` and on every `reload`, which is when a
     /// rebuilt game brings new addresses.
     symbols: Symbols,
-    session: DebugSession,
+    /// The machine, shared so a host can hold it too: the frontend's loop and
+    /// its console reach the same session. Borrowed per statement through
+    /// [`s`](Self::s) and never across a call back into the engine. A rebuild
+    /// replaces what is inside, so every holder sees the new machine.
+    session: Rc<RefCell<DebugSession>>,
     /// Inputs and pokes by the timeline position they arrived at, sorted.
     log: Vec<(At, Logged)>,
     /// Index of the first logged input not yet delivered.
@@ -726,7 +732,7 @@ impl Engine {
             boot,
             elfs,
             symbols,
-            session,
+            session: Rc::new(RefCell::new(session)),
             log: Vec::new(),
             cursor: 0,
             watches: Vec::new(),
@@ -744,33 +750,51 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Direct access to the session, for tests and for later slices.
-    pub fn session(&mut self) -> &mut DebugSession {
-        &mut self.session
+    /// Direct access to the session, for tests and hosts.
+    pub fn session(&self) -> RefMut<'_, DebugSession> {
+        self.s()
+    }
+
+    /// The shared session itself, for a host that holds it beside the
+    /// engine (the frontend's loop and console).
+    pub fn shared_session(&self) -> Rc<RefCell<DebugSession>> {
+        Rc::clone(&self.session)
+    }
+
+    /// The session, borrowed for one statement.
+    fn s(&self) -> RefMut<'_, DebugSession> {
+        self.session.borrow_mut()
+    }
+
+    /// Watchpoint hits since the last take. A function rather than
+    /// `self.s().mutate()?.take_hits()?` inline, because a `for` over that
+    /// expression would hold the session borrowed through the loop body.
+    fn take_hits(&self) -> Result<Vec<WatchpointHit>, String> {
+        self.s().mutate()?.take_hits()
     }
 
     /// Frames run since the machine was built.
     pub fn frame(&self) -> u64 {
-        self.session.frame_count()
+        self.s().frame_count()
     }
 
     /// Where the machine is: frames completed, and cycles into the next.
     pub fn pos(&self) -> At {
-        (self.frame(), self.session.frame_tick())
+        (self.frame(), self.s().frame_tick())
     }
 
     /// One cycle, through the session's frame accounting, with any logged
     /// event due at the new position delivered. Returns the instruction
     /// boundary mask.
     fn step(&mut self) -> Result<u32, String> {
-        let mask = self.session.mutate()?.step()?;
+        let mask = self.s().mutate()?.step()?;
         self.deliver_due()?;
         Ok(mask)
     }
 
     /// Reset the per-build observations to a machine that has just been built.
     fn track_fresh_machine(&mut self) {
-        let cpus: Vec<(String, u32)> = match self.session.machine_mut().debug_bus() {
+        let cpus: Vec<(String, u32)> = match self.s().machine_mut().debug_bus() {
             Some(bus) => bus
                 .cpus()
                 .iter()
@@ -799,7 +823,7 @@ impl Engine {
 
     /// Each CPU's count of exceptions taken.
     fn exception_counts(&mut self) -> Vec<u64> {
-        match self.session.machine_mut().debug_bus() {
+        match self.s().machine_mut().debug_bus() {
             Some(bus) => bus
                 .cpus()
                 .iter()
@@ -821,7 +845,7 @@ impl Engine {
             if count <= seen {
                 continue;
             }
-            let recent: Vec<DebugException> = match self.session.machine_mut().debug_bus() {
+            let recent: Vec<DebugException> = match self.s().machine_mut().debug_bus() {
                 Some(bus) => bus
                     .cpus()
                     .get(cpu)
@@ -921,7 +945,7 @@ impl Engine {
 
     /// `(count, fires)` from the board's `Watchdog` device, if it has one.
     fn watchdog_regs(&mut self) -> Option<(u64, u64)> {
-        let regs = self.session.device_registers(WATCHDOG_DEVICE);
+        let regs = self.s().device_registers(WATCHDOG_DEVICE);
         let get = |n: &str| regs.iter().find(|(name, _)| name == n).map(|(_, v)| *v);
         Some((get("count")?, get("fires")?))
     }
@@ -936,7 +960,7 @@ impl Engine {
     /// Put a freshly built machine in place, re-arm the watches and deliver
     /// what the log has due at frame 0.
     fn install(&mut self, session: DebugSession) -> Result<(), String> {
-        self.session = session;
+        *self.s() = session;
         self.stop_at = None;
         self.cursor = 0;
         self.track_fresh_machine();
@@ -946,7 +970,7 @@ impl Engine {
 
     /// One line saying the machine is part way through a frame, if it is.
     fn mid_note(&self) -> Option<String> {
-        let tick = self.session.frame_tick();
+        let tick = self.s().frame_tick();
         (tick > 0).then(|| {
             format!(
                 "mid-frame: {tick} cycles into frame {} (run_frames finishes it first)",
@@ -956,7 +980,8 @@ impl Engine {
     }
 
     fn arm_watches(&mut self) -> Result<(), String> {
-        let mut m = self.session.mutate()?;
+        let mut s = self.s();
+        let mut m = s.mutate()?;
         m.clear_watchpoints()?;
         for w in &self.watches {
             for i in 0..w.len {
@@ -985,7 +1010,8 @@ impl Engine {
     }
 
     fn apply(&mut self, rec: &Logged) -> Result<(), String> {
-        let mut m = self.session.mutate()?;
+        let mut s = self.s();
+        let mut m = s.mutate()?;
         match rec {
             Logged::Button { name, pressed } => m.input(name, *pressed),
             Logged::Relative { name, delta } => m.input_relative(name, *delta),
@@ -1149,7 +1175,7 @@ impl Engine {
     /// `status`: what is booted and where it stands.
     pub fn status(&mut self) -> ToolResult {
         let mut s = String::new();
-        let id = self.session.machine_id();
+        let id = self.s().machine_id();
         let _ = writeln!(s, "machine: {} ({id})", self.boot.machine());
         let _ = writeln!(s, "boot: {}", self.boot.describe());
         if let Some(warning) = self.boot.staleness(&self.elfs) {
@@ -1162,14 +1188,14 @@ impl Engine {
         if let Some(note) = self.mid_note() {
             let _ = writeln!(s, "{note}");
         }
-        let (w, h) = self.session.display_size();
+        let (w, h) = self.s().display_size();
         let _ = writeln!(s, "display: {w}x{h}");
         let _ = writeln!(s, "cpus:");
         if self.cpus.is_empty() {
             let _ = writeln!(s, "  none (no debug support)");
         }
         for i in 0..self.cpus.len() {
-            let pc = self.session.pc(i).unwrap_or(0);
+            let pc = self.s().pc(i).unwrap_or(0);
             let c = &self.cpus[i];
             let note = if c.started || pc != c.first_pc {
                 String::new()
@@ -1179,7 +1205,7 @@ impl Engine {
             let _ = writeln!(s, "  {i} {}  pc ${pc:06X}{note}", c.name);
         }
         let mut names: Vec<&str> = self
-            .session
+            .s()
             .machine()
             .input_controls()
             .iter()
@@ -1670,10 +1696,10 @@ impl Engine {
     /// What a board records is its own choice (System 1 records bus writes
     /// through its address map); one that records nothing says so.
     pub fn events(&mut self, n: u64, kinds: &[DebugEventKind], max: usize) -> ToolResult {
-        self.session.mutate()?.set_trace(true)?;
+        self.s().mutate()?.set_trace(true)?;
         let run = self.run(n, false);
-        let events = self.session.mutate()?.take_events();
-        self.session.mutate()?.set_trace(false)?;
+        let events = self.s().mutate()?.take_events();
+        self.s().mutate()?.set_trace(false)?;
         let report = run?;
         let events = events?;
         let kept: Vec<&DebugEvent> = events
@@ -1760,12 +1786,12 @@ impl Engine {
         let event_inside = self.log[self.cursor..]
             .first()
             .is_some_and(|((ef, _), _)| *ef == f);
-        if self.session.frame_tick() > 0 || event_inside {
+        if self.s().frame_tick() > 0 || event_inside {
             while self.frame() == f {
                 self.step()?;
             }
         } else {
-            self.session.mutate()?.run_frames(1)?;
+            self.s().mutate()?.run_frames(1)?;
         }
         Ok(())
     }
@@ -1773,7 +1799,7 @@ impl Engine {
     /// The frame a hit taken now happened in, counted the way a frame number
     /// is everywhere else: frame `N` is the `N`th frame run.
     fn hit_frame(&self) -> u64 {
-        if self.session.frame_tick() == 0 {
+        if self.s().frame_tick() == 0 {
             self.frame()
         } else {
             self.frame() + 1
@@ -1800,7 +1826,7 @@ impl Engine {
         self.cancel.store(false, Ordering::SeqCst);
         self.stop_at = None;
         let start = self.frame();
-        let from_tick = self.session.frame_tick();
+        let from_tick = self.s().frame_tick();
         let mut stop = Stop::Completed;
         let mut hits: Vec<(u64, WatchpointHit)> = std::mem::take(&mut self.pending_hits);
         let mut fires_seen = 0u64;
@@ -1816,7 +1842,7 @@ impl Engine {
             }
             self.finish_frame()?;
             let frame = self.frame();
-            for hit in self.session.mutate()?.take_hits()? {
+            for hit in self.take_hits()? {
                 hits.push((frame, hit));
             }
             for (cpu, e) in self.poll_exceptions() {
@@ -1914,7 +1940,7 @@ impl Engine {
                 self.boot.machine()
             ));
         }
-        if self.session.machine().cycles_per_frame() == 0 {
+        if self.s().machine().cycles_per_frame() == 0 {
             return Err(format!(
                 "{} reports 0 cycles per frame, so it cannot be stepped by cycle",
                 self.boot.machine()
@@ -1952,7 +1978,7 @@ impl Engine {
             let f = self.frame();
             while self.frame() == f {
                 let mask = self.step()?;
-                for hit in self.session.mutate()?.take_hits()? {
+                for hit in self.take_hits()? {
                     if watching && pending.is_none() {
                         pending = Some(hit);
                     }
@@ -1974,7 +2000,7 @@ impl Engine {
                     // A halted CPU reaches no boundary again: stop at once.
                     if e.kind == ExceptionKind::Halt || (mask >> cpu) & 1 != 0 {
                         let cpu = *cpu;
-                        let pc = self.session.pc(cpu).unwrap_or(0);
+                        let pc = self.s().pc(cpu).unwrap_or(0);
                         stopped = Some((cpu, pc, None));
                         stop = Stop::Exception;
                         break 'run;
@@ -1982,7 +2008,7 @@ impl Engine {
                 }
                 if let Some(cpu) = pending.as_ref().map(|h| h.cpu_index) {
                     if (mask >> cpu) & 1 != 0 {
-                        let pc = self.session.pc(cpu).unwrap_or(0);
+                        let pc = self.s().pc(cpu).unwrap_or(0);
                         stopped = Some((cpu, pc, pending.take()));
                         stop = Stop::WatchHit;
                         break 'run;
@@ -1990,7 +2016,7 @@ impl Engine {
                     continue;
                 }
                 for &(cpu, addr) in &until.pcs {
-                    if (mask >> cpu) & 1 != 0 && self.session.pc(cpu) == Some(addr) {
+                    if (mask >> cpu) & 1 != 0 && self.s().pc(cpu) == Some(addr) {
                         stopped = Some((cpu, addr, None));
                         stop = Stop::Breakpoint;
                         break 'run;
@@ -2011,7 +2037,7 @@ impl Engine {
                 && e.kind == ExceptionKind::Halt
             {
                 let cpu = *cpu;
-                let pc = self.session.pc(cpu).unwrap_or(0);
+                let pc = self.s().pc(cpu).unwrap_or(0);
                 stopped = Some((cpu, pc, None));
                 stop = Stop::Exception;
                 break;
@@ -2167,7 +2193,7 @@ impl Engine {
 
     /// Record every CPU's PC after `frame`, and notice CPUs that start.
     fn sample_pcs(&mut self, frame: u64) {
-        let pcs: Vec<u32> = match self.session.machine_mut().debug_bus() {
+        let pcs: Vec<u32> = match self.s().machine_mut().debug_bus() {
             Some(bus) => bus.cpus().iter().map(|(_, c)| c.debug_pc()).collect(),
             None => return,
         };
@@ -2256,7 +2282,7 @@ impl Engine {
     /// `cpu_state`.
     pub fn cpu_state(&mut self, cpu: usize) -> ToolResult {
         self.check_cpu(cpu)?;
-        let pc = self.session.pc(cpu).unwrap_or(0);
+        let pc = self.s().pc(cpu).unwrap_or(0);
         let mut s = format!(
             "cpu {cpu} {}  frame {}\npc {}",
             self.cpu_name(cpu),
@@ -2273,7 +2299,7 @@ impl Engine {
         if let Some(note) = self.mid_note() {
             let _ = writeln!(s, "{note}");
         }
-        let regs: Vec<(String, u64, u8)> = match self.session.machine_mut().debug_bus() {
+        let regs: Vec<(String, u64, u8)> = match self.s().machine_mut().debug_bus() {
             Some(bus) => bus
                 .cpus()
                 .get(cpu)
@@ -2311,14 +2337,17 @@ impl Engine {
 
     /// One disassembled instruction: its length and display text.
     fn disasm_line(&mut self, cpu: usize, addr: u32) -> Option<DisasmLine> {
-        let bus = self.session.machine_mut().debug_bus()?;
-        let cpus = bus.cpus();
-        let (_, c) = cpus.get(cpu)?;
-        let mut bytes = [0u8; 10];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = bus.read(cpu, addr.wrapping_add(i as u32)).unwrap_or(0);
-        }
-        let insn = c.debug_disassemble(addr, &bytes);
+        let insn = {
+            let mut s = self.s();
+            let bus = s.machine_mut().debug_bus()?;
+            let cpus = bus.cpus();
+            let (_, c) = cpus.get(cpu)?;
+            let mut bytes = [0u8; 10];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = bus.read(cpu, addr.wrapping_add(i as u32)).unwrap_or(0);
+            }
+            c.debug_disassemble(addr, &bytes)
+        };
         let len = insn.byte_len.max(1);
         let raw: String = insn.bytes[..usize::from(len).min(10)]
             .iter()
@@ -2348,7 +2377,7 @@ impl Engine {
     /// `disassemble`.
     pub fn disassemble(&mut self, cpu: usize, addr: Option<u32>, count: usize) -> ToolResult {
         self.check_cpu(cpu)?;
-        let pc = self.session.pc(cpu).unwrap_or(0);
+        let pc = self.s().pc(cpu).unwrap_or(0);
         let mut at = addr.unwrap_or(pc);
         let shown = count.clamp(1, MAX_DISASM);
         let mut s = String::new();
@@ -2404,7 +2433,7 @@ impl Engine {
             let mut ascii = String::new();
             for i in 0..16 {
                 if i < n {
-                    match self.session.read(cpu, row.wrapping_add(i)) {
+                    match self.s().read(cpu, row.wrapping_add(i)) {
                         Some(b) => {
                             let _ = write!(hex, "{b:02X} ");
                             ascii.push(if b.is_ascii_graphic() || b == b' ' {
@@ -2465,21 +2494,19 @@ impl Engine {
             Vec::new(),
         )?;
         let frame = self.frame();
-        for hit in self.session.mutate()?.take_hits()? {
+        for hit in self.take_hits()? {
             self.pending_hits.push((frame, hit));
         }
         let back: Vec<String> = (0..bytes.len())
-            .map(
-                |i| match self.session.read(cpu, addr.wrapping_add(i as u32)) {
-                    Some(b) => format!("{b:02X}"),
-                    None => "--".to_string(),
-                },
-            )
+            .map(|i| match self.s().read(cpu, addr.wrapping_add(i as u32)) {
+                Some(b) => format!("{b:02X}"),
+                None => "--".to_string(),
+            })
             .collect();
         let differs = bytes
             .iter()
             .enumerate()
-            .any(|(i, b)| self.session.read(cpu, addr.wrapping_add(i as u32)) != Some(*b));
+            .any(|(i, b)| self.s().read(cpu, addr.wrapping_add(i as u32)) != Some(*b));
         let mut s = format!(
             "wrote {} byte(s) at ${addr:06X} on cpu {cpu}\nread back: {}",
             bytes.len(),
@@ -2517,7 +2544,8 @@ impl Engine {
         };
         self.next_watch += 1;
         {
-            let mut m = self.session.mutate()?;
+            let mut s = self.s();
+            let mut m = s.mutate()?;
             for i in 0..len {
                 for &k in kind.kinds() {
                     m.watch_cpu(cpu, addr.wrapping_add(i), k, cond)?;
@@ -2640,8 +2668,8 @@ impl Engine {
 
     /// `screenshot`: the current frame as PNG image content.
     pub fn screenshot(&mut self) -> ToolResult {
-        let png = self.session.mutate()?.screenshot_png()?;
-        let (w, h) = self.session.display_size();
+        let png = self.s().mutate()?.screenshot_png()?;
+        let (w, h) = self.s().display_size();
         let mut s = format!("frame {} ({w}x{h} native)", self.frame());
         if let Some(note) = self.mid_note() {
             // A board that draws row by row as the beam reaches it gives a
@@ -2667,7 +2695,9 @@ impl Engine {
         let machine = self.boot.machine().to_string();
         let mid = self.mid_note();
         let frame = self.frame();
-        let Some(video) = self.session.machine().debug_video() else {
+        // One borrow for the whole call: the board's description lives in it.
+        let sess = self.s();
+        let Some(video) = sess.machine().debug_video() else {
             return Err(format!(
                 "{machine} does not describe its video to debuggers; screenshot shows the picture"
             ));
@@ -2681,10 +2711,10 @@ impl Engine {
 
         if let Some(layers) = layers {
             let names: Vec<&str> = layers.iter().map(String::as_str).collect();
-            let (w, h) = self.session.display_size();
+            let (w, h) = sess.display_size();
             let mut buf = vec![0u8; w as usize * h as usize * 3];
             video.render_layers(&names, &mut buf)?;
-            let png = self.session.encode_png(&buf)?;
+            let png = sess.encode_png(&buf)?;
             let _ = writeln!(
                 s,
                 "layers {} of {} (black where none of them draws), each row with the \
@@ -2753,7 +2783,7 @@ impl Engine {
     /// way back.
     pub fn trace(&mut self, cpu: usize, count: usize, skip: u64) -> ToolResult {
         self.check_cpu(cpu)?;
-        let cpf = self.session.machine().cycles_per_frame();
+        let cpf = self.s().machine().cycles_per_frame();
         if cpf == 0 {
             return Err(format!(
                 "{} reports 0 cycles per frame, so it cannot be stepped by cycle",
@@ -2762,7 +2792,7 @@ impl Engine {
         }
         let start = self.pos();
         let hf = self.hit_frame();
-        for hit in self.session.mutate()?.take_hits()? {
+        for hit in self.take_hits()? {
             self.pending_hits.push((hf, hit));
         }
         let want = count.clamp(1, MAX_TRACE);
@@ -2813,9 +2843,9 @@ impl Engine {
                 seen += 1;
             }
 
-            for hit in self.session.mutate()?.take_hits()? {
+            for hit in self.take_hits()? {
                 if seen >= skip {
-                    let tick = self.session.frame_tick();
+                    let tick = self.s().frame_tick();
                     let _ = writeln!(
                         s,
                         "  ! {}",
@@ -2831,7 +2861,7 @@ impl Engine {
                     }
                 }
             }
-            if self.session.frame_tick() == 0 {
+            if self.s().frame_tick() == 0 {
                 let frame = self.frame();
                 self.sample_pcs(frame);
                 if let Some(report) = self.observe_watchdog(frame) {
@@ -2841,7 +2871,7 @@ impl Engine {
             }
 
             if shown < want && (mask >> cpu) & 1 != 0 {
-                let pc = self.session.pc(cpu).unwrap_or(0);
+                let pc = self.s().pc(cpu).unwrap_or(0);
                 // Disassemble only once the skip is used up: a long skip
                 // would otherwise format thousands of discarded lines.
                 let line = (seen >= skip).then(|| {
@@ -2887,7 +2917,7 @@ impl Engine {
     }
 
     fn servicing_interrupt(&mut self, cpu: usize) -> bool {
-        self.session
+        self.s()
             .machine_mut()
             .debug_bus()
             .and_then(|b| {
@@ -2946,9 +2976,9 @@ impl Engine {
     pub fn backtrace(&mut self, cpu: usize, context: u32) -> ToolResult {
         self.check_cpu(cpu)?;
         let name = self.cpu_name(cpu).to_string();
-        let pc = self.session.pc(cpu).unwrap_or(0);
+        let pc = self.s().pc(cpu).unwrap_or(0);
         let mut regs = Regs::new();
-        if let Some(bus) = self.session.machine_mut().debug_bus()
+        if let Some(bus) = self.s().machine_mut().debug_bus()
             && let Some((_, c)) = bus.cpus().get(cpu)
         {
             for r in c.debug_registers() {
@@ -2975,7 +3005,7 @@ impl Engine {
             }
             let lookup = frames[frames.len() - 1].1;
             let symbols = &self.symbols;
-            let session = &mut self.session;
+            let mut session = self.s();
             let read = |a: u32| -> Option<u32> {
                 (0..4).try_fold(0u32, |v, i| {
                     Some(v << 8 | u32::from(session.read(cpu, a.wrapping_add(i))?))
@@ -3084,7 +3114,7 @@ impl Engine {
             sym.addr, sym.size
         );
         let bytes: Option<Vec<u8>> = (0..sym.size.min(4))
-            .map(|i| self.session.read(cpu, sym.addr.wrapping_add(i)))
+            .map(|i| self.s().read(cpu, sym.addr.wrapping_add(i)))
             .collect();
         match (sym.size, bytes) {
             (1 | 2 | 4, Some(bytes)) => {

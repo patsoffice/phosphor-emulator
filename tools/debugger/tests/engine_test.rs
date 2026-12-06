@@ -885,3 +885,29 @@ fn a_double_fault_stops_as_a_halt() {
     assert!(r.contains("HALT: double fault"), "{r}");
     assert!(r.contains("only a reset recovers"), "{r}");
 }
+
+/// A host holding the shared session sees what the engine does, and a
+/// rebuild replaces the machine inside the same handle rather than leaving
+/// the host with the old one.
+#[test]
+fn a_held_session_follows_the_engine_and_its_rebuilds() {
+    let mut e = bare();
+    let held = e.shared_session();
+    e.run_frames(3, false).unwrap();
+    assert_eq!(held.borrow().frame_count(), 3);
+    e.write_memory(0, RAM, &[0x5A]).unwrap();
+    assert_eq!(held.borrow_mut().read(0, RAM), Some(0x5A));
+
+    // Past frame 3, where the poke was logged.
+    e.run_to_frame(4).unwrap();
+    assert_eq!(
+        held.borrow().frame_count(),
+        4,
+        "the rebuilt machine, frame 4"
+    );
+    assert_eq!(
+        held.borrow_mut().read(0, RAM),
+        Some(0x5A),
+        "the poke replayed into it"
+    );
+}
