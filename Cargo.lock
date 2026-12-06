@@ -1295,6 +1295,7 @@ dependencies = [
  "libc",
  "log",
  "phosphor-core",
+ "phosphor-debugger",
  "phosphor-harness",
  "phosphor-machines",
  "phosphor-script",

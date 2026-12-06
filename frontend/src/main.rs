@@ -6,6 +6,7 @@ mod audio;
 mod config;
 mod console_ui;
 mod crt_gl;
+mod debug_attach;
 mod debug_ui;
 mod egui_sdl3;
 mod emulator;
@@ -109,6 +110,22 @@ struct Cli {
     /// a file rather than watching it.
     #[arg(long, value_name = "PATH")]
     movie: Option<std::path::PathBuf>,
+
+    /// Serve debugger tool calls on a local Unix-domain socket at PATH, so
+    /// an agent can drive and inspect this window's machine through
+    /// `phosphor-mcp --attach PATH` while you watch.
+    ///
+    /// Every frame then runs through the debugger engine and everything you
+    /// do to the machine is logged into its history, from power-on, so the
+    /// agent's `run_to_frame` stays exact. The debugger's instruction and
+    /// cycle steps are off while it is on; pause and frame advance work.
+    #[arg(long, value_name = "PATH")]
+    debug_socket: Option<std::path::PathBuf>,
+
+    /// An ELF file for the debug socket's symbols and source lines
+    /// (repeatable), as `open {elf}` takes them headless.
+    #[arg(long, value_name = "PATH", requires = "debug_socket")]
+    debug_elf: Vec<std::path::PathBuf>,
 
     /// Open the interactive GFX viewer (charset/sprite ROM sheets) instead of
     /// running the machine. Cycle regions with ←/→, zoom with +/-, 0 to fit.
@@ -450,6 +467,12 @@ fn main() {
         eprintln!("--record needs live input; it cannot be combined with --headless");
         std::process::exit(2);
     }
+    // The socket is served from the window's loop; headless, phosphor-mcp
+    // drives a machine of its own and needs no frontend.
+    if cli.headless && cli.debug_socket.is_some() {
+        eprintln!("--debug-socket needs the window; headless, run phosphor-mcp instead");
+        std::process::exit(2);
+    }
 
     if cli.headless {
         headless::run(
@@ -481,14 +504,27 @@ fn main() {
         cli.record_wav.as_deref(),
         cli.movie.as_deref(),
         cli.record.as_deref(),
-        &|| {
-            phosphor_harness::resolve(entry, &rom_path, rom_set_choice.as_deref())
-                .map(|r| r.machine)
-                .unwrap_or_else(|e| {
-                    eprintln!("Could not rebuild {machine_name} from {rom_path}: {e}");
-                    std::process::exit(1);
-                })
+        // Owned and thread-safe, so the debug socket's engine can keep it as
+        // its cold boot.
+        {
+            let (rom_path, rom_set, name) = (
+                rom_path.clone(),
+                rom_set_choice.clone(),
+                machine_name.clone(),
+            );
+            std::sync::Arc::new(move || {
+                phosphor_harness::resolve(entry, &rom_path, rom_set.as_deref())
+                    .map(|r| r.machine)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Could not rebuild {name} from {rom_path}: {e}");
+                        std::process::exit(1);
+                    })
+            })
         },
+        cli.debug_socket.map(|socket| debug_attach::DebugOptions {
+            socket,
+            elfs: cli.debug_elf.clone(),
+        }),
         &mut state,
     );
 

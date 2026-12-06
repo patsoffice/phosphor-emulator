@@ -3,7 +3,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use phosphor_core::core::machine::{FrontendMachine, InputKind, Orientation};
+use phosphor_core::core::machine::{FrontendMachine, InputConfigurable, InputKind, Orientation};
 use phosphor_script::{DebugSession, Machine};
 use sdl3::event::{Event, WindowEvent};
 use sdl3::keyboard::{Mod, Scancode};
@@ -289,8 +289,11 @@ pub fn run(
     // `rebuild_machine` builds a machine from ROM exactly as the harness does.
     // Arming a movie recording needs one: `reset()` is a reset button, not a
     // power cycle, so recording on a reset live machine starts somewhere replay
-    // cannot reconstruct.
-    rebuild_machine: &dyn Fn() -> Box<dyn FrontendMachine>,
+    // cannot reconstruct. Shared, because the debug socket's engine keeps it
+    // as its cold boot.
+    rebuild_machine: crate::debug_attach::BaseBuild,
+    // `--debug-socket PATH` and its ELF files.
+    debug: Option<crate::debug_attach::DebugOptions>,
     state: &mut crate::state::State,
 ) -> Box<dyn FrontendMachine> {
     let sdl_video = sdl_context.video().expect("Failed to init SDL video");
@@ -553,6 +556,36 @@ pub fn run(
     // a clone of the same `Rc` and evaluates scripts after the frame.
     let session: Machine = Rc::new(RefCell::new(DebugSession::from_machine(machine)));
 
+    // The debug socket attaches before the first frame, so the engine's
+    // history covers the session from power-on. A socket that was asked for
+    // and cannot be served is fatal: the agent waiting on it would otherwise
+    // see nothing and the window would not say why.
+    let mut debug_attach = debug.map(|o| {
+        match crate::debug_attach::DebugAttach::start(
+            &o.socket,
+            o.elfs,
+            Rc::clone(&session),
+            rebuild_machine.clone(),
+            machine_name,
+        ) {
+            Ok(mut a) => {
+                log::info!(
+                    "Debug socket at {}: attach with phosphor-mcp --attach {}",
+                    a.path().display(),
+                    a.path().display()
+                );
+                if movie_path.is_some() {
+                    a.note_unreplayable("a movie replays its own input");
+                }
+                a
+            }
+            Err(e) => {
+                eprintln!("--debug-socket: {e}");
+                std::process::exit(1);
+            }
+        }
+    });
+
     // Console engine: reuse the script crate's engine builder, but route its
     // print/debug output into the console scrollback instead of stdout.
     let console_output: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -649,6 +682,9 @@ pub fn run(
             let mut fresh = rebuild_machine();
             crate::movie::MovieCapture::adopt_conditions(&mut *fresh, nvram.as_deref(), &dip);
             *session.borrow_mut() = DebugSession::from_machine(fresh);
+            if let Some(a) = debug_attach.as_mut() {
+                a.rebuilt(nvram, dip);
+            }
             debug_state.frame_count = 0;
             // A rebuild replaces the machine without its watchpoints or
             // trace settings; the UI still lists them, so re-apply both.
@@ -672,8 +708,12 @@ pub fn run(
             // the recording's starting state is identical by construction rather
             // than by hoping reset() is thorough.
             let mut fresh = rebuild_machine();
+            let conditions = debug_attach.is_some().then(|| (nvram.clone(), dip.clone()));
             movie_capture.arm_fresh(&mut *fresh, nvram, dip);
             *session.borrow_mut() = DebugSession::from_machine(fresh);
+            if let (Some(a), Some((nvram, dip))) = (debug_attach.as_mut(), conditions) {
+                a.rebuilt(nvram, dip);
+            }
             debug_state.frame_count = 0;
             // Same re-apply as the hard-reset rebuild above: a fresh machine
             // carries neither watchpoints nor trace settings.
@@ -692,7 +732,9 @@ pub fn run(
         );
 
         let mut sess = session.borrow_mut();
-        let machine: &mut dyn FrontendMachine = sess.machine_mut();
+        // Reassigned after a frame the debug socket's engine runs, which needs
+        // the session free.
+        let mut machine: &mut dyn FrontendMachine = sess.machine_mut();
 
         // Movie-mode transitions, observed every iteration before any work
         // runs. Entering a take suspends watchpoints with a notice; the
@@ -1218,7 +1260,12 @@ pub fn run(
                     // Ungrabbing stops mouse events reaching the game, so a
                     // button held at that moment would never see its release.
                     if !mouse_grabbed && !replaying {
-                        movie_capture.release_all_inputs(machine);
+                        with_input_tees(
+                            machine,
+                            &mut movie_capture,
+                            debug_attach.as_mut().map(|a| a.observed()),
+                            |m| m.release_all_inputs(),
+                        );
                     }
                 }
 
@@ -1278,7 +1325,12 @@ pub fn run(
                     // holding. Clear everything, then re-assert from the pads
                     // that are still connected.
                     if !replaying {
-                        movie_capture.release_all_inputs(machine);
+                        with_input_tees(
+                            machine,
+                            &mut movie_capture,
+                            debug_attach.as_mut().map(|a| a.observed()),
+                            |m| m.release_all_inputs(),
+                        );
                         needs_resync = true;
                     }
                 }
@@ -1290,7 +1342,12 @@ pub fn run(
                     ..
                 } => {
                     if !replaying {
-                        movie_capture.release_all_inputs(machine);
+                        with_input_tees(
+                            machine,
+                            &mut movie_capture,
+                            debug_attach.as_mut().map(|a| a.observed()),
+                            |m| m.release_all_inputs(),
+                        );
                     }
                 }
 
@@ -1317,15 +1374,12 @@ pub fn run(
                     // captures every call on the way past. `dispatch` itself is
                     // unchanged and unaware — which is what stops a future input
                     // path from being recorded incompletely.
-                    match movie_capture.recorder_mut() {
-                        Some(sink) => {
-                            let mut tee = crate::movie::Recording::new(machine, sink);
-                            input::dispatch(&other, bindings, &mut tee, ctx, &mut dispatch_state);
-                        }
-                        None => {
-                            input::dispatch(&other, bindings, machine, ctx, &mut dispatch_state);
-                        }
-                    }
+                    with_input_tees(
+                        machine,
+                        &mut movie_capture,
+                        debug_attach.as_mut().map(|a| a.observed()),
+                        |m| input::dispatch(&other, bindings, m, ctx, &mut dispatch_state),
+                    );
                 }
             }
         }
@@ -1375,7 +1429,7 @@ pub fn run(
                 movies: &mut movie_capture,
                 overlay: screen_overlay.as_ref(),
                 notices: &mut notices,
-                debug_socket: false,
+                debug_socket: debug_attach.is_some(),
             };
             // Only `replaying` crosses the drain: the recording half is
             // re-derived per command, so a stop in the batch unfreezes
@@ -1388,6 +1442,10 @@ pub fn run(
                     r.reason
                 );
                 drain_ctx.notices.error(&r.reason);
+            }
+            if let Some(a) = debug_attach.as_mut() {
+                let m = &*drain_ctx.machine;
+                a.note_applied(&cmd_effects.applied, |bank| m.dip_bank_value(bank));
             }
             if cmd_effects.resync_input {
                 // reset() and load_state() clear or replace the machine's
@@ -1415,13 +1473,12 @@ pub fn run(
                 keyboard: event_pump.keyboard_state(),
                 controllers: &controllers,
             };
-            match movie_capture.recorder_mut() {
-                Some(sink) => {
-                    let mut tee = crate::movie::Recording::new(machine, sink);
-                    input::resync(bindings, &mut tee, &devices);
-                }
-                None => input::resync(bindings, machine, &devices),
-            }
+            with_input_tees(
+                machine,
+                &mut movie_capture,
+                debug_attach.as_mut().map(|a| a.observed()),
+                |m| input::resync(bindings, m, &devices),
+            );
         }
 
         let t1 = Instant::now();
@@ -1435,8 +1492,25 @@ pub fn run(
 
         // Execute based on debug state. During a take the frame goes through
         // `run_frame()` inside `execute_frame`, never through `debug_tick()`.
-        let frame_executed =
-            debug_ui::execute_frame(machine, &mut debug_state, take_mode != MovieMode::Live);
+        // With the debug socket on, the frame runs through its engine, whose
+        // timeline is the session's frame count: only the pause and the frame
+        // step govern, and the session is released for the engine and taken
+        // back for the rest of the iteration.
+        let frame_executed = match debug_attach.as_mut() {
+            None => {
+                debug_ui::execute_frame(machine, &mut debug_state, take_mode != MovieMode::Live)
+            }
+            Some(a) => {
+                let run = crate::debug_attach::take_frame(&mut debug_state);
+                if run {
+                    drop(sess);
+                    a.frame();
+                    sess = session.borrow_mut();
+                    machine = sess.machine_mut();
+                }
+                run
+            }
+        };
         // Only whole frames advance a movie. Under the debugger `execute_frame`
         // may step a handful of cycles instead, and counting those would slide
         // every later record one frame early.
@@ -1893,6 +1967,41 @@ pub fn run(
                 Err(err) => console_state.push_output(&format!("error: {err}")),
             }
         }
+
+        // One debug socket call per iteration, at the console's point, where
+        // nothing holds the machine. While it runs, the window belongs to the
+        // engine's frame hook, which presents every frame of the call; it
+        // moves in for the call and back out after.
+        if let Some(a) = debug_attach.as_mut()
+            && let Some(call) = a.take_call()
+        {
+            let presenter = Rc::new(RefCell::new(AgentPresenter {
+                video,
+                framebuffer,
+                vector_renderer,
+                event_pump,
+                view_aspect,
+                quit: false,
+            }));
+            let hook = {
+                let p = Rc::clone(&presenter);
+                let cancel = a.cancel_flag();
+                Box::new(move |s: &DebugSession| p.borrow_mut().present(s.machine(), &cancel))
+            };
+            let tool = a.run_call(call, hook);
+            let p = Rc::try_unwrap(presenter)
+                .ok()
+                .expect("the frame hook is dropped when the call ends")
+                .into_inner();
+            (video, framebuffer, vector_renderer, event_pump) =
+                (p.video, p.framebuffer, p.vector_renderer, p.event_pump);
+            log::debug!("debug socket: served {tool}");
+            // Input that arrived during the call was dropped with its events.
+            pending_resync = true;
+            if p.quit {
+                break 'main;
+            }
+        }
     }
 
     // A session quit while recording still gets its movie: the in-memory records
@@ -1980,6 +2089,75 @@ fn draw_game_panel(ui: &mut egui::Ui, tex_id: egui::TextureId, aspect: f32) {
 /// Clockwise screen rotation in degrees for the pure `ROT*` orientations, used
 /// to drive the vector shader's rotation uniform. Non-rotation flag combinations
 /// (bare mirrors) fall back to `0` — the vector path only rotates.
+/// Run `f` with the machine's input reached through every tee that must see
+/// it: the movie recorder while a take records, and the debug socket's log
+/// while it is on. `dispatch` and `resync` stay unaware of both.
+fn with_input_tees<R>(
+    machine: &mut dyn FrontendMachine,
+    movies: &mut crate::movie::MovieCapture,
+    log: Option<&mut Vec<phosphor_debugger::HostEvent>>,
+    f: impl FnOnce(&mut dyn InputConfigurable) -> R,
+) -> R {
+    match (movies.recorder_mut(), log) {
+        (Some(sink), Some(log)) => {
+            let mut rec = crate::movie::Recording::new(machine, sink);
+            f(&mut crate::debug_attach::HostLog::new(&mut rec, log))
+        }
+        (Some(sink), None) => f(&mut crate::movie::Recording::new(machine, sink)),
+        (None, Some(log)) => f(&mut crate::debug_attach::HostLog::new(machine, log)),
+        (None, None) => f(machine),
+    }
+}
+
+/// The window while a debug socket call runs: the engine's frame hook
+/// presents each frame of the call with an AGENT mark, and quitting the
+/// window cancels the call and ends the session.
+struct AgentPresenter {
+    video: Video,
+    framebuffer: Vec<u8>,
+    vector_renderer: Option<crate::vector_gl::VectorRenderer>,
+    event_pump: sdl3::EventPump,
+    view_aspect: f32,
+    quit: bool,
+}
+
+impl AgentPresenter {
+    fn present(&mut self, machine: &dyn FrontendMachine, cancel: &std::sync::atomic::AtomicBool) {
+        // Keep the window responsive. Other input is dropped: the agent is
+        // driving, and the loop resyncs held keys after the call.
+        for event in self.event_pump.poll_iter() {
+            if matches!(event, Event::Quit { .. }) {
+                self.quit = true;
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mark =
+            |ui: &mut egui::Ui| crate::overlay::draw_overlay(ui.ctx(), Some("AGENT"), None, false);
+        match (self.vector_renderer.as_mut(), machine.vector_display_list()) {
+            (Some(renderer), Some(lines)) => {
+                let ds = machine
+                    .vector_field_size()
+                    .unwrap_or_else(|| machine.display_size());
+                let rot = orientation_degrees(machine.orientation());
+                self.video.present_vectors_with_overlay(
+                    renderer,
+                    lines,
+                    ds,
+                    self.view_aspect,
+                    rot,
+                    mark,
+                );
+            }
+            _ => {
+                machine.render_frame(&mut self.framebuffer);
+                self.video
+                    .update_game_texture(&self.framebuffer, machine.orientation());
+                self.video.present_game_only(self.view_aspect, mark);
+            }
+        }
+    }
+}
+
 fn orientation_degrees(o: Orientation) -> i32 {
     match (o.swap_xy(), o.flip_x(), o.flip_y()) {
         (true, true, false) => 90,
