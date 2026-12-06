@@ -1650,7 +1650,7 @@ fn render_text(record: &Record, frame: u64) -> String {
 }
 
 /// JSON-escape a string for embedding in a jsonl line.
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -1667,7 +1667,7 @@ fn json_str(s: &str) -> String {
 }
 
 /// `Some(hex)` → `"XXXX"`, `None` → `null`.
-fn json_hex(v: Option<u32>) -> String {
+pub(crate) fn json_hex(v: Option<u32>) -> String {
     match v {
         Some(v) => format!("\"{v:X}\""),
         None => "null".to_string(),

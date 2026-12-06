@@ -266,6 +266,74 @@ bug that motivated it):
 Because `disasm` shares the exact disassemblers used by the debug UI, what you
 read here is what the emulator decodes at runtime.
 
+## Slapstic trace: `slapstic-trace`
+
+Boot Marble headlessly, arm the Slapstic FSM tap for a frame window, and
+emit one JSON object per line: every access that moved the FSM, plus every
+banked-window read with the bank it saw. The run then replays the log
+against the flat 32 KB slapstic image in-process, so a window whose reads
+do not all resolve fails the command instead of writing a trace that names
+nothing.
+
+```sh
+disasm slapstic-trace --machine marblemadness --frames 60 ~/ws/mame-runtime/roms --out marble-slap.jsonl
+```
+
+One object per line (no trailing blank line):
+
+```text
+{"cycle":3303408,"pc":"2FFBE","addr":"80000","bank_before":3,"bank_after":3,"state_before":"idle","state_after":"active"}
+```
+
+- **cycle** — board clock of the access, bare number. Cycles order the log;
+  two events can share one (the read that armed the chip and the read that
+  saw the armed state).
+- **pc** — latched 68010 PC, quoted uppercase hex, or `null` before the
+  first instruction boundary. It is the instruction executing while the
+  access happened, which is exactly the point for prefetch arming: the
+  program counter stays behind while the prefetcher ranges ahead.
+- **addr** — full bus address the chip decoded, quoted hex.
+- **bank_before / bank_after** — the window's bank on either side, bare.
+- **state_before / state_after** — the FSM state on either side, from
+  `idle`, `active`, `alt-valid`, `alt-select`, `alt-commit`, `bit-load`,
+  `bit-set-odd`, `bit-set-even`.
+
+An event whose banks *and* states match is a windowed read: before and
+after are the same because a read never moves the machine. Anything else
+is a transition. Replay walks the log in order, requires each event to
+continue the bank and state the previous one left, and resolves every
+read to `bank * 0x2000 + (addr & 0x1FFE)` inside the flat image — a gap
+or an out-of-range read fails the run with the event index.
+
+Worked example: reset to the first bank switch on the Marble set. The
+first three lines of a 60-frame trace are the whole story:
+
+```text
+{"cycle":3303408,"pc":"2FFBE","addr":"80000","bank_before":3,"bank_after":3,"state_before":"idle","state_after":"active"}
+{"cycle":3303408,"pc":"2FFBE","addr":"80000","bank_before":3,"bank_after":3,"state_before":"active","state_after":"active"}
+{"cycle":3303464,"pc":"2FFD0","addr":"80080","bank_before":3,"bank_after":0,"state_before":"active","state_after":"idle"}
+```
+
+While executing at `$2FFBE`, a read of the window base (`$80000`, the
+re-arm address) arms the chip from `idle` — bank unchanged at the boot
+bank 3, which the second line confirms the next read sees. One access
+later, at `$80080` (pc `$2FFD0`), a direct bank select flips the window
+to bank 0 and the machine drops back to `idle`. The full 60-frame window
+records 32352 events (32344 windowed reads), visits all four banks, and
+replays with no unmapped gaps:
+
+```text
+slapstic-trace: 32352 event(s), 32344 windowed read(s), banks [3, 0, 1, 2] over frames 0..60 -> marble-slap.jsonl
+replay: every read resolved; first switch at cycle 3303464 (bank 3->0 via active->idle)
+```
+
+Two lifecycle notes. The tap arms per window (`--from-frame` seeks with
+it off) and a machine reset disarms it: a reset puts the chip back on its
+start bank, so events buffered across one would replay against a bank the
+machine no longer holds. And the log is only as complete as the window is
+quiet: coin-ups and input change which sequences the game drives, so a
+reference trace names its inputs (this one uses none — a bare boot).
+
 ## Adding a machine to `machine` mode
 
 `machine` mode is backed by the disasm registry in

@@ -94,7 +94,7 @@ use phosphor_core::core::{
 };
 use phosphor_core::cpu::m68000::{M68kVariant, M68000};
 use phosphor_core::device::Device;
-use phosphor_core::device::slapstic::Slapstic;
+use phosphor_core::device::slapstic::{Slapstic, SlapsticEvent};
 use phosphor_core::gfx::decode::{GfxCache, GfxLayout, decode_gfx};
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
 
@@ -576,6 +576,14 @@ pub struct AtariSystem1Board {
     /// The 32 KB (4 × 8 KB bank) slapstic ROM the window selects between.
     #[save_skip]
     pub(crate) slapstic_rom: Vec<u8>,
+    /// Slapstic FSM trace tap: while armed, every access that moves the FSM
+    /// and every banked-window read appends a [`SlapsticEvent`]. The driver
+    /// drains the buffer once a frame, so it never grows past one frame's
+    /// events. Diagnostic session state, never saved: a reset disarms it.
+    #[save_skip]
+    slapstic_trace_armed: bool,
+    #[save_skip]
+    slapstic_trace: Vec<SlapsticEvent>,
 
     /// EEPROM 2804 (512 bytes, low byte at F00000-F003FF), gated by `eeprom_unlocked`.
     #[save(id = 3)]
@@ -703,6 +711,91 @@ pub struct AtariSystem1Board {
     pub(crate) framebuffer: Vec<u8>,
 }
 
+/// What one banked-window read saw, resolved by
+/// [`AtariSystem1Board::replay_slapstic_log`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlapsticReadSource {
+    /// Board cycle of the read.
+    pub cycle: u64,
+    /// Latched instruction PC, if known.
+    pub pc: Option<u32>,
+    /// Bus address the CPU drove.
+    pub addr: u32,
+    /// Bank the window presented for the read.
+    pub bank: u8,
+    /// Byte offset into the flat slapstic image the read decoded to.
+    pub offset: usize,
+}
+
+/// A trace log that does not replay: the first event that breaks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlapsticReplayError {
+    /// An event's `bank_before` is not the bank the previous event left.
+    BankDiscontinuity {
+        /// Index into the log of the offending event.
+        index: usize,
+        /// Bank the log had established.
+        expected: u8,
+        /// Bank the event claims came before it.
+        seen: u8,
+    },
+    /// An event's `state_before` is not the state the previous event left.
+    /// A dropped transition is the usual cause: every access that moves the
+    /// machine is recorded, so a gap here means the tap lost one.
+    StateDiscontinuity {
+        /// Index into the log of the offending event.
+        index: usize,
+        /// State the log had established.
+        expected: &'static str,
+        /// State the event claims came before it.
+        seen: &'static str,
+    },
+    /// A windowed read decodes outside the flat slapstic image.
+    ReadOutOfRange {
+        /// Index into the log of the offending read.
+        index: usize,
+        /// Bank the window presented for the read.
+        bank: u8,
+        /// Bus address the CPU drove.
+        addr: u32,
+    },
+}
+
+impl std::fmt::Display for SlapsticReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SlapsticReplayError::BankDiscontinuity {
+                index,
+                expected,
+                seen,
+            } => {
+                write!(
+                    f,
+                    "event {index} starts on bank {seen} but the log left bank {expected}"
+                )
+            }
+            SlapsticReplayError::StateDiscontinuity {
+                index,
+                expected,
+                seen,
+            } => {
+                write!(
+                    f,
+                    "event {index} starts in state '{seen}' but the log left state '{expected}'"
+                )
+            }
+            SlapsticReplayError::ReadOutOfRange { index, bank, addr } => {
+                write!(
+                    f,
+                    "event {index} reads bank {bank} at {addr:#08X}, outside the flat image"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SlapsticReplayError {}
+
 impl AtariSystem1Board {
     fn build_map() -> AddressSpace32 {
         let mut map = AddressSpace32::new();
@@ -775,6 +868,8 @@ impl AtariSystem1Board {
             map: Self::build_map(),
             slapstic: Slapstic::for_chip(slapstic_chip),
             slapstic_rom: vec![0; 0x8000],
+            slapstic_trace_armed: false,
+            slapstic_trace: Vec::new(),
             eeprom: [0xFF; 512], // 2804 reads 0xFF erased; game checksums + reinits
             eeprom_unlocked: false,
             eeprom_writes: 0,
@@ -978,10 +1073,26 @@ impl AtariSystem1Board {
     /// depends on: the game arms it by prefetching at a magic address. The
     /// window is mirrored ×4, so the bank offset is just the low 13 bits of the
     /// address.
-    fn slapstic_read(&self, addr: u32) -> u16 {
+    fn slapstic_read(&mut self, addr: u32) -> u16 {
         let bank = self.slapstic.current_bank() as usize;
         let base = bank * 0x2000 + (addr as usize & 0x1FFE);
-        u16::from_be_bytes([self.slapstic_rom[base], self.slapstic_rom[base + 1]])
+        let word = u16::from_be_bytes([self.slapstic_rom[base], self.slapstic_rom[base + 1]]);
+        // The read itself never moves the FSM (any transition it armed fired
+        // in `bus_observe_cycle` first), so before and after match: what the
+        // replay needs is exactly which bank this read saw.
+        if self.slapstic_trace_armed {
+            let state = self.slapstic.state_label();
+            self.slapstic_trace.push(SlapsticEvent {
+                cycle: self.clock,
+                pc: self.map.latched_pc(),
+                addr,
+                bank_before: bank as u8,
+                bank_after: bank as u8,
+                state_before: state,
+                state_after: state,
+            });
+        }
+        word
     }
 
     /// Set the analog-joystick interrupt (IRQ2) line. Driven by the game wrapper
@@ -1363,8 +1474,10 @@ impl AtariSystem1Board {
     /// Per-cycle board work that runs before the CPU, with no frame-position
     /// test in it.
     fn begin_cycle_inner(&mut self, cpu: &M68000) {
-        // Latch watchpoint attribution context before CPU execution.
-        if self.map.debug_active() {
+        // Latch watchpoint attribution context before CPU execution. The
+        // slapstic tap reads the same latch, so it is kept fresh while
+        // either consumer is armed.
+        if self.map.debug_active() || self.slapstic_trace_armed {
             let pc = cpu.at_instruction_boundary().then_some(cpu.pc());
             self.map.latch_access_context(self.clock, pc);
         }
@@ -1441,6 +1554,84 @@ impl AtariSystem1Board {
         self.watchdog.kick();
         // The framebuffer is not cleared: the next frame's rows overwrite every
         // one of them as the beam reaches them.
+        // A reset is a session boundary for the slapstic tap: the chip is
+        // back on its start bank, so any buffered events would replay
+        // against a bank the machine no longer holds.
+        self.slapstic_trace_armed = false;
+        self.slapstic_trace.clear();
+    }
+
+    /// Arm the slapstic FSM tap, discarding any events buffered before the
+    /// window. Arm after [`reset`](Self::reset): a reset disarms the tap.
+    pub fn set_slapstic_trace(&mut self, on: bool) {
+        self.slapstic_trace_armed = on;
+        if on {
+            self.slapstic_trace.clear();
+        }
+    }
+
+    /// Drain the events recorded since the tap was armed (or last drained).
+    pub fn take_slapstic_events(&mut self) -> Vec<SlapsticEvent> {
+        std::mem::take(&mut self.slapstic_trace)
+    }
+
+    /// Replay a drained trace log against the loaded flat slapstic image.
+    ///
+    /// Every event must continue the bank and FSM state the previous one
+    /// left, and every windowed read must decode inside the image
+    /// (`bank * 0x2000 + (addr & 0x1FFE)`, the same split
+    /// [`slapstic_read`](Self::slapstic_read) uses). Returns one source per
+    /// windowed read, in log order: replaying answers "which bank was this
+    /// read actually seeing" without re-running the machine.
+    pub fn replay_slapstic_log(
+        &self,
+        events: &[SlapsticEvent],
+    ) -> Result<Vec<SlapsticReadSource>, SlapsticReplayError> {
+        let mut expected_bank = match events.first() {
+            Some(e) => e.bank_before,
+            None => return Ok(Vec::new()),
+        };
+        let mut expected_state = match events.first() {
+            Some(e) => e.state_before,
+            None => return Ok(Vec::new()),
+        };
+        let mut sources = Vec::new();
+        for (index, e) in events.iter().enumerate() {
+            if e.bank_before != expected_bank {
+                return Err(SlapsticReplayError::BankDiscontinuity {
+                    index,
+                    expected: expected_bank,
+                    seen: e.bank_before,
+                });
+            }
+            if e.state_before != expected_state {
+                return Err(SlapsticReplayError::StateDiscontinuity {
+                    index,
+                    expected: expected_state,
+                    seen: e.state_before,
+                });
+            }
+            if e.is_windowed_read() {
+                let offset = e.bank_after as usize * 0x2000 + (e.addr as usize & 0x1FFE);
+                if offset + 1 >= self.slapstic_rom.len() {
+                    return Err(SlapsticReplayError::ReadOutOfRange {
+                        index,
+                        bank: e.bank_after,
+                        addr: e.addr,
+                    });
+                }
+                sources.push(SlapsticReadSource {
+                    cycle: e.cycle,
+                    pc: e.pc,
+                    addr: e.addr,
+                    bank: e.bank_after,
+                    offset,
+                });
+            }
+            expected_bank = e.bank_after;
+            expected_state = e.state_after;
+        }
+        Ok(sources)
     }
 
     // -----------------------------------------------------------------------
@@ -1468,7 +1659,26 @@ impl AtariSystem1Board {
         addr: u32,
         _signals: BusSignals,
     ) {
+        if !self.slapstic_trace_armed {
+            self.slapstic.test(addr);
+            return;
+        }
+        let bank_before = self.slapstic.current_bank();
+        let state_before = self.slapstic.state_label();
         self.slapstic.test(addr);
+        let bank_after = self.slapstic.current_bank();
+        let state_after = self.slapstic.state_label();
+        if bank_before != bank_after || state_before != state_after {
+            self.slapstic_trace.push(SlapsticEvent {
+                cycle: self.clock,
+                pc: self.map.latched_pc(),
+                addr,
+                bank_before,
+                bank_after,
+                state_before,
+                state_after,
+            });
+        }
     }
 
     /// Shared read decode. Game-specific input windows (F20000 trackballs,
@@ -1977,5 +2187,48 @@ mod tests {
         // Flipped cell: the same pen moves to the tile's right edge.
         assert_ne!(px(8, 0), GREEN, "flipped left edge is blank");
         assert_eq!(px(15, 0), GREEN, "flipped pen at right edge");
+    }
+
+    fn ev(
+        cycle: u64,
+        addr: u32,
+        bank_before: u8,
+        bank_after: u8,
+        state_before: &'static str,
+        state_after: &'static str,
+    ) -> SlapsticEvent {
+        SlapsticEvent {
+            cycle,
+            pc: Some(0x1000),
+            addr,
+            bank_before,
+            bank_after,
+            state_before,
+            state_after,
+        }
+    }
+
+    /// A log whose banks chain and whose reads land inside the image
+    /// replays to one source per read, in order.
+    #[test]
+    fn replay_names_each_windowed_read() {
+        let board = AtariSystem1Board::new(103, false);
+        let log = vec![
+            ev(1, 0x080000, 3, 3, "idle", "active"),
+            ev(1, 0x080000, 3, 3, "active", "active"),
+            ev(2, 0x080080, 3, 0, "active", "idle"),
+            ev(2, 0x080080, 0, 0, "idle", "idle"),
+        ];
+        let sources = board.replay_slapstic_log(&log).unwrap();
+        assert_eq!(sources.len(), 2, "two windowed reads, two sources");
+        assert_eq!(
+            sources[0].offset, 0x6000,
+            "a pre-switch read names the boot bank: 3 * 0x2000 + (0x080000 & 0x1FFE)"
+        );
+        assert_eq!(
+            sources[1].offset, 0x80,
+            "a post-switch read names the new bank: 0 * 0x2000 + (0x080080 & 0x1FFE)"
+        );
+        assert_eq!(sources[1].bank, 0);
     }
 }

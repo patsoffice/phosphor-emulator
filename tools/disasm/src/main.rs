@@ -39,6 +39,7 @@ use phosphor_harness::{
 mod audiodiff;
 mod dumpsave;
 mod gfxsheet;
+mod slapstic_trace;
 mod trace;
 use gfxsheet::SheetConfig;
 use trace::TraceFormat;
@@ -300,6 +301,32 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = TraceFormat::Text)]
         format: TraceFormat,
+        /// Output file (default: stdout).
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// ROM set: a `.zip` archive or a directory of loose ROM files.
+        path: String,
+    },
+    /// Boot Marble, trace the Slapstic FSM over a frame window, and emit one
+    /// JSON object per line: every access that moved the FSM plus every
+    /// banked-window read with the bank it saw. The run replays the log
+    /// against the flat slapstic image and fails when a read does not
+    /// resolve. See `docs/disassembler.md` for the format and worked example.
+    SlapsticTrace {
+        /// Machine CLI name. Only Marble's board carries the tap.
+        #[arg(long, default_value = "marblemadness")]
+        machine: String,
+        /// ROM revision to boot: a set name from the machine's declared
+        /// revisions (`disasm machines` lists the sets). Defaults to the first
+        /// declared revision.
+        #[arg(long, value_name = "NAME")]
+        rom_set: Option<String>,
+        /// Frames to run with the tap armed (from reset, after --from-frame).
+        #[arg(long, default_value_t = 600)]
+        frames: usize,
+        /// Seek: run this many frames with the tap off first.
+        #[arg(long, default_value_t = 0)]
+        from_frame: usize,
         /// Output file (default: stdout).
         #[arg(short = 'o', long)]
         out: Option<PathBuf>,
@@ -700,6 +727,21 @@ fn run_command(cmd: Command) -> Result<String, String> {
             format,
             out: out.as_deref(),
             ..trace::TraceOptions::new(&machine, &path)
+        }),
+        Command::SlapsticTrace {
+            machine,
+            rom_set,
+            frames,
+            from_frame,
+            out,
+            path,
+        } => slapstic_trace::run_slapstic_trace(slapstic_trace::SlapsticTraceOptions {
+            machine: &machine,
+            rom_set: rom_set.as_deref(),
+            frames,
+            from_frame,
+            out: out.as_deref(),
+            path: &path,
         }),
         Command::Replay {
             movie,

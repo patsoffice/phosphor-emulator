@@ -30,6 +30,40 @@
 
 use phosphor_macros::Saveable;
 
+/// One observed Slapstic FSM interaction, recorded by the board tap.
+///
+/// A board records one of these per bus access while its slapstic trace is
+/// armed: every access that moves the state machine, plus every read from
+/// the banked window (which reports the bank even when nothing moves).
+/// Anything else is silent, so a windowed run stays small while a replay
+/// over the flat image can still name the source bank of every read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlapsticEvent {
+    /// Board cycle of the access.
+    pub cycle: u64,
+    /// Latched instruction PC (`None` before the first instruction
+    /// boundary; a retained earlier PC mid-instruction, never unknown).
+    pub pc: Option<u32>,
+    /// Bus address of the access that drove the chip.
+    pub addr: u32,
+    /// Bank the window presented before the access.
+    pub bank_before: u8,
+    /// Bank the window presents after the access.
+    pub bank_after: u8,
+    /// FSM state before the access ([`Slapstic::state_label`] spelling).
+    pub state_before: &'static str,
+    /// FSM state after the access.
+    pub state_after: &'static str,
+}
+
+impl SlapsticEvent {
+    /// True for a windowed read: state and bank unchanged, reporting only
+    /// which bank the read saw. Anything else moved the machine.
+    pub fn is_windowed_read(&self) -> bool {
+        self.bank_before == self.bank_after && self.state_before == self.state_after
+    }
+}
+
 /// A resolved address matcher: true when `addr & mask == value`. Unlike the raw
 /// chip constants this works on the **full bus address**, so the secret
 /// patterns are recognized wherever they appear — including outside the
