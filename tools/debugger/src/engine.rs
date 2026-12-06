@@ -775,6 +775,25 @@ pub struct Engine {
 /// A host's per-frame callback, given the session after each frame.
 pub type FrameHook = Box<dyn FnMut(&DebugSession)>;
 
+/// Something a host's player did to the machine, for its history.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostEvent {
+    /// A control, by the machine's own input id.
+    Input(InputEvent),
+    /// Every control released (the window lost focus).
+    ReleaseAll,
+    /// The reset button.
+    Reset,
+    /// A whole DIP bank byte.
+    Dip { bank: usize, value: u8 },
+    /// A memory edit from the host's own debugger.
+    Poke {
+        cpu: usize,
+        addr: u32,
+        bytes: Vec<u8>,
+    },
+}
+
 impl Engine {
     /// Build the machine. `cancel` is the flag a running `run_frames` checks
     /// once per frame.
@@ -1624,25 +1643,47 @@ impl Engine {
         })
     }
 
-    /// Log and apply a player's input. Unlike an agent's input, it drops
+    /// Apply a player's action and log it. Unlike an agent's input, it drops
     /// nothing logged for later: the player pressing a key does not cancel
     /// the release of a press the agent timed.
-    pub fn host_input(&mut self, event: InputEvent) -> Result<(), String> {
-        let rec = match event {
-            InputEvent::Button { id, pressed } => Logged::Button {
+    pub fn host_apply(&mut self, event: HostEvent) -> Result<(), String> {
+        let rec = self.host_record(event)?;
+        self.as_host(|e| {
+            e.apply(&rec)?;
+            e.log_now(rec);
+            Ok(())
+        })
+    }
+
+    /// Log a player's action the host has already applied itself (the
+    /// frontend sends input through its own tees, so a movie take records
+    /// it too).
+    pub fn host_applied(&mut self, event: HostEvent) -> Result<(), String> {
+        let rec = self.host_record(event)?;
+        self.log_now(rec);
+        Ok(())
+    }
+
+    /// A host event as a history record, controls by their stable names.
+    fn host_record(&self, event: HostEvent) -> Result<Logged, String> {
+        Ok(match event {
+            HostEvent::Input(InputEvent::Button { id, pressed }) => Logged::Button {
                 name: self.control_name(id)?,
                 pressed,
             },
-            InputEvent::Relative { id, delta } => Logged::Relative {
+            HostEvent::Input(InputEvent::Relative { id, delta }) => Logged::Relative {
                 name: self.control_name(id)?,
                 delta,
             },
-            InputEvent::Absolute { id, value } => Logged::Absolute {
+            HostEvent::Input(InputEvent::Absolute { id, value }) => Logged::Absolute {
                 name: self.control_name(id)?,
                 value,
             },
-        };
-        self.host_event(rec)
+            HostEvent::ReleaseAll => Logged::ReleaseAll,
+            HostEvent::Reset => Logged::Reset,
+            HostEvent::Dip { bank, value } => Logged::Dip { bank, value },
+            HostEvent::Poke { cpu, addr, bytes } => Logged::Poke { cpu, addr, bytes },
+        })
     }
 
     /// The stable name of the control a host's event addresses.
@@ -1656,40 +1697,11 @@ impl Engine {
             .ok_or_else(|| format!("input {id:?} is not one of this machine's controls"))
     }
 
-    /// Log and apply the release of every control (the window lost focus).
-    pub fn host_release_all(&mut self) -> Result<(), String> {
-        self.host_event(Logged::ReleaseAll)
-    }
-
-    /// Log and apply the reset button.
-    pub fn host_reset(&mut self) -> Result<(), String> {
-        self.host_event(Logged::Reset)
-    }
-
-    /// Log and apply a whole DIP bank byte.
-    pub fn host_dip(&mut self, bank: usize, value: u8) -> Result<(), String> {
-        self.host_event(Logged::Dip { bank, value })
-    }
-
-    /// Log and apply a memory edit from the host's own debugger.
-    pub fn host_poke(&mut self, cpu: usize, addr: u32, bytes: &[u8]) -> Result<(), String> {
-        self.host_event(Logged::Poke {
-            cpu,
-            addr,
-            bytes: bytes.to_vec(),
-        })
-    }
-
-    /// Apply `rec` now and log it at the current place, keeping what is
-    /// logged for later.
-    fn host_event(&mut self, rec: Logged) -> Result<(), String> {
-        self.as_host(|e| {
-            e.apply(&rec)?;
-            let now = e.pos();
-            e.log.insert(e.cursor, (now, rec));
-            e.cursor += 1;
-            Ok(())
-        })
+    /// Log `rec` at the current place, keeping what is logged for later.
+    fn log_now(&mut self, rec: Logged) {
+        let now = self.pos();
+        self.log.insert(self.cursor, (now, rec));
+        self.cursor += 1;
     }
 
     /// The host replaced the machine with a fresh build (a hard reset, a movie

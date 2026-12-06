@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use phosphor_core::core::machine::{InputEvent, InputId};
-use phosphor_debugger::{Boot, Engine, HostBuild, Out};
+use phosphor_debugger::{Boot, Engine, HostBuild, HostEvent, Out};
 use phosphor_machines::registry;
 use phosphor_script::DebugSession;
 
@@ -113,10 +113,10 @@ fn host_frames_count_on_the_timeline_and_deliver_what_the_agent_timed() {
     // The player pressing another control drops nothing the agent timed.
     text(e.input("coin", true, Some(5)));
     let start = control(&session, "p1_start");
-    e.host_input(InputEvent::Button {
+    e.host_apply(HostEvent::Input(InputEvent::Button {
         id: start,
         pressed: true,
-    })
+    }))
     .unwrap();
     let h = text(e.history(false));
     assert!(h.contains("p1_start press"), "{h}");
@@ -133,18 +133,29 @@ fn the_players_actions_replay_exactly() {
     for f in 0..12 {
         match f {
             2 => e
-                .host_input(InputEvent::Button {
+                .host_apply(HostEvent::Input(InputEvent::Button {
                     id: start,
                     pressed: true,
-                })
+                }))
                 .unwrap(),
             3 => e
-                .host_input(InputEvent::Relative { id: x, delta: 6.0 })
+                .host_apply(HostEvent::Input(InputEvent::Relative { id: x, delta: 6.0 }))
                 .unwrap(),
-            4 => e.host_release_all().unwrap(),
-            5 => e.host_poke(0, RAM, &[0x12, 0x34]).unwrap(),
-            6 => e.host_dip(0, 0x5A).unwrap(),
-            7 => e.host_reset().unwrap(),
+            4 => e.host_apply(HostEvent::ReleaseAll).unwrap(),
+            5 => e
+                .host_apply(HostEvent::Poke {
+                    cpu: 0,
+                    addr: RAM,
+                    bytes: [0x12, 0x34].to_vec(),
+                })
+                .unwrap(),
+            6 => e
+                .host_apply(HostEvent::Dip {
+                    bank: 0,
+                    value: 0x5A,
+                })
+                .unwrap(),
+            7 => e.host_apply(HostEvent::Reset).unwrap(),
             _ => {}
         }
         e.host_frame().unwrap();
@@ -182,11 +193,11 @@ fn hits_and_watchdog_fires_in_host_frames_reach_the_agents_next_report() {
     // A loop at $100 storing D0 to the watched word: the blank ROM's zeros
     // decode as ORI and slide the CPU into it. (A debugger poke itself
     // raises no hit; the CPU's stores do.)
-    e.host_poke(
-        0,
-        0x100,
-        &[0x33, 0xC0, 0x00, 0x40, 0x00, 0x00, 0x52, 0x40, 0x60, 0xF6],
-    )
+    e.host_apply(HostEvent::Poke {
+        cpu: 0,
+        addr: 0x100,
+        bytes: [0x33, 0xC0, 0x00, 0x40, 0x00, 0x00, 0x52, 0x40, 0x60, 0xF6].to_vec(),
+    })
     .unwrap();
     // Bare Skyhook never kicks its watchdog, which fires every eight frames.
     for _ in 0..9 {
@@ -236,10 +247,10 @@ fn the_movie_lock_refuses_the_agent_but_not_the_player() {
     let (mut e, session, _) = attached();
     session.borrow_mut().set_locked(true);
     let start = control(&session, "p1_start");
-    e.host_input(InputEvent::Button {
+    e.host_apply(HostEvent::Input(InputEvent::Button {
         id: start,
         pressed: true,
-    })
+    }))
     .unwrap();
     e.host_frame().unwrap();
     assert!(session.borrow().is_locked(), "the lock is put back");
@@ -276,4 +287,33 @@ fn the_frame_hook_sees_the_agents_frames() {
     e.set_frame_hook(None);
     text(e.run_frames(1, false));
     assert_eq!(seen.borrow().len(), 5);
+}
+
+/// An action the host applied itself is only logged, and still replays.
+#[test]
+fn an_action_the_host_applied_is_logged_and_replays() {
+    let (mut e, session, _) = attached();
+    e.host_frame().unwrap();
+    // The host pokes through its own path, then tells the engine.
+    session
+        .borrow_mut()
+        .mutate()
+        .unwrap()
+        .poke(0, RAM, 0x42)
+        .unwrap();
+    e.host_applied(HostEvent::Poke {
+        cpu: 0,
+        addr: RAM,
+        bytes: vec![0x42],
+    })
+    .unwrap();
+    assert_eq!(
+        session.borrow_mut().read(0, RAM),
+        Some(0x42),
+        "applied once, not twice over"
+    );
+    e.host_frame().unwrap();
+    let straight = e.session().save_state().unwrap();
+    text(e.run_to_frame(2));
+    assert!(e.session().save_state().unwrap() == straight);
 }
