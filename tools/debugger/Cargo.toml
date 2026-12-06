@@ -17,6 +17,8 @@ serde = { version = "1", features = ["derive"] }
 # The `history` export and `replay` import.
 serde_json = "1"
 schemars = "1"
+# PNG results on the debug socket.
+base64 = "0.22"
 log.workspace = true
 object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
 # Pins a flat image's bytes for replay. Same version as the harness's, so

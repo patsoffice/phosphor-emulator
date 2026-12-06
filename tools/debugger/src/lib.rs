@@ -15,10 +15,13 @@
 //!   files, for source lines, `file:line` breakpoints and `where`.
 //! - [`tools`]: every tool by name, its argument type, and [`tools::dispatch`],
 //!   which runs a call that arrives as a name and JSON arguments.
+//! - [`remote`]: the debug socket that carries those calls between
+//!   processes (the frontend and `phosphor-mcp --attach`).
 
 pub mod args;
 pub mod engine;
 pub mod lines;
+pub mod remote;
 pub mod symbols;
 pub mod tools;
 

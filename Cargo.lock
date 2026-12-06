@@ -1257,6 +1257,7 @@ dependencies = [
 name = "phosphor-debugger"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gimli",
  "log",
  "object",
