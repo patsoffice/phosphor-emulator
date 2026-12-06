@@ -9,6 +9,9 @@
 //! phosphor-mcp --machine skyhook --rom /abs/build/skyhook.zip --elf /abs/build/game.elf
 //! ```
 //!
+//! `--attach PATH` drives a running frontend's machine instead, through the
+//! debug socket the frontend serves with `--debug-socket PATH`.
+//!
 //! stdout is the protocol. Everything else, including the boot log, goes to
 //! stderr (`RUST_LOG` widens or silences it).
 
@@ -35,6 +38,11 @@ struct Args {
     /// An ELF file whose symbols belong to the loaded code. Repeatable.
     #[arg(long)]
     elf: Vec<PathBuf>,
+    /// Drive the machine of a frontend launched with --debug-socket PATH,
+    /// instead of one of this process's own. The frontend's --debug-elf
+    /// files supply the symbols; open is refused.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["machine", "rom", "bare", "elf"])]
+    attach: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -69,7 +77,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let server = PhosphorServer::new(Worker::spawn(boot, args.elf));
+    let server = match args.attach {
+        Some(path) => PhosphorServer::attached(path),
+        None => PhosphorServer::new(Worker::spawn(boot, args.elf)),
+    };
     let result = runtime.block_on(async move {
         let service = server
             .serve(rmcp::transport::stdio())

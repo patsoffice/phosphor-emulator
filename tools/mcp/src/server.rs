@@ -7,10 +7,11 @@
 //! whether it came over stdio or over the frontend's debug socket.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use phosphor_debugger::remote::{Canceler, DebugClient, HOST_GONE};
 use phosphor_debugger::tools::{
     self, CpuArgs, DisassembleArgs, EventsArgs, ExceptionsArgs, HistoryArgs, InputArgs,
     LoadImageArgs, MarkArgs, OpenArgs, ReadMemoryArgs, ReadVarArgs, ReloadArgs, ReplayArgs,
@@ -51,8 +52,68 @@ rebuilt game.";
 /// The MCP server.
 #[derive(Clone)]
 pub struct PhosphorServer {
-    worker: Arc<Worker>,
+    backend: Backend,
     tool_router: ToolRouter<Self>,
+}
+
+/// Where tool calls go.
+#[derive(Clone)]
+enum Backend {
+    /// An engine on this process's own session thread.
+    Local(Arc<Worker>),
+    /// A frontend's debug socket (`--attach`).
+    Remote(Arc<Remote>),
+}
+
+/// A connection to a frontend's debug socket, made on the first call and
+/// made again after the frontend goes away, so the frontend can start after
+/// the client, or restart.
+pub struct Remote {
+    path: PathBuf,
+    conn: Mutex<Option<DebugClient>>,
+    /// Kept apart from `conn`, which a waiting call holds.
+    canceler: Mutex<Option<Canceler>>,
+}
+
+impl Remote {
+    fn call(&self, name: &str, value: Value) -> ToolResult {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if conn.is_none() {
+            let client = DebugClient::connect(&self.path).map_err(|e| {
+                format!(
+                    "no frontend is serving {} ({e}); start one with --debug-socket {}",
+                    self.path.display(),
+                    self.path.display()
+                )
+            })?;
+            let canceler = client
+                .canceler()
+                .map_err(|e| format!("connecting to {}: {e}", self.path.display()))?;
+            *self.canceler.lock().unwrap_or_else(|p| p.into_inner()) = Some(canceler);
+            *conn = Some(client);
+        }
+        let result = conn
+            .as_mut()
+            .expect("connected just above")
+            .call(name, value);
+        if let Err(e) = &result
+            && e.starts_with(HOST_GONE)
+        {
+            *conn = None;
+        }
+        result
+    }
+
+    fn cancel(&self) {
+        if let Some(c) = self
+            .canceler
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            let _ = c.cancel();
+        }
+    }
 }
 
 /// Sets the cancel flag if the call is dropped or canceled before its reply
@@ -90,8 +151,30 @@ fn to_result(r: ToolResult) -> CallToolResult {
 impl PhosphorServer {
     pub fn new(worker: Worker) -> Self {
         Self {
-            worker: Arc::new(worker),
+            backend: Backend::Local(Arc::new(worker)),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    /// A server that forwards every call to the frontend serving `path`.
+    pub fn attached(path: PathBuf) -> Self {
+        Self {
+            backend: Backend::Remote(Arc::new(Remote {
+                path,
+                conn: Mutex::new(None),
+                canceler: Mutex::new(None),
+            })),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn worker(&self) -> Result<&Arc<Worker>, ErrorData> {
+        match &self.backend {
+            Backend::Local(w) => Ok(w),
+            Backend::Remote(_) => Err(ErrorData::internal_error(
+                "a local call on an attached server",
+                None,
+            )),
         }
     }
 
@@ -99,7 +182,7 @@ impl PhosphorServer {
         &self,
         job: impl FnOnce(&mut Slot) -> ToolResult + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(to_result(self.worker.call(job).await))
+        Ok(to_result(self.worker()?.call(job).await))
     }
 
     /// A call that runs frames: a client cancel stops it at the next frame.
@@ -108,11 +191,12 @@ impl PhosphorServer {
         ct: CancellationToken,
         job: impl FnOnce(&mut Slot) -> ToolResult + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
+        let worker = self.worker()?;
         let mut guard = CancelGuard {
-            flag: self.worker.cancel_flag(),
+            flag: worker.cancel_flag(),
             armed: true,
         };
-        let fut = self.worker.call(job);
+        let fut = worker.call(job);
         tokio::pin!(fut);
         let r = tokio::select! {
             r = &mut fut => r,
@@ -135,11 +219,49 @@ impl PhosphorServer {
     ) -> Result<CallToolResult, ErrorData> {
         let value = serde_json::to_value(args)
             .map_err(|e| ErrorData::internal_error(format!("encoding {name}: {e}"), None))?;
+        if let Backend::Remote(remote) = &self.backend {
+            return Ok(to_result(Self::remote_call(remote, name, value, ct).await));
+        }
         let job = move |s: &mut Slot| tools::dispatch(s.engine()?, name, value);
         match ct {
             Some(ct) => self.call_cancelable(ct, job).await,
             None => self.call(job).await,
         }
+    }
+
+    /// Forward a call over the socket on a blocking thread; a client cancel
+    /// becomes a cancel line, which stops the frontend's run at its next
+    /// frame.
+    async fn remote_call(
+        remote: &Arc<Remote>,
+        name: &'static str,
+        value: Value,
+        ct: Option<CancellationToken>,
+    ) -> ToolResult {
+        let r = Arc::clone(remote);
+        let fut = tokio::task::spawn_blocking(move || r.call(name, value));
+        tokio::pin!(fut);
+        let joined = match ct {
+            Some(ct) => tokio::select! {
+                res = &mut fut => res,
+                () = ct.cancelled() => {
+                    remote.cancel();
+                    fut.await
+                }
+            },
+            None => fut.await,
+        };
+        joined.unwrap_or_else(|e| Err(format!("the forwarded call failed: {e}")))
+    }
+
+    /// Refuse a tool that only makes sense with a machine of our own.
+    fn local_only(&self, tool: &str) -> Option<CallToolResult> {
+        matches!(self.backend, Backend::Remote(_)).then(|| {
+            to_result(Err(format!(
+                "{tool} is not available attached to a frontend: the window's machine is the \
+                 one open, booted the way the frontend boots it"
+            )))
+        })
     }
 }
 
@@ -156,6 +278,9 @@ impl PhosphorServer {
         description = "Boot a machine: the registered name, an absolute ROM zip or directory path (omit for no ROMs), and optional absolute ELF paths for the loaded code. Replaces any open machine and clears the replay log and watches. Returns status."
     )]
     async fn open(&self, Parameters(a): Parameters<OpenArgs>) -> Result<CallToolResult, ErrorData> {
+        if let Some(refused) = self.local_only("open") {
+            return Ok(refused);
+        }
         self.call(move |s| {
             let boot = match a.rom_path {
                 Some(rom_path) => Boot::Rom {

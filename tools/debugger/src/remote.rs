@@ -264,8 +264,13 @@ impl DebugClient {
         Ok(Canceler(self.writer.try_clone()?))
     }
 
+    #[cfg(not(unix))]
+    pub fn canceler(&self) -> io::Result<Canceler> {
+        Ok(Canceler)
+    }
+
     /// Call `tool` and wait for its reply. A broken connection is an error
-    /// saying the host is gone.
+    /// starting with [`HOST_GONE`], so a caller can reconnect.
     #[cfg(unix)]
     pub fn call(&mut self, tool: &str, arguments: Value) -> ToolResult {
         let id = self.next_id;
@@ -274,13 +279,13 @@ impl DebugClient {
             "{}\n",
             json!({ "id": id, "tool": tool, "arguments": arguments })
         );
-        let gone = |e: io::Error| format!("the debug socket's host is gone ({e})");
+        let gone = |e: io::Error| format!("{HOST_GONE} is gone ({e})");
         self.writer.write_all(line.as_bytes()).map_err(gone)?;
         self.writer.flush().map_err(gone)?;
         loop {
             let mut reply = String::new();
             if self.reader.read_line(&mut reply).map_err(gone)? == 0 {
-                return Err("the debug socket's host closed the connection".to_string());
+                return Err(format!("{HOST_GONE} closed the connection"));
             }
             let msg: Value = serde_json::from_str(&reply)
                 .map_err(|e| format!("a reply line is not JSON: {e}"))?;
@@ -297,14 +302,25 @@ impl DebugClient {
     }
 }
 
+/// How every broken-connection error from [`DebugClient::call`] begins.
+pub const HOST_GONE: &str = "the debug socket's host";
+
 /// Sends a cancel line on a client's connection.
 #[cfg(unix)]
 pub struct Canceler(UnixStream);
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+pub struct Canceler;
+
 impl Canceler {
+    #[cfg(unix)]
     pub fn cancel(&mut self) -> io::Result<()> {
         self.0.write_all(b"{\"cancel\":true}\n")?;
         self.0.flush()
+    }
+
+    #[cfg(not(unix))]
+    pub fn cancel(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
