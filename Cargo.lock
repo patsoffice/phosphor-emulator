@@ -1359,6 +1359,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "phosphor-slapstic"
+version = "0.1.0"
+dependencies = [
+ "phosphor-core",
+]
+
+[[package]]
 name = "phosphor-sound-compare"
 version = "0.1.0"
 dependencies = [

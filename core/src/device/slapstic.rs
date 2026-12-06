@@ -69,15 +69,22 @@ impl SlapsticEvent {
 /// patterns are recognized wherever they appear — including outside the
 /// slapstic's own window, exactly as the real PAL (which only sees address
 /// lines) does.
-#[derive(Clone, Copy)]
-struct Matcher {
-    mask: u32,
-    value: u32,
+///
+/// The fields are public so tooling (e.g. the homebrew bank-switch encoder)
+/// can derive canonical access addresses from the same constants the FSM
+/// matches, rather than hand-assembling sequences per game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Matcher {
+    /// Address lines the PAL decodes for this step.
+    pub mask: u32,
+    /// The pattern those lines must carry.
+    pub value: u32,
 }
 
 impl Matcher {
+    /// True when `addr` presents the pattern on the decoded lines.
     #[inline]
-    fn matches(&self, addr: u32) -> bool {
+    pub fn matches(&self, addr: u32) -> bool {
         addr & self.mask == self.value
     }
 }
@@ -176,36 +183,40 @@ const fn test_reset(g: Geom) -> Matcher {
 /// matchers. The state machine in [`Slapstic::test`] is identical across chips
 /// and reads every matcher from here, so adding a new chip (e.g. Road Runner's
 /// 137412-108) is just another `const` of this type.
+///
+/// The fields are public so tooling can derive access sequences from the
+/// same constants the FSM matches; [`Slapstic::for_chip`] stays the way to
+/// get a known-good chip.
 pub struct SlapsticConfig {
     /// Power-on / reset bank.
-    bankstart: u8,
+    pub bankstart: u8,
     /// Re-arm: an access to the window base offset resets any sequence to active.
-    reset: Matcher,
+    pub reset: Matcher,
     /// Bare in-window matcher, used by chip 101's `alt_valid_outside` check.
-    inside: Matcher,
+    pub inside: Matcher,
     /// Right-shift applied to the selected access to recover the alt bank number
     /// (data-bus shift + the chip's altshift): 1 for a 16-bit bus, 0 for ESB.
-    alt_shift: u32,
+    pub alt_shift: u32,
     /// Chip 101/102 quirk: the alt sequence's 2nd (valid) access must land
     /// *outside* the window (in practice a 6809 dummy VMA access).
-    alt_valid_outside: bool,
+    pub alt_valid_outside: bool,
     /// Direct bank-select matchers for bank values 0..3.
-    bank: [Matcher; 4],
+    pub bank: [Matcher; 4],
     // Alternate-banking sequence (active → valid → select → commit). `alt_start`
     // matches *anywhere* (test_any) on 103+, but in-window on 101/102; the
     // remaining steps are in-window (except the 101/102 outside-window valid).
-    alt_start: Matcher,
-    alt_valid: Matcher,
-    alt_select: Matcher,
-    alt_commit: Matcher,
+    pub alt_start: Matcher,
+    pub alt_valid: Matcher,
+    pub alt_select: Matcher,
+    pub alt_commit: Matcher,
     // Bitwise-banking sequence (active → load → set/clear bits → commit).
-    bit_start: Matcher,
-    bit_load: Matcher,
-    bit3c0: Matcher,
-    bit3s0: Matcher,
-    bit3c1: Matcher,
-    bit3s1: Matcher,
-    bit_commit: Matcher,
+    pub bit_start: Matcher,
+    pub bit_load: Matcher,
+    pub bit3c0: Matcher,
+    pub bit3s0: Matcher,
+    pub bit3c1: Matcher,
+    pub bit3s1: Matcher,
+    pub bit_commit: Matcher,
 }
 
 /// Chip **137412-101** (Empire Strikes Back / Tetris). Sits behind the MC6809's

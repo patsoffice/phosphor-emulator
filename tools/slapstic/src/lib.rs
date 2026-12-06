@@ -1,0 +1,717 @@
+//! Slapstic homebrew encoder: bank layouts plus validated switch sequences.
+//!
+//! The Slapstic only watches address lines, so switching banks is a matter of
+//! *reading* the right addresses in the right order: a direct select is one
+//! read, the alternate sequence is four, the bitwise sequence is a load plus
+//! one access per bit plus a commit. This crate derives those addresses from
+//! the same [`SlapsticConfig`] matchers the emulator's FSM matches, then
+//! proves each sequence against the real [`Slapstic`] state machine before
+//! emitting anything, so a plan the model rejects never reaches an image.
+//!
+//! The cost menu, per switch: direct is two bus accesses (arm + select) and
+//! always works; alternate is five; bitwise is six to eight depending on how
+//! many bits need setting. [`SwitchMode::Auto`] picks direct. Alternate and
+//! bitwise exist because the game may already drive those sequences (the
+//! Marble attract loop leaves the chip mid-sequence more often than the
+//! disassembly suggests), and because the round-trip test exercises every
+//! mode on real hardware semantics.
+//!
+//! A trampoline runs its reads and returns; the caller jumps into the new
+//! bank. Trampolines must execute from fixed (unbanked) program ROM: the
+//! reads re-map the window as they run, so code fetched from the window
+//! would change meaning mid-trampoline. The emitted assembly says so in its
+//! header comment, and the round-trip test runs its trampolines from fixed
+//! ROM for exactly this reason.
+//!
+//! [`Slapstic`]: phosphor_core::device::slapstic::Slapstic
+//! [`SlapsticConfig`]: phosphor_core::device::slapstic::SlapsticConfig
+
+use phosphor_core::device::slapstic::{Matcher, Slapstic, SlapsticConfig};
+
+/// A supported chip, by its 137412 part number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    /// Empire Strikes Back / Tetris: 8-bit bus, and the alt sequence's
+    /// valid step must land *outside* the window.
+    C101,
+    /// Marble Madness.
+    C103,
+    /// Road Runner: same state graph and window as the 103, different
+    /// matcher values.
+    C108,
+}
+
+impl Chip {
+    /// The chip's part number, for [`Slapstic::for_chip`].
+    pub fn number(self) -> u16 {
+        match self {
+            Chip::C101 => 101,
+            Chip::C103 => 103,
+            Chip::C108 => 108,
+        }
+    }
+
+    /// The chip's matcher constants.
+    pub fn config(self) -> &'static SlapsticConfig {
+        match self {
+            Chip::C101 => &phosphor_core::device::slapstic::SLAPSTIC_101,
+            Chip::C103 => &phosphor_core::device::slapstic::SLAPSTIC_103,
+            Chip::C108 => &phosphor_core::device::slapstic::SLAPSTIC_108,
+        }
+    }
+}
+
+/// Which switch mechanism a trampoline uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchMode {
+    /// Let the encoder choose: always direct, the cheapest sequence that
+    /// works from any FSM state.
+    Auto,
+    /// One access from the armed state.
+    Direct,
+    /// Armed-active-valid-select-commit: five accesses.
+    Alternate,
+    /// Load the current bank, clear both bits, set the wanted ones, commit:
+    /// six to eight accesses. Starts from any bank, since clearing first
+    /// makes the set steps unconditional.
+    Bitwise,
+}
+
+/// One requested bank switch: the trampoline this request produces ends on
+/// `to_bank` no matter which state the FSM is in when it runs.
+pub struct SwitchRequest {
+    /// Trampoline label stem, e.g. `"boss_intro"`.
+    pub name: String,
+    /// Bank the window must present afterwards (0-3).
+    pub to_bank: u8,
+    /// Mechanism to synthesize.
+    pub mode: SwitchMode,
+}
+
+/// A validated switch: the addresses to read, in order, plus 68k source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trampoline {
+    /// Trampoline label stem, as requested.
+    pub name: String,
+    /// Mechanism synthesized.
+    pub mode: SwitchMode,
+    /// Bank the window presents after the last read.
+    pub to_bank: u8,
+    /// Bus addresses to read in order, starting from any FSM state, each
+    /// paired with the sequence step it performs (for the asm comments).
+    pub addrs: Vec<(u32, &'static str)>,
+    /// 68k gas-syntax source: one `move.b` per address, then `rts`.
+    /// Assemble and link it into fixed (unbanked) program ROM.
+    pub asm: String,
+}
+
+/// Four 8 KB banks; bank `i` decodes at flat offsets
+/// `[i * 0x2000, (i + 1) * 0x2000)`.
+pub struct BankImage {
+    pub banks: [[u8; 0x2000]; 4],
+}
+
+/// An encoded cartridge: the flat image plus its switch trampolines.
+pub struct EncodedImage {
+    /// The flat 32 KB slapstic ROM image: bank `i` at `i * 0x2000`.
+    pub flat: Vec<u8>,
+    /// One validated trampoline per requested switch, in request order.
+    pub trampolines: Vec<Trampoline>,
+}
+
+/// A plan the encoder refused to emit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    /// `to_bank` is not a bank (must be 0-3).
+    BadBank(u8),
+    /// No address in the required region matches the step's matcher: the
+    /// config and the region rule disagree, which is a bug in the region
+    /// rule rather than in the game.
+    NoAddress {
+        /// Which sequence step has no address (e.g. `"alt valid"`).
+        step: &'static str,
+    },
+    /// The simulated FSM did not end where the sequence promises: the
+    /// sequence is wrong for this chip, not for the game.
+    Rejected {
+        /// Bank the sequence was supposed to select.
+        to_bank: u8,
+        /// Index into the emitted address list of the access after which
+        /// the simulation diverged.
+        at_step: usize,
+        /// Bank the simulation actually holds.
+        bank: u8,
+        /// FSM state the simulation actually holds.
+        state: &'static str,
+    },
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanError::BadBank(b) => write!(f, "bank {b} is not a slapstic bank (0-3)"),
+            PlanError::NoAddress { step } => {
+                write!(f, "no address in the required region matches {step}")
+            }
+            PlanError::Rejected {
+                to_bank,
+                at_step,
+                bank,
+                state,
+            } => write!(
+                f,
+                "switch to bank {to_bank} rejected after access {at_step}: \
+                 holding bank {bank} in state '{state}'"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// Encode a cartridge: validate every requested switch against the modeled
+/// FSM, then lay the banks flat. Nothing is emitted unless every plan
+/// passes, so a returned image banks exactly as requested wherever the
+/// model is correct.
+pub fn encode(
+    chip: Chip,
+    banks: &BankImage,
+    switches: &[SwitchRequest],
+) -> Result<EncodedImage, PlanError> {
+    let trampolines = switches
+        .iter()
+        .map(|s| plan_switch(chip, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut flat = vec![0u8; 0x8000];
+    for (i, bank) in banks.banks.iter().enumerate() {
+        flat[i * 0x2000..(i + 1) * 0x2000].copy_from_slice(bank);
+    }
+    Ok(EncodedImage { flat, trampolines })
+}
+
+/// Synthesize and validate one bank switch.
+pub fn plan_switch(chip: Chip, req: &SwitchRequest) -> Result<Trampoline, PlanError> {
+    if req.to_bank > 3 {
+        return Err(PlanError::BadBank(req.to_bank));
+    }
+    let mode = match req.mode {
+        SwitchMode::Auto | SwitchMode::Direct => SwitchMode::Direct,
+        SwitchMode::Alternate => SwitchMode::Alternate,
+        SwitchMode::Bitwise => SwitchMode::Bitwise,
+    };
+    let addrs = match mode {
+        SwitchMode::Auto | SwitchMode::Direct => direct_addrs(chip, req.to_bank)?,
+        SwitchMode::Alternate => alt_addrs(chip, req.to_bank)?,
+        SwitchMode::Bitwise => bit_addrs(chip, req.to_bank)?,
+    };
+    let raw: Vec<u32> = addrs.iter().map(|(a, _)| *a).collect();
+    validate(chip, req.to_bank, &raw)?;
+    let name = format!("{}_{}", req.name, mode_label(mode));
+    let asm = render_asm(chip, mode, req.to_bank, &addrs, &name);
+    Ok(Trampoline {
+        name,
+        asm,
+        mode,
+        to_bank: req.to_bank,
+        addrs,
+    })
+}
+
+/// Where an access for a sequence step may land.
+#[derive(Clone, Copy)]
+enum Region {
+    /// Inside the banked window.
+    Window,
+    /// Anywhere outside the window (chip 101's alt valid step).
+    OutsideWindow,
+}
+
+/// First address in `region` matching `(mask, value)` that also satisfies
+/// `extra` (used for the bank riding in alt-select). Deterministic: the
+/// scan starts at the region's base, so the canonical address for a step
+/// never moves between runs.
+fn pick(
+    cfg: &'static SlapsticConfig,
+    mask: u32,
+    value: u32,
+    region: Region,
+    extra: impl Fn(u32) -> bool + Copy,
+) -> Option<u32> {
+    let (start, end) = window(cfg);
+    let is_match = |a: &u32| *a & mask == value && extra(*a);
+    match region {
+        Region::Window => (start..end).find(is_match).or_else(|| {
+            // test_any matchers are window-independent; if the window holds
+            // no match (it always does for our chips), fall back to outside.
+            (0..start)
+                .chain(end..0x0100_0000)
+                .find(|a| is_match(a) && !cfg.inside.matches(*a))
+        }),
+        Region::OutsideWindow => (0..0x1_0000).find(|a| is_match(a) && !cfg.inside.matches(*a)),
+    }
+}
+
+/// The banked window, derived from the bare in-window matcher: its value is
+/// the window base, and the mask's complement is the span.
+fn window(cfg: &'static SlapsticConfig) -> (u32, u32) {
+    let start = cfg.inside.value;
+    let end = start + !cfg.inside.mask + 1;
+    (start, end)
+}
+
+/// The re-arm address: the window base, whose decoded lines are all low.
+fn reset_addr(cfg: &'static SlapsticConfig) -> Result<u32, PlanError> {
+    pick(cfg, cfg.reset.mask, cfg.reset.value, Region::Window, |_| {
+        true
+    })
+    .ok_or(PlanError::NoAddress { step: "reset" })
+}
+
+/// The direct select address for `bank`.
+fn direct_addr(cfg: &'static SlapsticConfig, bank: u8) -> Result<u32, PlanError> {
+    let m = cfg.bank[bank as usize];
+    pick(cfg, m.mask, m.value, Region::Window, |_| true).ok_or(PlanError::NoAddress {
+        step: "direct select",
+    })
+}
+
+fn direct_addrs(chip: Chip, to_bank: u8) -> Result<Vec<(u32, &'static str)>, PlanError> {
+    let cfg = chip.config();
+    Ok(vec![
+        (reset_addr(cfg)?, "arm: window base resets the detector"),
+        (direct_addr(cfg, to_bank)?, "direct select"),
+    ])
+}
+
+fn alt_addrs(chip: Chip, to_bank: u8) -> Result<Vec<(u32, &'static str)>, PlanError> {
+    let cfg = chip.config();
+    let start = pick(
+        cfg,
+        cfg.alt_start.mask,
+        cfg.alt_start.value,
+        Region::Window,
+        |_| true,
+    )
+    .ok_or(PlanError::NoAddress { step: "alt start" })?;
+    let valid_region = if cfg.alt_valid_outside {
+        Region::OutsideWindow
+    } else {
+        Region::Window
+    };
+    let valid = pick(
+        cfg,
+        cfg.alt_valid.mask,
+        cfg.alt_valid.value,
+        valid_region,
+        |_| true,
+    )
+    .ok_or(PlanError::NoAddress { step: "alt valid" })?;
+    // The bank rides in the low address bits, shifted by the bus width.
+    let select = pick(
+        cfg,
+        cfg.alt_select.mask,
+        cfg.alt_select.value,
+        Region::Window,
+        |a| ((a >> cfg.alt_shift) & 3) as u8 == to_bank,
+    )
+    .ok_or(PlanError::NoAddress { step: "alt select" })?;
+    let commit = pick(
+        cfg,
+        cfg.alt_commit.mask,
+        cfg.alt_commit.value,
+        Region::Window,
+        |_| true,
+    )
+    .ok_or(PlanError::NoAddress { step: "alt commit" })?;
+    Ok(vec![
+        (reset_addr(cfg)?, "arm: window base resets the detector"),
+        (start, "alt start"),
+        (valid, "alt valid"),
+        (select, "alt select"),
+        (commit, "alt commit"),
+    ])
+}
+
+fn bit_addrs(chip: Chip, to_bank: u8) -> Result<Vec<(u32, &'static str)>, PlanError> {
+    let cfg = chip.config();
+    let load = |m: u32, v: u32, step: &'static str| {
+        pick(cfg, m, v, Region::Window, |_| true)
+            .map(|a| (a, step))
+            .ok_or(PlanError::NoAddress { step })
+    };
+    let mut addrs = vec![
+        (reset_addr(cfg)?, "arm: window base resets the detector"),
+        load(cfg.bit_start.mask, cfg.bit_start.value, "bit start")?,
+        load(cfg.bit_load.mask, cfg.bit_load.value, "bit load")?,
+    ];
+    // Clear both bits first so the sets below are unconditional: after a
+    // clear the loaded bank is known regardless of entry state. Each op
+    // advances the phase (odd <-> even), and the arms swap meaning with it,
+    // so every address is picked against the arm order of the phase it
+    // runs in (see `bit_op_addr`).
+    let mut odd = true;
+    for bit in 0..2u8 {
+        addrs.push(bit_op_addr(cfg, odd, bit, false)?);
+        odd = !odd;
+    }
+    for bit in 0..2u8 {
+        if to_bank & (1 << bit) != 0 {
+            addrs.push(bit_op_addr(cfg, odd, bit, true)?);
+            odd = !odd;
+        }
+    }
+    addrs.push(load(
+        cfg.bit_commit.mask,
+        cfg.bit_commit.value,
+        "bit commit",
+    )?);
+    Ok(addrs)
+}
+
+/// Address for one bitwise set/clear that performs exactly that operation
+/// in the current phase.
+///
+/// The four arms keep their effects whatever phase the machine is in —
+/// position 0 clears bit 0, position 1 sets it, position 2 clears bit 1,
+/// position 3 sets it — and only the matchers sitting in those positions
+/// rotate with the phase. So the operation selects a *position*, and the
+/// address must match that position's physical matcher while matching
+/// nothing the state machine checks before it (the first match wins, so
+/// an earlier arm would hijack the access).
+fn bit_op_addr(
+    cfg: &'static SlapsticConfig,
+    odd: bool,
+    bit: u8,
+    set: bool,
+) -> Result<(u32, &'static str), PlanError> {
+    let (pos, label) = match (bit, set) {
+        (0, false) => (0, "bit clear 0"),
+        (0, true) => (1, "bit set 0"),
+        (1, false) => (2, "bit clear 1"),
+        (_, _) => (3, "bit set 1"),
+    };
+    // Physical matcher in each arm position, per phase.
+    let order: [&Matcher; 4] = if odd {
+        [&cfg.bit3c0, &cfg.bit3s0, &cfg.bit3c1, &cfg.bit3s1]
+    } else {
+        [&cfg.bit3s1, &cfg.bit3c1, &cfg.bit3s0, &cfg.bit3c0]
+    };
+    let own = order[pos];
+    let addr = pick(cfg, own.mask, own.value, Region::Window, |a| {
+        !cfg.reset.matches(a) && !order[..pos].iter().any(|m| m.matches(a))
+    })
+    .ok_or(PlanError::NoAddress { step: label })?;
+    Ok((addr, label))
+}
+
+/// Run `addrs` through the real FSM and demand the promised end state.
+///
+/// Checked from idle *and* from active: every other state re-arms to
+/// active on the reset access that opens every sequence (the reset matcher
+/// is tested first in every non-idle, non-active arm), so those two cover
+/// every entry. The active entry additionally demands the re-arm be inert
+/// there: a reset access that matched anything from active would switch
+/// banks under a running game.
+fn validate(chip: Chip, to_bank: u8, addrs: &[u32]) -> Result<(), PlanError> {
+    for entry_active in [false, true] {
+        let mut sl = Slapstic::for_chip(chip.number());
+        if entry_active {
+            sl.test(addrs[0]);
+            let (bank, state) = (sl.current_bank(), sl.state_label());
+            if state != "active" {
+                return Err(PlanError::Rejected {
+                    to_bank,
+                    at_step: 0,
+                    bank,
+                    state,
+                });
+            }
+            // The re-arm must match nothing from active: an inert access.
+            sl.test(addrs[0]);
+            if sl.current_bank() != bank || sl.state_label() != "active" {
+                return Err(PlanError::Rejected {
+                    to_bank,
+                    at_step: 0,
+                    bank: sl.current_bank(),
+                    state: sl.state_label(),
+                });
+            }
+            for (i, addr) in addrs.iter().enumerate().skip(1) {
+                sl.test(*addr);
+                if i + 1 == addrs.len() {
+                    check_end(to_bank, i, &sl)?;
+                }
+            }
+        } else {
+            for (i, addr) in addrs.iter().enumerate() {
+                sl.test(*addr);
+                if i + 1 == addrs.len() {
+                    check_end(to_bank, i, &sl)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_end(to_bank: u8, i: usize, sl: &Slapstic) -> Result<(), PlanError> {
+    if sl.current_bank() != to_bank || sl.state_label() != "idle" {
+        return Err(PlanError::Rejected {
+            to_bank,
+            at_step: i,
+            bank: sl.current_bank(),
+            state: sl.state_label(),
+        });
+    }
+    Ok(())
+}
+
+fn mode_label(mode: SwitchMode) -> &'static str {
+    match mode {
+        SwitchMode::Auto | SwitchMode::Direct => "direct",
+        SwitchMode::Alternate => "alt",
+        SwitchMode::Bitwise => "bit",
+    }
+}
+
+fn mode_noun(mode: SwitchMode) -> &'static str {
+    match mode {
+        SwitchMode::Auto | SwitchMode::Direct => "direct",
+        SwitchMode::Alternate => "alternate",
+        SwitchMode::Bitwise => "bitwise",
+    }
+}
+
+/// Render the trampoline as 68k gas-syntax source: one absolute read per
+/// address, then `rts`. MIT syntax (no register prefixes), matching the
+/// sisyphus crt0 style.
+fn render_asm(
+    chip: Chip,
+    mode: SwitchMode,
+    to_bank: u8,
+    addrs: &[(u32, &'static str)],
+    name: &str,
+) -> String {
+    let mut out = format!(
+        "| Slapstic bank switch: bank {to_bank} via {} (chip 137412-{}).\n\
+         | Enter with jsr from fixed (unbanked) program ROM. Clobbers d0.\n\
+         | The reads below are the whole switch; the caller jumps into the\n\
+         | new bank on return. Do not execute this from the banked window.\n\
+         {name}:\n",
+        mode_noun(mode),
+        chip.number(),
+    );
+    for (addr, what) in addrs {
+        out.push_str(&format!("    move.b 0x{addr:08X},d0 | {what}\n"));
+    }
+    out.push_str("    rts\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phosphor_core::device::slapstic::Slapstic;
+
+    const CHIPS: [Chip; 3] = [Chip::C101, Chip::C103, Chip::C108];
+    const MODES: [SwitchMode; 3] = [
+        SwitchMode::Direct,
+        SwitchMode::Alternate,
+        SwitchMode::Bitwise,
+    ];
+
+    fn req(to_bank: u8, mode: SwitchMode) -> SwitchRequest {
+        SwitchRequest {
+            name: "test".to_string(),
+            to_bank,
+            mode,
+        }
+    }
+
+    /// Every chip, every mode, every bank: the plan validates, which is the
+    /// whole contract (the validation simulates the real FSM from idle and
+    /// from active and demands the promised end state).
+    #[test]
+    fn every_chip_and_mode_reaches_every_bank() {
+        for chip in CHIPS {
+            for mode in MODES {
+                for bank in 0..4u8 {
+                    let t = plan_switch(chip, &req(bank, mode))
+                        .unwrap_or_else(|e| panic!("{chip:?} {mode:?} bank {bank}: {e}"));
+                    assert_eq!(t.to_bank, bank);
+                    assert!(!t.addrs.is_empty());
+                    assert_eq!(t.addrs[0].1, "arm: window base resets the detector");
+                }
+            }
+        }
+    }
+
+    /// Each emitted address matches the matcher for the step it claims to
+    /// perform, and alt-select embeds the target bank. Bitwise steps name
+    /// the *effect*, not the physical matcher: the arms swap meaning with
+    /// the phase while the effects stay positional, so a "bit clear 0"
+    /// address matches whichever arm sits in the clear-0 position that
+    /// phase. Those addresses are checked structurally instead: each one
+    /// matches some bitwise matcher, none matches reset or commit early.
+    #[test]
+    fn every_emitted_address_matches_its_step_matcher() {
+        let bit_matchers = |cfg: &'static SlapsticConfig| {
+            [
+                &cfg.bit_start,
+                &cfg.bit_load,
+                &cfg.bit3c0,
+                &cfg.bit3s0,
+                &cfg.bit3c1,
+                &cfg.bit3s1,
+                &cfg.bit_commit,
+            ]
+        };
+        for chip in CHIPS {
+            let cfg = chip.config();
+            for mode in MODES {
+                for bank in 0..4u8 {
+                    let t = plan_switch(chip, &req(bank, mode)).unwrap();
+                    for (addr, step) in &t.addrs {
+                        if step.starts_with("bit ") {
+                            assert!(
+                                bit_matchers(cfg).iter().any(|m| m.matches(*addr)),
+                                "{chip:?} {mode:?} bank {bank}: {addr:#X} matches no bitwise matcher"
+                            );
+                            assert!(
+                                !cfg.reset.matches(*addr),
+                                "{chip:?} {mode:?} bank {bank}: {addr:#X} would re-arm mid-sequence"
+                            );
+                            continue;
+                        }
+                        let m = match *step {
+                            s if s.starts_with("arm") => &cfg.reset,
+                            "direct select" => &cfg.bank[bank as usize],
+                            "alt start" => &cfg.alt_start,
+                            "alt valid" => &cfg.alt_valid,
+                            "alt select" => &cfg.alt_select,
+                            "alt commit" => &cfg.alt_commit,
+                            other => panic!("unknown step label {other}"),
+                        };
+                        assert!(
+                            m.matches(*addr),
+                            "{chip:?} {mode:?} bank {bank}: {addr:#X} does not match {step}"
+                        );
+                    }
+                    if mode == SwitchMode::Alternate {
+                        let sel = t
+                            .addrs
+                            .iter()
+                            .find(|(_, s)| *s == "alt select")
+                            .map(|(a, _)| a)
+                            .expect("alt has a select");
+                        assert_eq!(((sel >> cfg.alt_shift) & 3) as u8, bank);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chip 101's valid access must land outside the window (the 101/102
+    /// quirk the config names); the others stay inside it everywhere.
+    #[test]
+    fn alt_valid_respects_each_chips_window_rule() {
+        for chip in CHIPS {
+            let cfg = chip.config();
+            let t = plan_switch(chip, &req(2, SwitchMode::Alternate)).unwrap();
+            let valid = t
+                .addrs
+                .iter()
+                .find(|(_, s)| *s == "alt valid")
+                .map(|(a, _)| *a)
+                .expect("alt has a valid");
+            assert_eq!(
+                cfg.inside.matches(valid),
+                !cfg.alt_valid_outside,
+                "{chip:?}: valid addr {valid:#X} violates the window rule"
+            );
+        }
+    }
+
+    /// Bitwise works from any starting bank: clearing both bits first makes
+    /// the sets unconditional, so no read of the current bank is needed.
+    #[test]
+    fn bitwise_lands_from_a_nonzero_start_bank() {
+        for chip in CHIPS {
+            let mut sl = Slapstic::for_chip(chip.number());
+            // Drive to bank 1 by a validated direct switch first.
+            let to_one = plan_switch(chip, &req(1, SwitchMode::Direct)).unwrap();
+            for (addr, _) in &to_one.addrs {
+                sl.test(*addr);
+            }
+            assert_eq!((sl.current_bank(), sl.state_label()), (1, "idle"));
+            // Now bitwise to bank 2 without consulting the current bank.
+            let to_two = plan_switch(chip, &req(2, SwitchMode::Bitwise)).unwrap();
+            for (addr, _) in &to_two.addrs {
+                sl.test(*addr);
+            }
+            assert_eq!((sl.current_bank(), sl.state_label()), (2, "idle"));
+        }
+    }
+
+    /// `Auto` is direct: the cheapest sequence that works from any state.
+    #[test]
+    fn auto_selects_direct() {
+        let t = plan_switch(Chip::C103, &req(0, SwitchMode::Auto)).unwrap();
+        let d = plan_switch(Chip::C103, &req(0, SwitchMode::Direct)).unwrap();
+        assert_eq!(t.addrs, d.addrs);
+    }
+
+    /// Bank 4 does not exist.
+    #[test]
+    fn bad_bank_is_refused() {
+        assert_eq!(
+            plan_switch(Chip::C103, &req(4, SwitchMode::Direct)),
+            Err(PlanError::BadBank(4))
+        );
+    }
+
+    /// The flat image lays bank `i` at `i * 0x2000`; the trampolines ride
+    /// alongside, named per request.
+    #[test]
+    fn encode_lays_banks_flat_and_names_trampolines() {
+        let mut banks = BankImage {
+            banks: [[0u8; 0x2000]; 4],
+        };
+        for (i, bank) in banks.banks.iter_mut().enumerate() {
+            bank.fill(i as u8);
+        }
+        let switches = [
+            SwitchRequest {
+                name: "to_zero".to_string(),
+                to_bank: 0,
+                mode: SwitchMode::Direct,
+            },
+            SwitchRequest {
+                name: "to_three".to_string(),
+                to_bank: 3,
+                mode: SwitchMode::Bitwise,
+            },
+        ];
+        let img = encode(Chip::C103, &banks, &switches).unwrap();
+        assert_eq!(img.flat.len(), 0x8000);
+        for (i, bank) in banks.banks.iter().enumerate() {
+            assert_eq!(&img.flat[i * 0x2000..(i + 1) * 0x2000], bank);
+        }
+        assert_eq!(img.trampolines.len(), 2);
+        assert_eq!(img.trampolines[0].name, "to_zero_direct");
+        assert!(img.trampolines[1].asm.contains("rts"));
+        assert!(img.trampolines[1].asm.contains("137412-103"));
+    }
+
+    /// The asm names every address the trampoline reads, so eyeballing the
+    /// emitted source against the validated list is a diff, not a reading.
+    #[test]
+    fn asm_covers_every_planned_access() {
+        let t = plan_switch(Chip::C103, &req(1, SwitchMode::Alternate)).unwrap();
+        for (addr, _) in &t.addrs {
+            let hex = format!("{addr:08X}");
+            assert!(t.asm.contains(&hex), "trampoline asm is missing {hex}");
+        }
+        assert!(t.asm.contains("Do not execute this from the banked window"));
+    }
+}

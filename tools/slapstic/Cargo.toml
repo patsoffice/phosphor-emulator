@@ -1,0 +1,11 @@
+[package]
+name = "phosphor-slapstic"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "phosphor_slapstic"
+path = "src/lib.rs"
+
+[dependencies]
+phosphor-core = { path = "../../core" }
