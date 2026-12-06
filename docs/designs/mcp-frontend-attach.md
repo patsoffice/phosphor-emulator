@@ -1,6 +1,6 @@
 # Design: Attaching phosphor-mcp to a Running Frontend
 
-> **Status: accepted 2026-12-06.** Beads child
+> **Status: implemented 2026-12-06** (accepted the same day). Beads child
 > `phosphor-emulator-mcp-server-uim2.9`. The decisions at the end were taken
 > as proposed: the frontend becomes the first control-protocol consumer that
 > [`session-commands.md`](session-commands.md) foresaw, the engine moves to
@@ -134,3 +134,20 @@ left open.
   settings across from the running machine; a `Harness::build` would not, and
   replay would start from a different machine. The engine takes the
   frontend's rebuild as a host-supplied boot.
+
+## What the live run found
+
+Driving the real window through `phosphor-mcp --attach` on Marble Madness
+turned up two things the in-process tests could not.
+
+- **Shutdown unwraps the shared session** to hand the machine back to `main`
+  for its NVRAM write, and the engine still held a reference, so quitting
+  with the socket on panicked. The engine is dropped first now.
+- **A resting gamepad stick streams noise** (about 1000 of 32768 here), and
+  counting it as input dropped during a call forced a resync after every
+  call, which logged every binding into the history. Only key, button and
+  past-the-deadzone stick events count now, and the history holds steady
+  across calls.
+
+A device control from the debug panel also ends exact replay, like a state
+load, since a cold boot cannot reproduce it.

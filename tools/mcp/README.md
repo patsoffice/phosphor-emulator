@@ -69,6 +69,37 @@ phosphor-mcp --machine <name> --rom <zip-or-dir> [--elf <file>]...
 phosphor-mcp --machine <name> --bare        # no ROMs: explore a board's map
 ```
 
+### Attaching to the frontend
+
+To watch while the agent drives, run the machine in the SDL frontend with a
+debug socket, and point the server at it:
+
+```text
+phosphor <machine> <roms> --debug-socket /tmp/phosphor.sock [--debug-elf <file>]...
+phosphor-mcp --attach /tmp/phosphor.sock
+```
+
+Every tool works the same, on the window's machine. Each call is served
+between frames, and every frame of a long call plays in the window with an
+AGENT mark; closing the window cancels the call. `open` and `load_image` are
+refused, because the frontend decides how its machine boots, and the ELF
+files come from the frontend's `--debug-elf`. The server connects on the
+first call and again after the frontend restarts; until one serves the
+socket, calls say how to start it.
+
+The machine keeps running between calls unless the window is paused (the
+pause key works as usual), so an agent that wants a still machine should ask
+for the window to be paused. What the player does is part of the history:
+the frontend logs every input, reset, DIP change and memory edit from
+power-on, so `run_to_frame` and `reload {replay}` reproduce a session the
+player took part in. A save-state load cannot be replayed, and after one
+those tools refuse until a hard reset starts a new timeline. The frontend's
+instruction and cycle steps are off while the socket is on; `run_until` and
+`trace` step instead.
+
+The socket is a Unix-domain socket readable and writable by its owner only;
+nothing listens on the network.
+
 ## Conventions
 
 - **Numbers.** A JSON number is decimal. A string must start with `0x` or `$`

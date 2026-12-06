@@ -451,9 +451,10 @@ Runner are byte-identical across both changes.
 
 Each has its own beads child with the details.
 
-- **`.9` Live attach to the SDL frontend**, through the session command
-  drain. `session-commands.md` lists an MCP server as a frontend non-goal,
-  so this needs its own short design first.
+- **`.9` Live attach to the SDL frontend**: done, designed in
+  [`mcp-frontend-attach.md`](mcp-frontend-attach.md). The engine moved to the
+  synchronous `phosphor-debugger` crate, the frontend serves it on a local
+  socket (`--debug-socket`), and `phosphor-mcp --attach` forwards to it.
 
 ## Non-goals
 
