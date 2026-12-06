@@ -15,9 +15,9 @@ use std::sync::atomic::AtomicBool;
 
 use object::{Object, ObjectSegment};
 use phosphor_core::core::watchpoint::WatchpointCondition;
-use phosphor_mcp::args::Num;
-use phosphor_mcp::engine::{Until, WatchKind};
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::args::Num;
+use phosphor_debugger::engine::{Until, WatchKind};
+use phosphor_debugger::{Boot, Engine, Out};
 
 #[path = "common/elf.rs"]
 mod elf;
@@ -75,7 +75,7 @@ fn booted(test: &str) -> Engine {
     e
 }
 
-fn text(r: phosphor_mcp::ToolResult) -> String {
+fn text(r: phosphor_debugger::ToolResult) -> String {
     r.expect("tool succeeded")
         .into_iter()
         .filter_map(|o| match o {

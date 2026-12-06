@@ -10,9 +10,9 @@ use std::sync::atomic::AtomicBool;
 
 use phosphor_core::core::debug::ExceptionKind;
 use phosphor_core::core::watchpoint::WatchpointCondition;
-use phosphor_mcp::args::Num;
-use phosphor_mcp::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, Until, WatchKind};
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::args::Num;
+use phosphor_debugger::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, Until, WatchKind};
+use phosphor_debugger::{Boot, Engine, Out};
 
 #[path = "common/elf.rs"]
 mod elf;
@@ -33,7 +33,7 @@ fn bare() -> Engine {
     .expect("bare skyhook builds")
 }
 
-fn text(r: phosphor_mcp::ToolResult) -> String {
+fn text(r: phosphor_debugger::ToolResult) -> String {
     let outs = r.expect("tool succeeded");
     outs.into_iter()
         .filter_map(|o| match o {

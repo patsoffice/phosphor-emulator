@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use phosphor_core::core::debug_trace::DebugEventKind;
-use phosphor_mcp::engine::{HangCheck, Stop, Target};
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::engine::{HangCheck, Stop, Target};
+use phosphor_debugger::{Boot, Engine, Out};
 
 const IMAGE_LEN: usize = 0x88000;
 const MARKER: u32 = 0x40_0010;
@@ -57,7 +57,7 @@ fn booted(path: &std::path::Path) -> Engine {
     e
 }
 
-fn text(r: phosphor_mcp::ToolResult) -> String {
+fn text(r: phosphor_debugger::ToolResult) -> String {
     r.expect("tool succeeded")
         .into_iter()
         .filter_map(|o| match o {

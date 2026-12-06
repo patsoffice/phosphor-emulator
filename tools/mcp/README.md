@@ -402,9 +402,13 @@ default is `["fault"]`.
 ## Tests
 
 ```bash
-cargo test -p phosphor-mcp
-PHOSPHOR_SKYHOOK_ZIP=../project-skyhook/build/skyhook.zip cargo test -p phosphor-mcp
+cargo test -p phosphor-debugger -p phosphor-mcp
+PHOSPHOR_SKYHOOK_ZIP=../project-skyhook/build/skyhook.zip cargo test -p phosphor-debugger
 ```
+
+The engine and its in-process tests live in `tools/debugger`
+(`phosphor-debugger`), a synchronous crate the server wraps; this crate
+keeps the transport and the stdio test.
 
 The in-process tests drive the tool layer on Skyhook built with no ROMs, poking
 a few 68000 instructions into its blank ROM where a test needs the CPU to write

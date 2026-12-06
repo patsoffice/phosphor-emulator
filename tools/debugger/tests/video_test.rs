@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::{Boot, Engine, Out};
 
 fn bare(machine: &str) -> Engine {
     Engine::new(

@@ -1,9 +1,9 @@
 //! The tool layer: one booted machine and the bookkeeping the tools need.
 //!
 //! Every tool is a synchronous method here returning text or a PNG, so the
-//! whole surface is testable in-process without a transport. The server
-//! ([`crate::server`]) only parses arguments, hands a closure to the session
-//! thread ([`crate::worker`]) and wraps what comes back.
+//! whole surface is testable in-process without a transport. A host (the
+//! phosphor-mcp server, or the frontend) only parses arguments, calls in on
+//! the thread that owns the machine, and wraps what comes back.
 //!
 //! Three invariants hold between calls:
 //!

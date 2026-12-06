@@ -13,10 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 phosphor-core = { path = "../../core" }
-phosphor-machines = { path = "../../machines" }
-phosphor-script = { path = "../script" }
+# The engine: every tool as a synchronous method.
+phosphor-debugger = { path = "../debugger" }
 # tokio, rmcp and their tree stay in this crate: nothing in core, machines,
-# harness or the frontend gains them.
+# harness, the debugger engine or the frontend gains them.
 rmcp = { version = "3.12", default-features = false, features = [
     "server",
     "macros",
@@ -30,12 +30,6 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 env_logger.workspace = true
 log.workspace = true
-object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
-# Pins a flat image's bytes for replay. Same version as the harness's, so
-# the tree carries one copy.
-sha2 = "0.11"
-# DWARF line tables and call frame information from the game's ELF files,
-# for source lines, file:line breakpoints and `where`. Pure Rust.
-gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
-# The `history` export and `replay` import (already in the tree via rmcp).
+
+[dev-dependencies]
 serde_json = "1"

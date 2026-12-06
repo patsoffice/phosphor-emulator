@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::{Boot, Engine, Out};
 
 fn skyhook() -> Option<Engine> {
     let Ok(zip) = std::env::var("PHOSPHOR_SKYHOOK_ZIP") else {
@@ -51,7 +51,7 @@ fn screenshot_and_run_to_frame_match_a_straight_run() {
     );
 }
 
-fn text(r: phosphor_mcp::ToolResult) -> String {
+fn text(r: phosphor_debugger::ToolResult) -> String {
     r.expect("tool succeeded")
         .into_iter()
         .filter_map(|o| match o {
@@ -96,7 +96,7 @@ fn the_build_elf_files_name_the_game() {
     e.run_frames(FRAMES, false).unwrap();
 
     let vblank = e
-        .addr_arg(0, &phosphor_mcp::args::Num::from("_vblank"), "addr")
+        .addr_arg(0, &phosphor_debugger::args::Num::from("_vblank"), "addr")
         .expect("_vblank is a symbol");
     let d = text(e.disassemble(0, Some(vblank), 4));
     eprintln!("{d}");

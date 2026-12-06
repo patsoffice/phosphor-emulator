@@ -383,7 +383,7 @@ files carry what.
   all gcc emits for the 68000.
 
 The test fixture is a three-deep call chain built by gcc with the game's own
-flags plus `-g` (`tools/mcp/tests/fixtures/lines`, rebuilt by its
+flags plus `-g` (`tools/debugger/tests/fixtures/lines`, rebuilt by its
 `build.sh`), turned into a Marble flat image in the test and run, so the
 assertions are against the line tables and frames gcc actually emits.
 

@@ -1254,6 +1254,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "phosphor-debugger"
+version = "0.1.0"
+dependencies = [
+ "gimli",
+ "log",
+ "object",
+ "phosphor-core",
+ "phosphor-machines",
+ "phosphor-script",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "phosphor-disasm"
 version = "0.1.0"
 dependencies = [
@@ -1330,17 +1346,13 @@ dependencies = [
  "base64",
  "clap",
  "env_logger",
- "gimli",
  "log",
- "object",
  "phosphor-core",
- "phosphor-machines",
- "phosphor-script",
+ "phosphor-debugger",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-util",
 ]

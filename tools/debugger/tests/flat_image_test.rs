@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use phosphor_core::core::watchpoint::WatchpointCondition;
-use phosphor_mcp::engine::WatchKind;
-use phosphor_mcp::{Boot, Engine, Out};
+use phosphor_debugger::engine::WatchKind;
+use phosphor_debugger::{Boot, Engine, Out};
 
 #[path = "common/elf.rs"]
 mod elf;
@@ -64,7 +64,7 @@ fn bare(machine: &str, elfs: Vec<PathBuf>) -> Engine {
     .expect("the bare machine builds")
 }
 
-fn text(r: phosphor_mcp::ToolResult) -> String {
+fn text(r: phosphor_debugger::ToolResult) -> String {
     r.expect("tool succeeded")
         .into_iter()
         .filter_map(|o| match o {

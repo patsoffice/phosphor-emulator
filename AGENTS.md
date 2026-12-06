@@ -108,6 +108,8 @@ cargo run --release -p phosphor-bench -- --roms /path/to/roms   # Benchmark emul
 | `phosphor-cpu-validation`  | Test vector generation & validation       | phosphor-core, serde, serde_json, rand, flate2        |
 | `phosphor-disasm`          | Standalone ROM disassembler CLI           | phosphor-core, phosphor-machines, phosphor-harness, clap |
 | `phosphor-script`          | Rhai scripting over a booted machine      | phosphor-core, phosphor-machines, phosphor-harness, rhai |
+| `phosphor-debugger`        | The debugger engine: every MCP tool as a synchronous method, no async runtime | phosphor-core, phosphor-machines, phosphor-script, gimli, object |
+| `phosphor-mcp`             | MCP server over stdio for agents          | phosphor-debugger, rmcp, tokio                        |
 | `phosphor-bench`           | Headless emulation throughput benchmark   | phosphor-harness, clap                                |
 | `phosphor-sound-compare`   | Discrete-voice capture (`sndcmp`) + the coverage catalog in `targets.toml` | phosphor-core, phosphor-machines, phosphor-harness |
 | `cross-validation`         | C++ cross-validate against ref emulators  | (non-Cargo, uses Makefile)                            |
