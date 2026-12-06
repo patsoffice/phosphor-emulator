@@ -1982,6 +1982,7 @@ pub fn run(
                 event_pump,
                 view_aspect,
                 quit: false,
+                input_dropped: false,
             }));
             let hook = {
                 let p = Rc::clone(&presenter);
@@ -1996,8 +1997,10 @@ pub fn run(
             (video, framebuffer, vector_renderer, event_pump) =
                 (p.video, p.framebuffer, p.vector_renderer, p.event_pump);
             log::debug!("debug socket: served {tool}");
-            // Input that arrived during the call was dropped with its events.
-            pending_resync = true;
+            // Input that arrived during the call was dropped with its events;
+            // a resync re-asserts what is held. Only then, since a resync
+            // logs every binding into the engine's history.
+            pending_resync |= p.input_dropped;
             if p.quit {
                 break 'main;
             }
@@ -2013,9 +2016,12 @@ pub fn run(
         }
     }
 
-    // Reclaim the machine from the session (drop the console handle so the Rc is
-    // unique) for shutdown bookkeeping and to hand back to the caller.
+    // Reclaim the machine from the session (drop the console handle and the
+    // debug socket's engine, which share it, so the Rc is unique) for
+    // shutdown bookkeeping and to hand back to the caller. The socket file
+    // goes with the engine.
     drop(console_scope);
+    drop(debug_attach);
     let mut machine = Rc::try_unwrap(session)
         .ok()
         .expect("session still referenced at shutdown")
@@ -2119,6 +2125,9 @@ struct AgentPresenter {
     event_pump: sdl3::EventPump,
     view_aspect: f32,
     quit: bool,
+    /// Whether input events were dropped during the call, which leaves held
+    /// keys out of step with the machine until a resync.
+    input_dropped: bool,
 }
 
 impl AgentPresenter {
@@ -2126,9 +2135,29 @@ impl AgentPresenter {
         // Keep the window responsive. Other input is dropped: the agent is
         // driving, and the loop resyncs held keys after the call.
         for event in self.event_pump.poll_iter() {
-            if matches!(event, Event::Quit { .. }) {
-                self.quit = true;
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            match event {
+                Event::Quit { .. } => {
+                    self.quit = true;
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // What a resync re-asserts: held keys, buttons and sticks.
+                // A stick counts only past the deadzone: a resting stick
+                // streams small noise that no binding acts on. Mouse motion is
+                // relative and is not resynced, and the rest (window, display,
+                // clipboard) holds nothing.
+                Event::GamepadAxisMotion { value, .. }
+                    if f32::from(value).abs() / 32_768.0 <= input::STICK_DEADZONE_NORM => {}
+                Event::KeyDown { .. }
+                | Event::KeyUp { .. }
+                | Event::MouseButtonDown { .. }
+                | Event::MouseButtonUp { .. }
+                | Event::GamepadButtonDown { .. }
+                | Event::GamepadButtonUp { .. }
+                | Event::GamepadAxisMotion { .. } => {
+                    log::debug!("debug socket: input dropped during a call: {event:?}");
+                    self.input_dropped = true;
+                }
+                _ => {}
             }
         }
         let mark =

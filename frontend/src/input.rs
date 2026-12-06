@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Deadzone threshold for analog sticks acting as digital directions
 /// (±10000 of the ±32768 axis range, ~30%), expressed as a normalized fraction.
-const STICK_DEADZONE_NORM: f32 = 10_000.0 / 32_768.0;
+pub(crate) const STICK_DEADZONE_NORM: f32 = 10_000.0 / 32_768.0;
 
 /// Analog sensitivity multiplier when the user has not chosen one.
 const DEFAULT_SCALE: f32 = 1.0;
