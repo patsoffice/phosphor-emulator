@@ -32,7 +32,7 @@ use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::debug_hang::HangDetector;
 use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind};
 use phosphor_core::core::debug_video::VideoTable;
-use phosphor_core::core::machine::{FrontendMachine, MachineCore};
+use phosphor_core::core::machine::{FrontendMachine, InputEvent, InputId, MachineCore};
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use phosphor_machines::MarbleSystem;
 use phosphor_machines::registry;
@@ -430,6 +430,11 @@ fn text(s: String) -> ToolResult {
 /// save slot, which cannot be exact here (a load restarts the 68000's
 /// instruction in progress).
 ///
+/// The last four come only from a host driving the machine itself (the
+/// frontend's player): an analog stick, a release of every control when the
+/// window loses focus, the reset button, and a DIP change. They are logged for
+/// the same reason pokes are.
+///
 /// The serialized form is the `history` export, so a field renamed here
 /// breaks histories saved by an earlier server.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -451,6 +456,16 @@ enum Logged {
     Marker {
         label: String,
     },
+    Absolute {
+        name: String,
+        value: f32,
+    },
+    ReleaseAll,
+    Reset,
+    Dip {
+        bank: usize,
+        value: u8,
+    },
 }
 
 impl std::fmt::Display for Logged {
@@ -468,6 +483,10 @@ impl std::fmt::Display for Logged {
                 )
             }
             Logged::Marker { label } => write!(f, "marker {label:?}"),
+            Logged::Absolute { name, value } => write!(f, "{name} at {value:+.3}"),
+            Logged::ReleaseAll => write!(f, "release every control"),
+            Logged::Reset => write!(f, "reset button"),
+            Logged::Dip { bank, value } => write!(f, "DIP bank {bank} = ${value:02X}"),
         }
     }
 }
@@ -742,6 +761,12 @@ pub struct Engine {
     /// [`Boot::build_digest`] of what is booted, taken when it was booted,
     /// so a replay after a rebuild can say the build changed.
     build: Option<[u8; 32]>,
+    /// What happened in frames a host ran itself (a watchdog fire, hits past
+    /// the cap), told at the top of the agent's next run report.
+    host_notes: Vec<String>,
+    /// Why the timeline can no longer be replayed exactly (a save state was
+    /// loaded), until the next rebuild starts a new one.
+    unreplayable: Option<String>,
 }
 
 impl Engine {
@@ -794,6 +819,8 @@ impl Engine {
             stop_at: None,
             exceptions_seen: Vec::new(),
             exceptions: VecDeque::new(),
+            host_notes: Vec::new(),
+            unreplayable: None,
         };
         engine.track_fresh_machine();
         Ok(engine)
@@ -1060,11 +1087,31 @@ impl Engine {
 
     fn apply(&mut self, rec: &Logged) -> Result<(), String> {
         let mut s = self.s();
+        // These act on the machine directly. A reset through the session
+        // would also zero its frame counter, which is the engine's timeline.
+        match rec {
+            Logged::ReleaseAll => {
+                s.machine_mut().release_all_inputs();
+                return Ok(());
+            }
+            Logged::Reset => {
+                s.machine_mut().reset();
+                return Ok(());
+            }
+            Logged::Dip { bank, value } => {
+                s.machine_mut().set_dip_bank_value(*bank, *value);
+                return Ok(());
+            }
+            _ => {}
+        }
         let mut m = s.mutate()?;
         match rec {
             Logged::Button { name, pressed } => m.input(name, *pressed),
             Logged::Relative { name, delta } => m.input_relative(name, *delta),
-            Logged::Marker { .. } => Ok(()),
+            Logged::Absolute { name, value } => m.input_axis(name, *value),
+            Logged::Marker { .. } | Logged::ReleaseAll | Logged::Reset | Logged::Dip { .. } => {
+                Ok(())
+            }
             Logged::Poke { cpu, addr, bytes } => {
                 for (i, &b) in bytes.iter().enumerate() {
                     m.poke(*cpu, addr.wrapping_add(i as u32), b)?;
@@ -1367,6 +1414,7 @@ impl Engine {
     /// differently, and warns that logged pokes carry the old build's
     /// addresses.
     pub fn reload_replay(&mut self, to: Option<Target>) -> ToolResult {
+        self.replayable()?;
         let was = self.pos();
         let old_build = self.build;
         if let Some(Target::Marker(label)) = &to {
@@ -1397,8 +1445,20 @@ impl Engine {
         self.boot = boot;
         if !keep_log {
             self.log.clear();
+            self.unreplayable = None;
         }
         self.install(session)
+    }
+
+    /// An error when the timeline cannot be replayed exactly.
+    fn replayable(&self) -> Result<(), String> {
+        match &self.unreplayable {
+            Some(why) => Err(format!(
+                "the history cannot be replayed exactly: {why}; reload (or a hard reset in \
+                 the frontend) starts a new timeline"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// One line saying whether a replay goes onto the build `old` was taken
@@ -1492,6 +1552,152 @@ impl Engine {
         text(s)
     }
 
+    // ----- host hooks ----------------------------------------------------------
+    //
+    // A host that drives the machine itself (the frontend, with its player at
+    // the controls) calls these instead of touching the machine, so the
+    // engine's timeline counts its frames and its history holds what the
+    // player did. Each applies the action as well as logging it. They act with
+    // the session's movie lock lifted: the lock refuses an agent's changes
+    // during a take, and these are the player's, which a take records.
+
+    /// Run `f` with the session's lock lifted, then put it back.
+    fn as_host<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let was = self.s().is_locked();
+        self.s().set_locked(false);
+        let r = f(self);
+        self.s().set_locked(was);
+        r
+    }
+
+    /// Run one frame for the host. Logged events due in it are delivered;
+    /// watch hits wait for the agent's next run report (at most
+    /// [`MAX_HITS`]), and so does a watchdog fire.
+    pub fn host_frame(&mut self) -> Result<(), String> {
+        self.as_host(|e| {
+            e.stop_at = None;
+            e.finish_frame()?;
+            let frame = e.frame();
+            let mut dropped = 0usize;
+            for hit in e.take_hits()? {
+                if e.pending_hits.len() < MAX_HITS {
+                    e.pending_hits.push((frame, hit));
+                } else {
+                    dropped += 1;
+                }
+            }
+            if dropped > 0 {
+                e.host_notes.push(format!(
+                    "dropped {dropped} watch hit(s) in frame {frame}, which the host ran: the \
+                     queue for your next report was full"
+                ));
+            }
+            e.poll_exceptions();
+            e.sample_pcs(frame);
+            if e.observe_watchdog(frame).is_some() {
+                e.host_notes.push(format!(
+                    "the watchdog fired in frame {frame}, which the host ran"
+                ));
+            }
+            e.deliver_due()
+        })
+    }
+
+    /// Log and apply a player's input. Unlike an agent's input, it drops
+    /// nothing logged for later: the player pressing a key does not cancel
+    /// the release of a press the agent timed.
+    pub fn host_input(&mut self, event: InputEvent) -> Result<(), String> {
+        let rec = match event {
+            InputEvent::Button { id, pressed } => Logged::Button {
+                name: self.control_name(id)?,
+                pressed,
+            },
+            InputEvent::Relative { id, delta } => Logged::Relative {
+                name: self.control_name(id)?,
+                delta,
+            },
+            InputEvent::Absolute { id, value } => Logged::Absolute {
+                name: self.control_name(id)?,
+                value,
+            },
+        };
+        self.host_event(rec)
+    }
+
+    /// The stable name of the control a host's event addresses.
+    fn control_name(&self, id: InputId) -> Result<String, String> {
+        self.s()
+            .machine()
+            .input_controls()
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.stable_name.to_string())
+            .ok_or_else(|| format!("input {id:?} is not one of this machine's controls"))
+    }
+
+    /// Log and apply the release of every control (the window lost focus).
+    pub fn host_release_all(&mut self) -> Result<(), String> {
+        self.host_event(Logged::ReleaseAll)
+    }
+
+    /// Log and apply the reset button.
+    pub fn host_reset(&mut self) -> Result<(), String> {
+        self.host_event(Logged::Reset)
+    }
+
+    /// Log and apply a whole DIP bank byte.
+    pub fn host_dip(&mut self, bank: usize, value: u8) -> Result<(), String> {
+        self.host_event(Logged::Dip { bank, value })
+    }
+
+    /// Log and apply a memory edit from the host's own debugger.
+    pub fn host_poke(&mut self, cpu: usize, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.host_event(Logged::Poke {
+            cpu,
+            addr,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// Apply `rec` now and log it at the current place, keeping what is
+    /// logged for later.
+    fn host_event(&mut self, rec: Logged) -> Result<(), String> {
+        self.as_host(|e| {
+            e.apply(&rec)?;
+            let now = e.pos();
+            e.log.insert(e.cursor, (now, rec));
+            e.cursor += 1;
+            Ok(())
+        })
+    }
+
+    /// The host replaced the machine with a fresh build (a hard reset, a movie
+    /// arm): a new timeline from power-on. `boot` builds that machine again.
+    /// The history is cleared, as `reload` clears it; watches are re-armed on
+    /// the new machine.
+    pub fn host_rebuilt(&mut self, boot: Boot) -> Result<(), String> {
+        self.build = boot.build_digest();
+        self.boot = boot;
+        self.log.clear();
+        self.unreplayable = None;
+        self.stop_at = None;
+        self.cursor = 0;
+        self.track_fresh_machine();
+        self.as_host(|e| e.arm_watches())
+    }
+
+    /// The host loaded a save state. It cannot be replayed from a cold
+    /// boot, so the history stops being a way back until the next rebuild.
+    pub fn host_state_loaded(&mut self) {
+        let frame = self.frame();
+        self.unreplayable = Some(format!("a save state was loaded at frame {frame}"));
+        self.stop_at = None;
+        self.host_notes.push(format!(
+            "a save state was loaded at frame {frame}: run_to_frame and reload {{replay}} are \
+             refused until a rebuild starts a new timeline"
+        ));
+    }
+
     /// `run_frames`.
     pub fn run_frames(&mut self, n: u64, stop_on_watchdog: bool) -> ToolResult {
         self.run_frames_checked(n, stop_on_watchdog, None)
@@ -1522,6 +1728,7 @@ impl Engine {
 
     /// `run_to_frame` to a frame or a marker.
     pub fn run_to(&mut self, target: &Target) -> ToolResult {
+        self.replayable()?;
         if let Target::Marker(label) = target {
             self.marker_at(label)?;
         }
@@ -1927,8 +2134,13 @@ impl Engine {
         self.deliver_due()?;
 
         let end = self.frame();
-        let mut s = format!(
-            "ran {} frame(s): frame {start} -> {end}; stopped: {}\n",
+        let mut s: String = std::mem::take(&mut self.host_notes)
+            .into_iter()
+            .map(|n| format!("{n}\n"))
+            .collect();
+        let _ = writeln!(
+            s,
+            "ran {} frame(s): frame {start} -> {end}; stopped: {}",
             end - start,
             stop.label()
         );

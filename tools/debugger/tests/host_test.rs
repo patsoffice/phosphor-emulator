@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use phosphor_core::core::machine::{InputEvent, InputId};
 use phosphor_debugger::{Boot, Engine, HostBuild, Out};
 use phosphor_machines::registry;
 use phosphor_script::DebugSession;
@@ -85,4 +86,166 @@ fn a_host_boot_refuses_load_image() {
     let (mut e, _, _) = attached();
     let err = e.load_image("/nonexistent.bin").unwrap_err();
     assert!(err.contains("boots this machine itself"), "{err}");
+}
+
+/// The `InputId` of a control, by its stable name.
+fn control(session: &Rc<RefCell<DebugSession>>, name: &str) -> InputId {
+    session
+        .borrow()
+        .machine()
+        .input_controls()
+        .iter()
+        .find(|c| c.stable_name == name)
+        .map(|c| c.id)
+        .unwrap()
+}
+
+#[test]
+fn host_frames_count_on_the_timeline_and_deliver_what_the_agent_timed() {
+    let (mut e, session, _) = attached();
+    text(e.input("coin", true, Some(2)));
+    e.host_frame().unwrap();
+    e.host_frame().unwrap();
+    assert_eq!(e.frame(), 2);
+    let h = text(e.history(false));
+    assert!(h.contains("history: 2 event(s), 2 delivered"), "{h}");
+
+    // The player pressing another control drops nothing the agent timed.
+    text(e.input("coin", true, Some(5)));
+    let start = control(&session, "p1_start");
+    e.host_input(InputEvent::Button {
+        id: start,
+        pressed: true,
+    })
+    .unwrap();
+    let h = text(e.history(false));
+    assert!(h.contains("p1_start press"), "{h}");
+    assert!(h.contains("* frame      7 +      0  coin release"), "{h}");
+}
+
+/// Everything the player does replays: the history rebuilds the machine
+/// byte for byte at the same frame.
+#[test]
+fn the_players_actions_replay_exactly() {
+    let (mut e, session, _) = attached();
+    let start = control(&session, "p1_start");
+    let x = control(&session, "p1_trackball_x");
+    for f in 0..12 {
+        match f {
+            2 => e
+                .host_input(InputEvent::Button {
+                    id: start,
+                    pressed: true,
+                })
+                .unwrap(),
+            3 => e
+                .host_input(InputEvent::Relative { id: x, delta: 6.0 })
+                .unwrap(),
+            4 => e.host_release_all().unwrap(),
+            5 => e.host_poke(0, RAM, &[0x12, 0x34]).unwrap(),
+            6 => e.host_dip(0, 0x5A).unwrap(),
+            7 => e.host_reset().unwrap(),
+            _ => {}
+        }
+        e.host_frame().unwrap();
+    }
+    let straight = e.session().save_state().unwrap();
+    let h = text(e.history(false));
+    for want in [
+        "p1_start press",
+        "p1_trackball_x +6",
+        "release every control",
+        "poke 2 byte(s) at $400000",
+        "DIP bank 0 = $5A",
+        "reset button",
+    ] {
+        assert!(h.contains(want), "{want}: {h}");
+    }
+
+    text(e.run_to_frame(12));
+    assert!(
+        e.session().save_state().unwrap() == straight,
+        "the replay rebuilt the same machine"
+    );
+}
+
+#[test]
+fn hits_and_watchdog_fires_in_host_frames_reach_the_agents_next_report() {
+    let (mut e, _, _) = attached();
+    text(e.watch(
+        0,
+        RAM,
+        1,
+        phosphor_debugger::engine::WatchKind::Write,
+        phosphor_core::core::watchpoint::WatchpointCondition::Always,
+    ));
+    // A loop at $100 storing D0 to the watched word: the blank ROM's zeros
+    // decode as ORI and slide the CPU into it. (A debugger poke itself
+    // raises no hit; the CPU's stores do.)
+    e.host_poke(
+        0,
+        0x100,
+        &[0x33, 0xC0, 0x00, 0x40, 0x00, 0x00, 0x52, 0x40, 0x60, 0xF6],
+    )
+    .unwrap();
+    // Bare Skyhook never kicks its watchdog, which fires every eight frames.
+    for _ in 0..9 {
+        e.host_frame().unwrap();
+    }
+    let r = text(e.run_frames(1, false));
+    assert!(
+        r.contains("the watchdog fired in frame 8, which the host ran"),
+        "{r}"
+    );
+    assert!(
+        r.contains("watchpoint hits:") && r.contains("W $400000"),
+        "{r}"
+    );
+    let again = text(e.run_frames(1, false));
+    assert!(!again.contains("which the host ran"), "told once: {again}");
+}
+
+#[test]
+fn a_loaded_state_ends_replay_until_a_rebuild() {
+    let (mut e, session, builds) = attached();
+    e.host_frame().unwrap();
+    e.host_state_loaded();
+    let err = e.run_to_frame(1).unwrap_err();
+    assert!(err.contains("a save state was loaded at frame 1"), "{err}");
+    assert!(e.reload_replay(None).is_err());
+    let r = text(e.run_frames(1, false));
+    assert!(r.contains("refused until a rebuild"), "{r}");
+
+    // The host rebuilds (a hard reset): a new timeline from power-on.
+    let fresh = DebugSession::from_machine({
+        let mut m = (registry::find("skyhook").unwrap().create_bare)();
+        m.reset();
+        m
+    });
+    *session.borrow_mut() = fresh;
+    e.host_rebuilt(host_boot(builds)).unwrap();
+    assert_eq!(e.frame(), 0);
+    text(e.run_frames(2, false));
+    text(e.run_to_frame(1));
+}
+
+/// During a movie take the session is locked against the agent, but the
+/// player's actions and frames still go through and are logged.
+#[test]
+fn the_movie_lock_refuses_the_agent_but_not_the_player() {
+    let (mut e, session, _) = attached();
+    session.borrow_mut().set_locked(true);
+    let start = control(&session, "p1_start");
+    e.host_input(InputEvent::Button {
+        id: start,
+        pressed: true,
+    })
+    .unwrap();
+    e.host_frame().unwrap();
+    assert!(session.borrow().is_locked(), "the lock is put back");
+    assert!(
+        e.write_memory(0, RAM, &[1]).is_err(),
+        "the agent is refused"
+    );
+    assert!(text(e.history(false)).contains("p1_start press"));
 }
