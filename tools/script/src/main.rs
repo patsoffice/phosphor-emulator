@@ -58,6 +58,22 @@ enum Command {
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
     },
+    /// List registered machines (one per line), or one machine's ROM
+    /// revisions when given a name — the same registry `run` boots from,
+    /// so every name printed here is a valid `--machine` value.
+    Machines {
+        /// Machine to list revisions for (a registry name).
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// List the Rhai API: every global function and `Machine` method the
+    /// script engine registers, as generated signatures. Generated from
+    /// the live engine, so it cannot drift from what scripts can call.
+    Api {
+        /// Emit a JSON array of signature strings instead of one per line.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -98,7 +114,111 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 no_verify,
             )
         }
+        Command::Machines { name } => match name.as_deref() {
+            Some(n) => list_revisions(n),
+            None => Ok(list_machines()),
+        },
+        Command::Api { json } => {
+            if json {
+                api_json()
+            } else {
+                Ok(api_text())
+            }
+        }
     }
+}
+
+/// Every registered machine, one per line. [`registry::all`](phosphor_machines::registry::all)
+/// sorts by name, so the listing is stable.
+fn list_machines() -> String {
+    let mut out = String::new();
+    for entry in phosphor_machines::registry::all() {
+        out.push_str(entry.name);
+        out.push('\n');
+    }
+    out
+}
+
+/// One machine's declared ROM revisions: default first and marked, with alias
+/// names. Every set name printed here is a valid `--rom-set` value. Same
+/// shape as the frontend's `phosphor <machine> --list`.
+fn list_revisions(name: &str) -> Result<String, String> {
+    let entry = phosphor_machines::registry::find(name).ok_or_else(|| {
+        let avail: Vec<&str> = phosphor_machines::registry::all()
+            .iter()
+            .map(|e| e.name)
+            .collect();
+        format!("unknown machine '{name}'; available: {}", avail.join(", "))
+    })?;
+    let mut out = format!("{} ROM sets (default first):\n", entry.name);
+    for (i, rev) in entry.revisions.iter().enumerate() {
+        out.push_str(&format!("  {}", rev.set()));
+        let mut notes = Vec::new();
+        if i == 0 {
+            notes.push("default".to_string());
+        }
+        if !rev.aliases().is_empty() {
+            notes.push(format!("aliases: {}", rev.aliases().join(", ")));
+        }
+        if !notes.is_empty() {
+            out.push_str(&format!(" ({})", notes.join("; ")));
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Every function the script engine registers, one signature per line,
+/// sorted. Generated from the live engine, so the listing is what scripts
+/// can actually call — including overloads, one line each.
+fn api_text() -> String {
+    let mut out = String::new();
+    for s in api_signatures() {
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out
+}
+
+/// [`api_text`] as a JSON array of signature strings.
+fn api_json() -> Result<String, String> {
+    serde_json::to_string_pretty(&api_signatures()).map_err(|e| format!("encoding API list: {e}"))
+}
+
+/// Generated, cleaned signatures for every registered function, sorted.
+fn api_signatures() -> Vec<String> {
+    let mut sigs: Vec<String> = build_engine()
+        .gen_fn_signatures(false)
+        .into_iter()
+        .map(|s| clean_signature(&s))
+        .collect();
+    sigs.sort();
+    sigs
+}
+
+/// Render one generated signature the way the README documents bindings:
+/// the `Machine` handle by its registered name rather than its Rust handle
+/// type, Rhai containers by their script names, and the fallible bindings
+/// with a `throws` marker (a script `Err` surfaces as a thrown runtime
+/// error). The shapes here are exactly the ones `register_machine`
+/// produces, so an unknown shape passes through untouched rather than
+/// being half-rewritten.
+fn clean_signature(s: &str) -> String {
+    let s = s.replace(
+        "alloc::rc::Rc<core::cell::RefCell<phosphor_script::session::DebugSession>>",
+        "Machine",
+    );
+    let s = s.replace("alloc::vec::Vec<rhai::types::dynamic::Dynamic>", "Array");
+    let s = s.replace("alloc::vec::Vec<u8>", "Blob");
+    const RESULT: &str = " -> core::result::Result<";
+    const ERR: &str = ",alloc::boxed::Box<rhai::types::error::EvalAltResult>>";
+    let Some(head) = s.strip_suffix(ERR) else {
+        return s;
+    };
+    let Some((head, inner)) = head.split_once(RESULT) else {
+        return s;
+    };
+    format!("{head} -> {inner} throws")
 }
 
 /// Where a `run`'s Rhai source comes from.
@@ -325,5 +445,73 @@ mod tests {
     fn extra_positional_errors() {
         let err = resolve_run(None, None, args(&["capture.rhai", "/roms", "junk"])).unwrap_err();
         assert!(err.contains("unexpected extra argument"), "{err}");
+    }
+
+    #[test]
+    fn clean_signature_renders_bindings_the_readme_way() {
+        assert_eq!(
+            clean_signature(
+                "open(_: string, _: string) -> core::result::Result<alloc::rc::Rc<core::cell::RefCell<phosphor_script::session::DebugSession>>,alloc::boxed::Box<rhai::types::error::EvalAltResult>>"
+            ),
+            "open(_: string, _: string) -> Machine throws"
+        );
+        assert_eq!(
+            clean_signature(
+                "exceptions(_: &mut Machine, _: i64, _: bool, _: i64) -> core::result::Result<alloc::vec::Vec<rhai::types::dynamic::Dynamic>,alloc::boxed::Box<rhai::types::error::EvalAltResult>>"
+            ),
+            "exceptions(_: &mut Machine, _: i64, _: bool, _: i64) -> Array throws"
+        );
+        assert_eq!(
+            clean_signature(
+                "save_state(_: &mut Machine) -> core::result::Result<alloc::vec::Vec<u8>,alloc::boxed::Box<rhai::types::error::EvalAltResult>>"
+            ),
+            "save_state(_: &mut Machine) -> Blob throws"
+        );
+        // Plain returns have nothing to clean.
+        assert_eq!(
+            clean_signature("regs(_: &mut Machine, _: i64) -> map"),
+            "regs(_: &mut Machine, _: i64) -> map"
+        );
+        // Unknown shapes pass through untouched.
+        assert_eq!(clean_signature("frob(_) -> ???"), "frob(_) -> ???");
+    }
+
+    #[test]
+    fn machines_lists_the_registry() {
+        let out = list_machines();
+        assert!(out.lines().any(|l| l == "galaga"), "{out}");
+        assert!(out.lines().any(|l| l == "marblemadness"), "{out}");
+    }
+
+    #[test]
+    fn revisions_name_the_default_first() {
+        let out = list_revisions("galaga").unwrap();
+        let mut lines = out.lines();
+        assert_eq!(lines.next().unwrap(), "galaga ROM sets (default first):");
+        assert!(lines.next().unwrap().contains("(default)"), "{out}");
+        let Err(err) = list_revisions("not-a-machine") else {
+            panic!("unknown machine must fail");
+        };
+        assert!(err.contains("not-a-machine"), "{err}");
+    }
+
+    #[test]
+    fn api_lists_every_binding() {
+        let sigs = api_signatures();
+        for want in [
+            "open(_: string, _: string) -> Machine throws",
+            "open(_: string, _: string, _: string) -> Machine throws",
+            "open_lenient(_: string, _: string) -> Machine throws",
+            "open_lenient(_: string, _: string, _: string) -> Machine throws",
+            "exceptions(_: &mut Machine, _: i64, _: bool, _: i64) -> Array throws",
+        ] {
+            assert!(sigs.iter().any(|s| s == want), "{sigs:?}");
+        }
+        // The JSON form is the same list as an array.
+        let json = api_json().unwrap();
+        assert!(
+            json.starts_with('[') && json.contains("exceptions("),
+            "{json}"
+        );
     }
 }

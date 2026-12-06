@@ -245,7 +245,7 @@ This list is curated and the registry is the authority. For the full set, which
 is what `--machine` accepts:
 
 ```bash
-cargo run -p phosphor-disasm --bin disasm -- machines
+cargo run -p phosphor-script -- machines
 ```
 
 ### Macros Crate (`phosphor-macros`)

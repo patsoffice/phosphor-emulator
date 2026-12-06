@@ -18,6 +18,9 @@ phosphor-script run <script.rhai> --machine <name> <rompath>
 phosphor-script run -e '<source>' --machine <name> <rompath>  # inline, no temp file
 phosphor-script run -             --machine <name> <rompath>  # source from stdin
 phosphor-script run <script.rhai>       # no pre-bound m; the script calls open(...) itself
+phosphor-script machines                # registry names (valid --machine values)
+phosphor-script machines <name>         # that machine's ROM sets (valid --rom-set values)
+phosphor-script api [--json]            # every binding, generated from the live engine
 ```
 
 With `--machine <name> <rompath>`, a machine is booted and pre-bound as the

@@ -16,8 +16,10 @@ phosphor-core = { path = "../../core" }
 phosphor-machines = { path = "../../machines" }
 phosphor-harness = { path = "../../harness" }
 # rhai WITHOUT the `sync` feature: the engine is single-threaded, so `Machine`
-# handles may use Rc/RefCell rather than Arc/Mutex.
-rhai = "1"
+# handles may use Rc/RefCell rather than Arc/Mutex. `metadata` powers the
+# `api` subcommand's generated signature list.
+rhai = { version = "1", features = ["metadata"] }
+serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 env_logger.workspace = true
