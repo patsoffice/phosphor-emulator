@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{ToTokens, quote};
 use syn::{DeriveInput, Expr, Fields, Type, parse_macro_input};
 
 /// Derive macro that generates a `BusDebug` implementation for a struct.
@@ -41,6 +41,13 @@ use syn::{DeriveInput, Expr, Fields, Type, parse_macro_input};
 /// `#[debug_cpu]` fields in declaration order, then the `#[debug_bus]`'s),
 /// which `index = N` does not change.
 /// Device indices for `write_device_register` / `reset_device` match `devices()` order.
+///
+/// On a generic struct the parameters and `where` clause carry over, and a
+/// field whose type names a type parameter is bounded by what its attribute
+/// needs: `#[debug_cpu]` by `DebugCpu`, `#[debug_device]` by `Device` (on the
+/// element type for an array), and `#[debug_bus]` by `BusDebug`. A
+/// `#[debug_map]` field must stay concrete, because its address width is read
+/// from its type's name.
 #[proc_macro_derive(BusDebug, attributes(debug_device, debug_cpu, debug_map, debug_bus))]
 pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -61,6 +68,15 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
     let mut cpu_entries: Vec<CpuEntry> = Vec::new();
     let mut map_entries: Vec<MapEntry> = Vec::new(); // (cpu_index, field_ident, is_32) for AddressSpace fields
     let mut bus_field: Option<syn::Ident> = None; // #[debug_bus] — nested BusDebug to merge
+    // Bounds for a generic struct: one per annotated field whose type mentions
+    // a type parameter, naming the trait that attribute's generated code uses.
+    let type_params: Vec<&syn::Ident> = input.generics.type_params().map(|p| &p.ident).collect();
+    let mut predicates: Vec<syn::WherePredicate> = Vec::new();
+    let mut bound = |ty: &Type, bound: TokenStream2| {
+        if mentions_any(ty.to_token_stream(), &type_params) {
+            predicates.push(syn::parse_quote! { #ty: #bound });
+        }
+    };
 
     for field in fields {
         let field_ident = field.ident.as_ref().expect("named field");
@@ -72,6 +88,7 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                     "BusDebug allows only one #[debug_bus] field"
                 );
                 bus_field = Some(field_ident.clone());
+                bound(&field.ty, quote! { phosphor_core::core::debug::BusDebug });
                 continue;
             }
             if attr.path().is_ident("debug_device") {
@@ -80,6 +97,13 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 let name: syn::LitStr = attr
                     .parse_args()
                     .expect("debug_device expects a string literal: #[debug_device(\"Name\")]");
+                // `Device` covers both the register dispatch and the
+                // `Debuggable` cast in devices(); an array bounds its element.
+                let device_ty = match &field.ty {
+                    Type::Array(arr) => &*arr.elem,
+                    ty => ty,
+                };
+                bound(device_ty, quote! { phosphor_core::device::Device });
                 if let Some(len) = array_len(&field.ty) {
                     for i in 0..len {
                         let elem_name =
@@ -94,6 +118,8 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 let args: CpuArgs = attr
                     .parse_args()
                     .expect("debug_cpu expects: (\"Name\") or (\"Name\", read = \"method\", write = \"method\")");
+                // `DebugCpu` is a `Debuggable`, so one bound serves both casts.
+                bound(&field.ty, quote! { phosphor_core::core::debug::DebugCpu });
                 // CPUs appear in both devices() and cpus()
                 device_entries.push((args.name.clone(), quote! { self.#field_ident }, false));
                 cpu_entries.push(CpuEntry {
@@ -108,6 +134,14 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 // to CPU index N. The address width is inferred from the field
                 // type so 24/32-bit (M68000) buses route addresses untruncated.
                 let args: MapArgs = attr.parse_args().expect("debug_map expects: (cpu = N)");
+                // The width is read off the type's name, so a map whose type is
+                // a parameter would silently be taken for a 16-bit one.
+                assert!(
+                    !mentions_any(field.ty.to_token_stream(), &type_params),
+                    "{struct_name}.{field_ident}: a #[debug_map] field must have a concrete \
+                     AddressSpace16 or AddressSpace32 type, not one naming a type parameter, \
+                     because its address width is read from the type's name"
+                );
                 map_entries.push(MapEntry {
                     cpu_index: args.cpu_index,
                     field_ident: field_ident.clone(),
@@ -477,8 +511,13 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
         quote! {}
     };
 
+    let generics = with_where_predicates(&input.generics, predicates);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
     let expanded = quote! {
-        impl phosphor_core::core::debug::BusDebug for #struct_name {
+        impl #impl_generics phosphor_core::core::debug::BusDebug
+            for #struct_name #ty_generics #where_clause
+        {
             fn devices(&self) -> Vec<(&str, &dyn phosphor_core::core::debug::Debuggable)> {
                 #[allow(unused_mut)]
                 let mut items: Vec<(&str, &dyn phosphor_core::core::debug::Debuggable)> =
@@ -942,6 +981,21 @@ fn pascal_to_screaming_snake(s: &str) -> String {
 /// Ids are assigned by hand. Hashing field names was rejected: a rename would
 /// silently change the wire.
 ///
+/// # Generic structs
+///
+/// Type, const and lifetime parameters and a struct's own `where` clause carry
+/// over to the impl. Bounds are inferred only where a type parameter reaches
+/// `Saveable::save_state`, and they go on the type actually delegated to: a
+/// field `C`, `Box<C>`, `[C; 2]` or (under TLV) `Option<C>` adds
+/// `C: Saveable`, a field `C::Ports` adds `C::Ports: Saveable`, and an inline
+/// field such as `[u8; N]` adds nothing. A non-generic struct expands exactly as
+/// it did before parameters were supported.
+///
+/// A `PhantomData` field writes and reads nothing and needs no `#[save_skip]`;
+/// under TLV it takes no id. It neither consumes a component tag nor bounds its
+/// parameter, so a `{ cpu, board, PhantomData<G> }` wrapper derives with any
+/// `G`.
+///
 /// # Fieldless enums
 ///
 /// Deriving on an enum whose variants all carry no data writes one byte: the
@@ -1026,8 +1080,13 @@ pub fn derive_saveable(input: TokenStream) -> TokenStream {
         gen_positional_body(struct_name, fields)
     };
 
+    let generics = with_where_predicates(&input.generics, saveable_bounds(&input.generics, fields));
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
     let expanded = quote! {
-        impl phosphor_core::prelude::Saveable for #struct_name {
+        impl #impl_generics phosphor_core::prelude::Saveable
+            for #struct_name #ty_generics #where_clause
+        {
             fn save_state(&self, w: &mut phosphor_core::prelude::StateWriter) {
                 #version_write
                 #save_body
@@ -1166,7 +1225,7 @@ fn gen_positional_body(
     let mut next_tag: u16 = 1;
 
     for field in fields {
-        if !matches!(parse_save_skip(&field.attrs), SaveSkip::None) {
+        if !matches!(parse_save_skip(&field.attrs), SaveSkip::None) || is_phantom_data(&field.ty) {
             continue;
         }
         let ident = field.ident.as_ref().expect("named field");
@@ -1226,6 +1285,15 @@ fn gen_tlv_body(
         }
         let ident = field.ident.as_ref().expect("named field");
         let path = format!("{struct_name}.{ident}");
+
+        if is_phantom_data(&field.ty) {
+            if has_save_id_attr(&field.attrs) {
+                panic!(
+                    "{path}: a PhantomData field writes nothing, so it takes no #[save(id = ...)]"
+                );
+            }
+            continue;
+        }
 
         let spec = parse_save_id(&field.attrs).unwrap_or_else(|| {
             panic!("{path}: #[save_tlv] structs need #[save(id = N)] on every saved field")
@@ -1890,4 +1958,130 @@ fn generic_inner_type(seg: &syn::PathSegment) -> Option<&Type> {
         Some(syn::GenericArgument::Type(inner)) => Some(inner),
         _ => None,
     }
+}
+
+/// Whether a field is a `PhantomData`: a marker holding no state, which the
+/// Saveable derive writes and reads nothing for. That is what lets a wrapper
+/// carry a type parameter only its methods use.
+fn is_phantom_data(ty: &Type) -> bool {
+    let Type::Path(path) = ty else { return false };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "PhantomData")
+}
+
+// -- Generic structs ---------------------------------------------------------
+
+/// The `where` predicates a generic `Saveable` impl needs, inferred the way
+/// serde's derive does it: one per type that is handed to
+/// `Saveable::save_state` and mentions a type parameter.
+///
+/// The bound goes on the type actually delegated to, not on the declared field
+/// type, so `Box<C>` and `[C; 2]` bound `C`, an associated type such as
+/// `C::Ports` bounds itself, and an inline field (`[u8; N]`, a primitive) bounds
+/// nothing. A non-generic struct gets no predicates at all, so its impl is the
+/// same tokens as before generics were supported.
+fn saveable_bounds(
+    generics: &syn::Generics,
+    fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+) -> Vec<syn::WherePredicate> {
+    let params: Vec<&syn::Ident> = generics.type_params().map(|p| &p.ident).collect();
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let mut delegated = Vec::new();
+    for field in fields {
+        if !matches!(parse_save_skip(&field.attrs), SaveSkip::None) {
+            continue;
+        }
+        // An `Option<T>` field (TLV only) hands its `T` over whole.
+        match option_inner_type(&field.ty) {
+            Some(inner) => delegated.push(inner.clone()),
+            None => saveable_delegates(&field.ty, &mut delegated),
+        }
+    }
+    delegated
+        .into_iter()
+        .filter(|ty| mentions_any(ty.to_token_stream(), &params))
+        .map(|ty| syn::parse_quote! { #ty: phosphor_core::prelude::Saveable })
+        .collect()
+}
+
+/// Push the types a value of type `ty` hands to `Saveable::save_state`.
+///
+/// Mirrors [`gen_place_io`]: primitives, `Vec<u8>` and `PhantomData` are
+/// written inline or not at all, a `Box` is transparent, an array delegates per
+/// element, and anything else is delegated to whole.
+fn saveable_delegates(ty: &Type, out: &mut Vec<Type>) {
+    match ty {
+        Type::Array(arr) => saveable_element_delegates(&arr.elem, out),
+        Type::Path(path) => {
+            if is_primitive_type(ty) || is_phantom_data(ty) {
+                return;
+            }
+            let seg = path.path.segments.last().expect("non-empty path");
+            match seg.ident.to_string().as_str() {
+                "Box" => {
+                    if let Some(inner) = generic_inner_type(seg) {
+                        saveable_delegates(inner, out);
+                    }
+                }
+                "Vec" => {}
+                _ => out.push(ty.clone()),
+            }
+        }
+        _ => out.push(ty.clone()),
+    }
+}
+
+/// Push the type an array element hands to `Saveable::save_state`, mirroring
+/// [`gen_array_element_io`]: nested arrays loop, tuples of primitives and
+/// primitives are inline, and any other element is delegated to as it stands
+/// (a `Box<C>` element is handed over as a `Box<C>`).
+fn saveable_element_delegates(elem: &Type, out: &mut Vec<Type>) {
+    match elem {
+        Type::Array(inner) => saveable_element_delegates(&inner.elem, out),
+        Type::Tuple(_) => {}
+        _ if is_primitive_type(elem) => {}
+        _ => out.push(elem.clone()),
+    }
+}
+
+/// Whether a type's tokens name any of `params`, looking inside every group so
+/// `Box<C>`, `[C; 2]` and `<C as Trait>::Ports` all count.
+///
+/// A token match can over-report (a path segment that happens to share a
+/// parameter's name), which costs nothing: the bound it adds is one the impl
+/// body needs to hold anyway.
+fn mentions_any(tokens: TokenStream2, params: &[&syn::Ident]) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => params.iter().any(|p| ident == **p),
+        proc_macro2::TokenTree::Group(group) => mentions_any(group.stream(), params),
+        _ => false,
+    })
+}
+
+/// `generics` with `predicates` appended to its `where` clause, each once.
+///
+/// With nothing to add it is returned unchanged rather than given an empty
+/// `where` clause, so a non-generic derive expands exactly as it always has.
+fn with_where_predicates(
+    generics: &syn::Generics,
+    predicates: Vec<syn::WherePredicate>,
+) -> syn::Generics {
+    let mut generics = generics.clone();
+    if predicates.is_empty() {
+        return generics;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let clause = generics.make_where_clause();
+    for predicate in predicates {
+        let key = predicate.to_token_stream().to_string();
+        if !seen.contains(&key) {
+            seen.push(key);
+            clause.predicates.push(predicate);
+        }
+    }
+    generics
 }
