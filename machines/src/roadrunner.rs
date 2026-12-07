@@ -22,8 +22,8 @@ use phosphor_core::device::adc0809::Adc0809;
 
 use crate::atari_system1::AtariSystem1Board;
 use crate::atari_system1_machine::{
-    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1Cartridge, System1Ports,
-    system1_machine,
+    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1, System1Cartridge, System1Ports,
+    impl_system1_delegation,
 };
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
@@ -502,7 +502,7 @@ const ROADRUNNER_CONTROLS: &[InputControl] = &[
 // ---------------------------------------------------------------------------
 
 /// The Road Runner cartridge.
-pub(crate) struct RoadRunner;
+pub struct RoadRunner;
 
 impl System1Cartridge for RoadRunner {
     type Ports = RoadRunnerStick;
@@ -547,7 +547,7 @@ impl System1Cartridge for RoadRunner {
 #[derive(phosphor_macros::Saveable)]
 #[save_version(1)]
 #[save_tlv]
-pub(crate) struct RoadRunnerStick {
+pub struct RoadRunnerStick {
     /// The joystick ADC (channels 6 = Y, 7 = X, X reversed like the cabinet).
     #[save(id = 1)]
     pub(crate) adc: Adc0809,
@@ -733,12 +733,10 @@ impl System1Ports for RoadRunnerStick {
     }
 }
 
-system1_machine!(
-    /// Atari Road Runner (System 1). Slapstic 108, speech-equipped sound
-    /// board, Hall-effect analog joystick on an ADC0809 (IRQ2).
-    RoadRunnerSystem,
-    RoadRunner
-);
+/// Atari Road Runner (System 1). Slapstic 108, speech-equipped sound
+/// board, Hall-effect analog joystick on an ADC0809 (IRQ2).
+pub type RoadRunnerSystem = System1<RoadRunner>;
+impl_system1_delegation!(RoadRunnerSystem);
 
 // ---------------------------------------------------------------------------
 // Registry + disassembly

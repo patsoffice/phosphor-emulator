@@ -21,8 +21,8 @@ use phosphor_core::core::{BusMaster, select_byte};
 
 use crate::atari_system1::AtariSystem1Board;
 use crate::atari_system1_machine::{
-    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1Cartridge, System1Ports,
-    system1_machine,
+    INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1, System1Cartridge, System1Ports,
+    impl_system1_delegation,
 };
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
@@ -488,7 +488,7 @@ pub(crate) const MARBLE_CONTROLS: &[InputControl] = &[
 // ---------------------------------------------------------------------------
 
 /// The Marble Madness cartridge.
-pub(crate) struct Marble;
+pub struct Marble;
 
 impl System1Cartridge for Marble {
     type Ports = MarbleTrackballs;
@@ -534,7 +534,7 @@ impl System1Cartridge for Marble {
 #[derive(phosphor_macros::Saveable)]
 #[save_version(1)]
 #[save_tlv]
-pub(crate) struct MarbleTrackballs {
+pub struct MarbleTrackballs {
     /// Trackball counters [p1x, p1y, p2x, p2y]: free-running 8-bit counters,
     /// the trackball motion the game samples at 0xF20000. Motion is
     /// rate-limited but never discarded, so a fast flick keeps rolling after
@@ -678,12 +678,10 @@ impl System1Ports for MarbleTrackballs {
     }
 }
 
-system1_machine!(
-    /// Atari Marble Madness (System 1): the shared board plus Marble's
-    /// trackballs.
-    MarbleSystem,
-    Marble
-);
+/// Atari Marble Madness (System 1): the shared board plus Marble's
+/// trackballs.
+pub type MarbleSystem = System1<Marble>;
+impl_system1_delegation!(MarbleSystem);
 
 // ---------------------------------------------------------------------------
 // Registry + disassembly

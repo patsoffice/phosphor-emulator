@@ -8,15 +8,24 @@
 //! loop, the work that ends a frame, reset, the start, service and coin
 //! inputs, and the debug, save and NVRAM plumbing.
 //!
-//! [`system1_machine!`] writes one concrete wrapper per cartridge. It is a
-//! macro rather than a generic `System1<C>` only because the `Saveable` and
-//! `BusDebug` derives do not take type parameters yet
-//! (phosphor-emulator-a5rp); everything that can be generic already is.
+//! [`System1<C>`] is that machine, generic over the cartridge. Each game is an
+//! alias (`pub type MarbleSystem = System1<Marble>`) plus the three
+//! delegation macros, which write `impl Trait for $type` without generics and
+//! so are called once per alias in the game's own file.
+//!
+//! The cartridge traits and markers are `pub` rather than `pub(crate)`
+//! because a public alias names them: `System1<Marble>` is public, so its
+//! bound and its parameter must be too, or the `private_bounds` and
+//! `private_interfaces` lints fire. This module itself stays `pub(crate)`.
 
 use phosphor_core::core::bus::InterruptState;
-use phosphor_core::core::machine::{InputControl, InputEvent};
+use phosphor_core::core::machine::{
+    DipSwitches, InputConfigurable, InputControl, InputEvent, MachineCore, MachineDebug, Nvram,
+    Profilable, SaveState,
+};
 use phosphor_core::core::save_state::Saveable;
 use phosphor_core::core::{Bus, Bus16, BusMaster, BusSignals};
+use phosphor_core::cpu::m68000::M68000;
 
 use crate::atari_system1::{AtariSystem1Board, AtariSystem1Bus};
 use crate::rom_loader::{RomLoadError, RomSet};
@@ -33,7 +42,7 @@ pub const INPUT_SERVICE: u8 = 2;
 pub const INPUT_COIN: u8 = 3;
 
 /// A game cartridge: what it brings to the shared board.
-pub(crate) trait System1Cartridge {
+pub trait System1Cartridge {
     /// The cartridge's own ports and the state behind them.
     type Ports: System1Ports;
 
@@ -57,7 +66,7 @@ pub(crate) trait System1Cartridge {
 ///
 /// Every method has a do-nothing default, so a cartridge with no ports of
 /// its own implements only [`Self::new`].
-pub(crate) trait System1Ports: Saveable + Sized {
+pub trait System1Ports: Saveable + Sized {
     /// Power-on state.
     fn new() -> Self;
 
@@ -220,247 +229,224 @@ pub(crate) fn handle_input<P: System1Ports>(
     ports.handle_input(event);
 }
 
-/// Write the machine wrapper for one cartridge: `system1_machine!(Name,
-/// Cartridge)` with optional doc comments ahead of the name.
+/// The machine around one cartridge: the 68010, the board and the
+/// cartridge's ports.
 ///
-/// The wrapper holds the 68010, the board and the cartridge's ports. A frame
-/// stepped one cycle at a time ends on the same bytes as one run whole: the
-/// ports' frame-start work runs at scanline 0 through the drive, and the
-/// frame's closing work (the watchdog, the audio flush) in `end_frame`, which
-/// `run_frame` and `step_cycle` both call on the cycle that ends the frame.
-macro_rules! system1_machine {
-    ($(#[$meta:meta])* $name:ident, $cart:ty) => {
-        $(#[$meta])*
-        #[derive(phosphor_macros::BusDebug, phosphor_macros::Saveable)]
-        #[save_version(2)]
-        #[save_tlv]
-        pub struct $name {
-            /// The 68010 is held beside the bus view over the board.
-            #[debug_cpu("M68010")]
-            #[save(id = 1)]
-            pub cpu: phosphor_core::cpu::m68000::M68000,
+/// A frame stepped one cycle at a time ends on the same bytes as one run
+/// whole: the ports' frame-start work runs at scanline 0 through the drive,
+/// and the frame's closing work (the watchdog, the audio flush) in
+/// `end_frame`, which `run_frame` and `step_cycle` both call on the cycle that
+/// ends the frame.
+///
+/// `Renderable`, `AudioSource` and `DebugTrace` come from
+/// `impl_system1_delegation!`, called once per alias.
+///
+/// The wire is fixed by the ids and the version, not by the type: this is the
+/// layout the per-game macro wrote before it, so saves from then still load.
+#[derive(phosphor_macros::BusDebug, phosphor_macros::Saveable)]
+#[save_version(2)]
+#[save_tlv]
+pub struct System1<C: System1Cartridge> {
+    /// The 68010 is held beside the bus view over the board.
+    #[debug_cpu("M68010")]
+    #[save(id = 1)]
+    pub cpu: M68000,
 
-            #[debug_bus]
-            #[save(id = 2)]
-            pub board: $crate::atari_system1::AtariSystem1Board,
+    #[debug_bus]
+    #[save(id = 2)]
+    pub board: AtariSystem1Board,
 
-            /// The cartridge's own ports.
-            #[save(id = 3)]
-            pub(crate) ports:
-                <$cart as $crate::atari_system1_machine::System1Cartridge>::Ports,
+    /// The cartridge's own ports.
+    #[save(id = 3)]
+    pub(crate) ports: C::Ports,
+}
+
+impl<C: System1Cartridge> System1<C> {
+    pub fn new() -> Self {
+        Self {
+            cpu: AtariSystem1Board::new_cpu(),
+            board: C::new_board(),
+            ports: C::Ports::new(),
         }
+    }
 
-        impl $name {
-            pub fn new() -> Self {
-                Self {
-                    cpu: $crate::atari_system1::AtariSystem1Board::new_cpu(),
-                    board: <$cart as $crate::atari_system1_machine::System1Cartridge>::new_board(),
-                    ports: <<$cart as $crate::atari_system1_machine::System1Cartridge>::Ports
-                        as $crate::atari_system1_machine::System1Ports>::new(),
-                }
-            }
+    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
+        C::load_rom_set(&mut self.board, rom_set)
+    }
 
-            pub fn load_rom_set(
-                &mut self,
-                rom_set: &$crate::rom_loader::RomSet,
-            ) -> Result<(), $crate::rom_loader::RomLoadError> {
-                <$cart as $crate::atari_system1_machine::System1Cartridge>::load_rom_set(
-                    &mut self.board,
-                    rom_set,
-                )
-            }
+    /// Borrow the CPU and the bus it drives as two disjoint pieces. Crate
+    /// visible for the game modules' tests, which drive the bus directly.
+    #[inline]
+    pub(crate) fn split(&mut self) -> (&mut M68000, System1Bus<'_, C::Ports>) {
+        (
+            &mut self.cpu,
+            System1Bus {
+                board: &mut self.board,
+                ports: &mut self.ports,
+            },
+        )
+    }
 
-            /// Borrow the CPU and the bus it drives as two disjoint pieces.
-            #[inline]
-            fn split(
-                &mut self,
-            ) -> (
-                &mut phosphor_core::cpu::m68000::M68000,
-                $crate::atari_system1_machine::System1Bus<
-                    '_,
-                    <$cart as $crate::atari_system1_machine::System1Cartridge>::Ports,
-                >,
-            ) {
-                (
-                    &mut self.cpu,
-                    $crate::atari_system1_machine::System1Bus {
-                        board: &mut self.board,
-                        ports: &mut self.ports,
-                    },
-                )
-            }
-
-            /// One CPU cycle, returning the instruction-boundary mask the
-            /// debugger steps instructions with: bit 0 the 68010, bit 1 the
-            /// sound board's 6502. The cycle that ends a frame also ends it
-            /// here, exactly as `run_frame` does.
-            pub fn step_cycle(&mut self) -> u32 {
-                let (cpu, mut bus) = self.split();
-                $crate::atari_system1::tick(cpu, &mut bus);
-                let mask = $crate::atari_system1::AtariSystem1Board::instruction_boundaries(
-                    &self.cpu,
-                    &self.board.sound,
-                );
-                if self.board.at_frame_start() {
-                    self.end_frame();
-                }
-                mask
-            }
-
-            /// The work that closes a frame: the watchdog counts the VBLANK
-            /// and may reset the machine, and the frame's audio is flushed.
-            fn end_frame(&mut self) {
-                // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
-                if self.board.advance_watchdog() {
-                    phosphor_core::core::machine::MachineCore::reset(self);
-                }
-                self.board.end_frame_audio();
-            }
-
-            /// Read the CPU-facing bus, side effects and all. Distinct from
-            /// the debugger's `BusDebug::peek`/`poke`, which avoid side
-            /// effects.
-            pub fn bus_read(&mut self, master: phosphor_core::core::BusMaster, addr: u32) -> u16 {
-                phosphor_core::core::Bus::read(&mut self.split().1, master, addr)
-            }
-
-            /// Write the CPU-facing bus, side effects and all. See
-            /// [`Self::bus_read`].
-            pub fn bus_write(
-                &mut self,
-                master: phosphor_core::core::BusMaster,
-                addr: u32,
-                data: u16,
-            ) {
-                phosphor_core::core::Bus::write(&mut self.split().1, master, addr, data);
-            }
-
-            // -- Bring-up diagnostics (forwarded to the board) ---------------
-
-            pub fn get_cpu_state(&self) -> phosphor_core::cpu::state::M68000State {
-                use phosphor_core::cpu::CpuStateTrait;
-                self.cpu.snapshot()
-            }
-
-            pub fn clock(&self) -> u64 {
-                self.board.clock()
-            }
-
-            pub fn sound_debug(&self) -> (bool, u64, bool, bool) {
-                self.board.sound_debug()
-            }
-
-            pub fn eeprom_debug(&self) -> (usize, u64) {
-                self.board.eeprom_debug()
-            }
-
-            pub fn video_ram_stats(&self) -> (usize, usize, usize) {
-                self.board.video_ram_stats()
-            }
+    /// One CPU cycle, returning the instruction-boundary mask the debugger
+    /// steps instructions with: bit 0 the 68010, bit 1 the sound board's
+    /// 6502. The cycle that ends a frame also ends it here, exactly as
+    /// `run_frame` does.
+    pub fn step_cycle(&mut self) -> u32 {
+        let (cpu, mut bus) = self.split();
+        crate::atari_system1::tick(cpu, &mut bus);
+        let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
+        if self.board.at_frame_start() {
+            self.end_frame();
         }
+        mask
+    }
 
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
+    /// The work that closes a frame: the watchdog counts the VBLANK and may
+    /// reset the machine, and the frame's audio is flushed.
+    fn end_frame(&mut self) {
+        // System 1 reboots after 8 VBLANKs without a strobe to 0x880001.
+        if self.board.advance_watchdog() {
+            MachineCore::reset(self);
         }
+        self.board.end_frame_audio();
+    }
 
-        // Renderable and AudioSource delegate to the board (24-bit,
-        // 16-bit-data bus). MachineDebug is written out because it also
-        // hands debuggers the board's video description.
-        $crate::impl_board_renderable!($name, board, $crate::atari_system1::TIMING);
-        $crate::impl_board_audio!($name, board);
+    /// Read the CPU-facing bus, side effects and all. Distinct from the
+    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
+    pub fn bus_read(&mut self, master: BusMaster, addr: u32) -> u16 {
+        Bus::read(&mut self.split().1, master, addr)
+    }
 
-        impl phosphor_core::core::machine::MachineDebug for $name {
-            fn debug_bus(&self) -> Option<&dyn phosphor_core::core::debug::BusDebug> {
-                Some(self)
-            }
-            fn debug_bus_mut(&mut self) -> Option<&mut dyn phosphor_core::core::debug::BusDebug> {
-                Some(self)
-            }
-            fn cycles_per_frame(&self) -> u64 {
-                $crate::atari_system1::TIMING.cycles_per_frame()
-            }
-            fn debug_tick(&mut self) -> u32 {
-                self.step_cycle()
-            }
-            fn debug_video(
-                &self,
-            ) -> Option<&dyn phosphor_core::core::debug_video::VideoDebug> {
-                Some(&self.board)
-            }
-        }
+    /// Write the CPU-facing bus, side effects and all. See
+    /// [`Self::bus_read`].
+    pub fn bus_write(&mut self, master: BusMaster, addr: u32, data: u16) {
+        Bus::write(&mut self.split().1, master, addr, data);
+    }
 
-        impl phosphor_core::core::machine::MachineCore for $name {
-            $crate::machine_core_metadata!(
-                <$cart as $crate::atari_system1_machine::System1Cartridge>::MACHINE_ID,
-                $crate::atari_system1::TIMING,
-                $crate::atari_system1::clock_tree
-            );
+    // -- Bring-up diagnostics (forwarded to the board) -----------------------
 
-            fn run_frame(&mut self) {
-                {
-                    let (cpu, mut bus) = self.split();
-                    $crate::atari_system1::run_frame(cpu, &mut bus);
-                }
-                self.end_frame();
-            }
+    pub fn get_cpu_state(&self) -> phosphor_core::cpu::state::M68000State {
+        use phosphor_core::cpu::CpuStateTrait;
+        self.cpu.snapshot()
+    }
 
-            fn reset(&mut self) {
-                self.board.reset();
-                $crate::atari_system1_machine::System1Ports::reset(&mut self.ports);
-                let (cpu, mut bus) = self.split();
-                phosphor_core::cpu::Cpu::reset(cpu, &mut bus, phosphor_core::core::BusMaster::Cpu(0));
-            }
-        }
+    pub fn clock(&self) -> u64 {
+        self.board.clock()
+    }
 
-        impl phosphor_core::core::machine::InputConfigurable for $name {
-            fn input_controls(&self) -> &'static [phosphor_core::core::machine::InputControl] {
-                <$cart as $crate::atari_system1_machine::System1Cartridge>::CONTROLS
-            }
+    pub fn sound_debug(&self) -> (bool, u64, bool, bool) {
+        self.board.sound_debug()
+    }
 
-            fn handle_input(&mut self, event: phosphor_core::core::machine::InputEvent) {
-                $crate::atari_system1_machine::handle_input(&mut self.board, &mut self.ports, event);
-            }
+    pub fn eeprom_debug(&self) -> (usize, u64) {
+        self.board.eeprom_debug()
+    }
 
-            /// Also clears conditioned analog state: the digital releases
-            /// cannot reach accumulated motion or a held deflection.
-            fn release_all_inputs(&mut self) {
-                phosphor_core::core::machine::release_all_controls(self);
-                $crate::atari_system1_machine::System1Ports::release_all(&mut self.ports);
-            }
-        }
+    pub fn video_ram_stats(&self) -> (usize, usize, usize) {
+        self.board.video_ram_stats()
+    }
+}
 
-        // `machine_save_state!` calls `MachineCore` methods by name, so it
-        // needs the trait in scope; the block keeps the import out of the
-        // cartridge's module.
-        const _: () = {
-            use phosphor_core::core::machine::MachineCore;
-            impl phosphor_core::core::machine::SaveState for $name {
-                $crate::machine_save_state!();
-            }
-        };
+impl<C: System1Cartridge> Default for System1<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        // The 2804 EEPROM is the machine's battery-backed store; the frontend
-        // persists it through the Nvram trait (high scores, config, the boot
-        // game-id byte).
-        impl phosphor_core::core::machine::Nvram for $name {
-            fn save_nvram(&self) -> Option<&[u8]> {
-                Some(self.board.nvram())
-            }
-
-            fn load_nvram(&mut self, data: &[u8]) {
-                self.board.load_nvram(data);
-            }
-        }
-
-        // No sub-span profiling.
-        impl phosphor_core::core::machine::Profilable for $name {}
-        $crate::impl_map_debug_trace!($name, board.map);
-
-        // No System 1 game has operator DIP switches: coinage and game options
-        // live in the EEPROM and the sound-board config.
-        impl phosphor_core::core::machine::DipSwitches for $name {}
+/// The delegation the shared macros write, which emit `impl Trait for $type`
+/// with no generics and so cannot target `System1<C>` once: call this once
+/// per alias, beside it.
+///
+/// Renderable and AudioSource delegate to the board (24-bit, 16-bit-data
+/// bus); DebugTrace reads the board map's write-event ring.
+macro_rules! impl_system1_delegation {
+    ($type:ty) => {
+        $crate::impl_board_renderable!($type, board, $crate::atari_system1::TIMING);
+        $crate::impl_board_audio!($type, board);
+        $crate::impl_map_debug_trace!($type, board.map);
     };
 }
-pub(crate) use system1_machine;
+pub(crate) use impl_system1_delegation;
+
+// MachineDebug is written out rather than taken from `impl_board_debug!`
+// because it also hands debuggers the board's video description.
+impl<C: System1Cartridge> MachineDebug for System1<C> {
+    fn debug_bus(&self) -> Option<&dyn phosphor_core::core::debug::BusDebug> {
+        Some(self)
+    }
+    fn debug_bus_mut(&mut self) -> Option<&mut dyn phosphor_core::core::debug::BusDebug> {
+        Some(self)
+    }
+    fn cycles_per_frame(&self) -> u64 {
+        crate::atari_system1::TIMING.cycles_per_frame()
+    }
+    fn debug_tick(&mut self) -> u32 {
+        self.step_cycle()
+    }
+    fn debug_video(&self) -> Option<&dyn phosphor_core::core::debug_video::VideoDebug> {
+        Some(&self.board)
+    }
+}
+
+impl<C: System1Cartridge> MachineCore for System1<C> {
+    crate::machine_core_metadata!(
+        C::MACHINE_ID,
+        crate::atari_system1::TIMING,
+        crate::atari_system1::clock_tree
+    );
+
+    fn run_frame(&mut self) {
+        {
+            let (cpu, mut bus) = self.split();
+            crate::atari_system1::run_frame(cpu, &mut bus);
+        }
+        self.end_frame();
+    }
+
+    fn reset(&mut self) {
+        self.board.reset();
+        self.ports.reset();
+        let (cpu, mut bus) = self.split();
+        phosphor_core::cpu::Cpu::reset(cpu, &mut bus, BusMaster::Cpu(0));
+    }
+}
+
+impl<C: System1Cartridge> InputConfigurable for System1<C> {
+    fn input_controls(&self) -> &'static [InputControl] {
+        C::CONTROLS
+    }
+
+    fn handle_input(&mut self, event: InputEvent) {
+        handle_input(&mut self.board, &mut self.ports, event);
+    }
+
+    /// Also clears conditioned analog state: the digital releases cannot
+    /// reach accumulated motion or a held deflection.
+    fn release_all_inputs(&mut self) {
+        phosphor_core::core::machine::release_all_controls(self);
+        self.ports.release_all();
+    }
+}
+
+impl<C: System1Cartridge> SaveState for System1<C> {
+    crate::machine_save_state!();
+}
+
+// The 2804 EEPROM is the machine's battery-backed store; the frontend persists
+// it through the Nvram trait (high scores, config, the boot game-id byte).
+impl<C: System1Cartridge> Nvram for System1<C> {
+    fn save_nvram(&self) -> Option<&[u8]> {
+        Some(self.board.nvram())
+    }
+
+    fn load_nvram(&mut self, data: &[u8]) {
+        self.board.load_nvram(data);
+    }
+}
+
+// No sub-span profiling.
+impl<C: System1Cartridge> Profilable for System1<C> {}
+
+// No System 1 game has operator DIP switches: coinage and game options live in
+// the EEPROM and the sound-board config.
+impl<C: System1Cartridge> DipSwitches for System1<C> {}

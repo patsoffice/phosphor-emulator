@@ -52,7 +52,7 @@
 use phosphor_core::core::machine::InputControl;
 
 use crate::atari_system1::AtariSystem1Board;
-use crate::atari_system1_machine::{System1Cartridge, system1_machine};
+use crate::atari_system1_machine::{System1, System1Cartridge, impl_system1_delegation};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::marblemadness::{MARBLE_CONTROLS, MarbleTrackballs};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
@@ -237,7 +237,7 @@ fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
 /// The Skyhook cartridge: Marble's slapstic and trackball ports, and Marble's
 /// control table reused whole, since Skyhook ships on the same cabinet wiring
 /// (trackballs, start, coin, service). Only the ROMs are its own.
-pub(crate) struct Skyhook;
+pub struct Skyhook;
 
 impl System1Cartridge for Skyhook {
     type Ports = MarbleTrackballs;
@@ -283,12 +283,10 @@ impl System1Cartridge for Skyhook {
     }
 }
 
-system1_machine!(
-    /// Skyhook (homebrew) on System 1: the shared board plus Marble's
-    /// trackballs, Slapstic 103, and no sound program.
-    SkyhookSystem,
-    Skyhook
-);
+/// Skyhook (homebrew) on System 1: the shared board plus Marble's
+/// trackballs, Slapstic 103, and no sound program.
+pub type SkyhookSystem = System1<Skyhook>;
+impl_system1_delegation!(SkyhookSystem);
 
 // ---------------------------------------------------------------------------
 // Registry + disassembly
