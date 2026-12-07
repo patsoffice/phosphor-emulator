@@ -80,12 +80,11 @@ stdin as `<stdin>` — e.g. `phosphor-script: <inline>: Syntax error: …`.
 
 ## API
 
-The surface observes and drives a machine: memory read/poke, CPU pc/regs,
-disassemble, run/step, inputs by stable name, screenshot, audio capture,
-watchpoints, event trace, hang detection, save/load state, and DIP editing
-(all below). Every method maps 1:1 onto a `DebugSession` accessor. The one
-remaining gap is **register** pokes (memory pokes exist); see the source
-crate's issues.
+The surface observes and drives a machine: memory read/poke, CPU pc/regs and
+register writes, disassemble, run/step/run-until, inputs by stable name,
+screenshot, audio capture, watchpoints, event trace, hang detection, save/load
+state, and DIP editing (all below). Every method maps 1:1 onto a `DebugSession`
+accessor.
 
 ### Global functions
 
@@ -108,6 +107,9 @@ crate's issues.
 | `m.regs(cpu)` | `regs` | `Map` — register name → value |
 | `m.disasm(cpu, addr)` | `disasm` | `String` — one instruction (empty if no debug support) |
 | `m.poke(cpu, addr, value)` | `poke` | `bool` — write a debug byte; `false` if the machine has no debug support |
+| `m.set_reg(cpu, name, value)` | `set_reg` | `()`: write one register by the name `regs` reports (any case). Steps to the CPU's next instruction boundary first. Throws on an unknown name (listing the valid ones), a refused value, or a CPU without register writes (68000 only, for now) |
+| `m.run_until(cpu, addr, max_frames)` | `run_until` | `int`: frame boundaries crossed before the CPU was about to execute `addr`. Throws at the bound, on a fault or halt on that CPU, or on a watchdog reset |
+| `m.run_until(cpu, [addr, ...], max_frames)` | `run_until` | `int`: as above, stopping at the first address reached |
 | `m.input(name, on)` | `input` | `()` — immediate button edge, by stable control name |
 | `m.input_axis(name, v)` | `input_axis` | `()` — immediate analog value (`-1.0..=1.0`) |
 | `m.input_relative(name, d)` | `input_relative` | `()` — immediate relative motion delta (trackball / spinner) |
@@ -187,6 +189,38 @@ memory-viewer poke would be). It is an explicit *debug* write, distinct from the
 legitimate machine inputs `input` drives — and it records a
 `DebugAccessSource::Frontend` event, so with tracing on a poke shows up in
 `events()` tagged `frontend`, never masquerading as a hardware store.
+
+### Planted calls
+
+`poke`, `set_reg` and `run_until` together call one ROM function with exact
+arguments and stop when it returns, so a committed script can assert what a
+routine does without driving the game to it. On a 68000, the return address is
+a scratch cell holding `ILLEGAL` (`$4AFC`), and `run_until` stops *before*
+executing it, so no exception is involved when the call returns normally:
+
+```rhai
+// The ILLEGAL cell, then a frame: return address, then the arguments as longs.
+m.poke(0, TRAP, 0x4A); m.poke(0, TRAP + 1, 0xFC);
+// ...poke the fixture, and TRAP, slot, x, y at SCRATCH_SP...
+m.set_reg(0, "sr", 0x2700);       // first: masks interrupts before PC moves
+m.set_reg(0, "a7", SCRATCH_SP);
+m.set_reg(0, "pc", 0x17CB8);
+m.run_until(0, TRAP, 10);          // throws on the bound, a fault or a reset
+if m.regs(0)["D0"] != 1 { throw "expected a hit"; }
+if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
+```
+
+- Use SR `$2700` unless the routine needs interrupts: with the mask at 0 the
+  game's interrupt handlers run mid-call and can change RAM around the fixture.
+- `run_until` steps by cycle, about 60 frames a second on System 1 in a release
+  build. A leaf call ends inside its first frame, so a bound of a few frames is
+  plenty; the bound only costs anything when the call hangs.
+- A fault inside the call throws at once, naming the exception, and stays in
+  `exceptions()`. On a board with a watchdog (System 1 reboots after 8 VBLANKs)
+  a hang that outlasts it throws as a watchdog reset rather than a timeout.
+- The machine is left mid-game after a planted call. Start each case from a
+  fresh `open`, or from a `load_state` snapshot taken once, rather than running
+  on from the stop.
 
 ### Devices
 

@@ -142,6 +142,35 @@ pub trait DebugCpu: Debuggable {
     fn debug_recent_exceptions(&self) -> Vec<DebugException> {
         Vec::new()
     }
+
+    /// True when the CPU is between instructions, so a debugger may write its
+    /// registers without corrupting an instruction in flight.
+    ///
+    /// Defaults to [`Self::debug_at_instruction_boundary`]. A CPU with a
+    /// waiting state of its own overrides it: a 68000 sitting in `STOP` is
+    /// between instructions but not about to fetch, and a debugger that waited
+    /// for a fetch boundary there would run the game's interrupt handler
+    /// first.
+    fn debug_registers_writable(&self) -> bool {
+        self.debug_at_instruction_boundary()
+    }
+
+    /// Write one register by the name [`Debuggable::debug_registers`] reports
+    /// it under (case-insensitive), masking `value` to the register's width.
+    ///
+    /// This is a debugger write, for a script planting a call: a stack
+    /// pointer, argument registers, an entry PC. Implementations refuse unless
+    /// [`Self::debug_registers_writable`], because changing registers under an
+    /// instruction in flight corrupts it.
+    ///
+    /// Errors name the problem: an unknown register (listing the valid ones),
+    /// or a value the CPU refuses. Defaults to an error for CPUs that do not
+    /// implement register writes yet.
+    fn debug_set_register(&mut self, name: &str, _value: u64) -> Result<(), String> {
+        Err(format!(
+            "this CPU does not support register writes (asked for {name:?})"
+        ))
+    }
 }
 
 /// Debug view of a bus and its connected devices.
@@ -155,6 +184,17 @@ pub trait BusDebug {
 
     /// CPUs on this bus (for stepping and disassembly).
     fn cpus(&self) -> Vec<(&str, &dyn DebugCpu)>;
+
+    /// Mutable access to the CPU at `index` in [`cpus`](Self::cpus) order,
+    /// for a debugger writing registers.
+    ///
+    /// `#[derive(BusDebug)]` generates this over the same index space as
+    /// `cpus()`: local `#[debug_cpu]` fields in declaration order, then the
+    /// nested `#[debug_bus]`'s. Defaults to `None`, which a hand-written
+    /// impl keeps until it needs register writes.
+    fn cpu_mut(&mut self, _index: usize) -> Option<&mut dyn DebugCpu> {
+        None
+    }
 
     /// Side-effect-free memory read from a CPU's address space.
     /// Returns `None` for unmapped or I/O addresses.

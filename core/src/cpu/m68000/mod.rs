@@ -1764,6 +1764,86 @@ impl DebugCpu for M68000 {
     fn debug_recent_exceptions(&self) -> Vec<crate::core::debug::DebugException> {
         self.exception_log.recent()
     }
+
+    /// Between instructions: about to fetch, or waiting in `STOP`, or halted.
+    /// Halted is included so the write is refused with the reason (only a
+    /// reset recovers) rather than waited for.
+    fn debug_registers_writable(&self) -> bool {
+        matches!(
+            self.state,
+            ExecState::Fetch | ExecState::Stopped | ExecState::Halted
+        )
+    }
+
+    /// Names: `D0`-`D7`, `A0`-`A7`, `SP` (the active stack pointer, `A7`),
+    /// `USP`, `SSP`, `PC` and `SR`, in any case.
+    ///
+    /// - `PC` goes through [`M68000::set_pc_flush`], which discards the
+    ///   prefetch queue so the next fetch reads from the new address. An odd
+    ///   PC is refused: the part would take an address error on its first
+    ///   fetch, which no planted call means to set up. Planting a PC on a CPU
+    ///   waiting in `STOP` ends the wait, since it means "run from here".
+    /// - `SR` goes through the same path `MOVE to SR` does: the S bit swaps
+    ///   the active stack pointer, the unimplemented bits are masked off
+    ///   (`0xA71F`), and the prefetch queue is discarded.
+    /// - `USP` and `SSP` name the architectural pointers, so in supervisor
+    ///   mode `SSP` is `A7` and `USP` the parked copy, and in user mode the
+    ///   reverse. [`Debuggable::debug_registers`] reports the raw parked
+    ///   fields instead, so its `SSP` is stale in supervisor mode.
+    ///
+    /// A halted CPU refuses every write: only a reset recovers it.
+    fn debug_set_register(&mut self, name: &str, value: u64) -> Result<(), String> {
+        const NAMES: &str = "D0-D7, A0-A7, SP, USP, SSP, PC, SR";
+        if self.halted || matches!(self.state, ExecState::Halted) {
+            return Err("the CPU is halted: only a reset recovers it".to_string());
+        }
+        if !self.debug_registers_writable() {
+            return Err("the CPU is not between instructions".to_string());
+        }
+        let value32 = value as u32;
+        let upper = name.to_ascii_uppercase();
+        let supervisor = self.flag_is_set(SrFlag::S);
+        match upper.as_str() {
+            "PC" => {
+                let target = self.mask_addr(value32);
+                if target & 1 != 0 {
+                    return Err(format!(
+                        "PC ${target:06X} is odd: the 68000 would take an address error on its \
+                         first fetch"
+                    ));
+                }
+                self.set_pc_flush(target);
+                if self.stopped {
+                    self.stopped = false;
+                    self.state = ExecState::Fetch;
+                }
+            }
+            "SR" => self.write_sr(value as u16),
+            "SP" | "A7" => self.a[7] = value32,
+            "USP" if supervisor => self.usp = value32,
+            "USP" => self.a[7] = value32,
+            "SSP" if supervisor => self.a[7] = value32,
+            "SSP" => self.ssp = value32,
+            _ => {
+                let index = |prefix: char| {
+                    upper
+                        .strip_prefix(prefix)
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .filter(|&i| i < 8 && upper.len() == 2)
+                };
+                if let Some(i) = index('D') {
+                    self.d[i] = value32;
+                } else if let Some(i) = index('A') {
+                    self.a[i] = value32;
+                } else {
+                    return Err(format!(
+                        "the 68000 has no register {name:?}; valid names are {NAMES}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

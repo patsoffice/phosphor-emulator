@@ -109,6 +109,19 @@ pub fn exception_line(frame: u64, cpu: usize, e: &DebugException) -> String {
 /// Why a locked session refuses a call, reported to the caller.
 pub const LOCKED_REASON: &str = "session is locked while recording or replaying";
 
+/// The device name a board reports its watchdog under, with `count` and
+/// `fires` registers. The debugger engine reads the same device.
+const WATCHDOG_DEVICE: &str = "Watchdog";
+
+/// `$017CB8`, or `any of $017CB8, $017D00` for several stop addresses.
+fn addr_list(addrs: &[u32]) -> String {
+    let each: Vec<String> = addrs.iter().map(|a| format!("${a:06X}")).collect();
+    match each.as_slice() {
+        [one] => one.clone(),
+        _ => format!("any of {}", each.join(", ")),
+    }
+}
+
 /// Mutating access to a [`DebugSession`], granted only while unlocked.
 ///
 /// The single choke point for the console lock: every verb that changes
@@ -210,6 +223,64 @@ impl DebugSession {
             }
         }
         mask
+    }
+
+    /// How many times the board's watchdog has fired, from its `Watchdog`
+    /// device's `fires` register; `None` on a board without one.
+    fn watchdog_fires(&mut self) -> Option<u64> {
+        self.device_registers(WATCHDOG_DEVICE)
+            .into_iter()
+            .find(|(name, _)| name == "fires")
+            .map(|(_, v)| v)
+    }
+
+    /// The message for a `run_until` that used up its frames: where the CPU
+    /// is now, and the faults and traps it took on the way (interrupts left
+    /// out, since a game takes one or more a frame).
+    fn run_until_timeout(
+        &mut self,
+        cpu: usize,
+        addrs: &[u32],
+        max_frames: u64,
+        first_seen: usize,
+    ) -> String {
+        let pc = self.pc(cpu).unwrap_or(0);
+        let mut s = format!(
+            "cpu {cpu} did not reach {} within {max_frames} frame(s); now frame {}, pc ${pc:06X}",
+            addr_list(addrs),
+            self.frame_count()
+        );
+        if let Some(text) = self.disasm(cpu, pc) {
+            s.push_str(&format!(" ({text})"));
+        }
+        let taken: Vec<String> = self.exceptions[first_seen..]
+            .iter()
+            .filter(|e| e.exception.kind != ExceptionKind::Interrupt)
+            .rev()
+            .take(3)
+            .map(|e| exception_line(e.frame, e.cpu, &e.exception))
+            .collect();
+        for line in taken.into_iter().rev() {
+            s.push_str("\n  ");
+            s.push_str(&line);
+        }
+        s
+    }
+
+    /// Whether `cpu` is between instructions, so its registers may be written.
+    /// Errors for a machine without debug support or a CPU index past the end.
+    fn registers_writable(&mut self, cpu: usize) -> Result<bool, String> {
+        let bus = self
+            .harness
+            .machine_mut()
+            .debug_bus()
+            .ok_or("this machine has no debug support")?;
+        let cpus = bus.cpus();
+        let count = cpus.len();
+        let (_, c) = cpus
+            .get(cpu)
+            .ok_or_else(|| format!("no cpu {cpu}: this machine has {count}"))?;
+        Ok(c.debug_registers_writable())
     }
 
     /// Lock or unlock the mutating surface.
@@ -711,6 +782,161 @@ impl SessionMut<'_> {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Write one register of `cpu`, by the name [`regs`](DebugSession::regs)
+    /// reports it under (case-insensitive). The other write in the surface
+    /// beside [`poke`](Self::poke), and what lets a script plant a call: a
+    /// stack pointer, argument registers, an entry PC, a status word.
+    ///
+    /// **This may advance the machine by up to one instruction first.**
+    /// [`run_frames`](Self::run_frames) can stop partway through an
+    /// instruction, because a frame boundary is not an instruction boundary on
+    /// a cycle-accurate core, and a register changed under an instruction in
+    /// flight corrupts it. So the session steps, with the frame accounting
+    /// [`step`](Self::step) keeps, until the CPU reports itself between
+    /// instructions, and only then writes. A 68000 waiting in `STOP` already
+    /// counts as between instructions, so this never runs a game's interrupt
+    /// handler just to reach a fetch.
+    ///
+    /// Errors: no debug support, no such CPU, a machine whose debug bus does
+    /// not hand out CPUs for writing, a CPU that does not implement register
+    /// writes, an unknown register name (the message lists the valid ones), or
+    /// a value the CPU refuses (an odd 68000 PC, a halted CPU).
+    pub fn set_reg(&mut self, cpu: usize, name: &str, value: u64) -> Result<(), String> {
+        let session = &mut *self.session;
+        if !session.registers_writable(cpu)? {
+            let cpf = session.harness.machine().cycles_per_frame();
+            if cpf == 0 {
+                return Err(
+                    "this machine reports 0 cycles per frame, so it cannot be stepped to an \
+                     instruction boundary"
+                        .to_string(),
+                );
+            }
+            let mut ticks = 0;
+            loop {
+                session.tick_once();
+                ticks += 1;
+                if session.registers_writable(cpu)? {
+                    break;
+                }
+                if ticks >= cpf {
+                    return Err(format!(
+                        "cpu {cpu} did not reach an instruction boundary within a frame"
+                    ));
+                }
+            }
+        }
+        let bus = session
+            .harness
+            .machine_mut()
+            .debug_bus_mut()
+            .ok_or("this machine has no debug support")?;
+        let target = bus
+            .cpu_mut(cpu)
+            .ok_or("this machine does not support register writes")?;
+        target.debug_set_register(name, value)
+    }
+
+    /// Run until `cpu` is about to execute one of `addrs`, returning how many
+    /// frame boundaries were crossed (0 if the stop came within the frame it
+    /// started in). The stopping half of a planted call, with
+    /// [`set_reg`](Self::set_reg) and [`poke`](Self::poke) as the setup half.
+    ///
+    /// Each iteration is one cycle with [`step`](Self::step)'s frame
+    /// accounting, and a stop is taken when that cycle leaves `cpu` on an
+    /// instruction boundary with its PC in `addrs`. Stepping first is what
+    /// makes `run_until(cpu, entry, n)` right after `set_reg(cpu, "pc",
+    /// entry)` run the routine rather than return at once. The stop leaves
+    /// the CPU about to execute the instruction: nothing at the address has
+    /// run, and the machine stays there for whatever the caller does next.
+    ///
+    /// Errors, each saying where the machine got to:
+    ///
+    /// - `max_frames` frame boundaries crossed without a stop. This bound is
+    ///   what keeps a hung call from blocking a test run.
+    /// - A fault or a halt on `cpu`. Without this a fault inside a planted
+    ///   call vectors into the game's own handler and runs to the bound, and
+    ///   the exception list only explains the timeout afterwards.
+    /// - A watchdog fire, on a board that reports a `Watchdog` device: a hung
+    ///   call on System 1 becomes a reboot after 8 VBLANKs, and the PC then
+    ///   never comes back.
+    ///
+    /// Exceptions it notices stay in the session's queue for
+    /// [`take_exceptions`](Self::take_exceptions); exceptions taken before the
+    /// call are collected first, so an old fault does not stop a new run.
+    ///
+    /// Speed, for sizing `max_frames`: stepping by cycle runs Marble Madness at
+    /// about 60 frames a second in a release build (16.6 ms a frame, against
+    /// 4.1 ms through `run_frames`; measured 2026-12-07). A leaf call ends
+    /// inside its first frame, so the bound only costs anything on a hang, and
+    /// a few frames is plenty.
+    pub fn run_until(&mut self, cpu: usize, addrs: &[u32], max_frames: u64) -> Result<u64, String> {
+        let session = &mut *self.session;
+        if addrs.is_empty() {
+            return Err("run_until needs at least one address to stop at".to_string());
+        }
+        let count = session.cpu_count();
+        if session.harness.machine_mut().debug_bus().is_none() {
+            return Err("this machine has no debug support".to_string());
+        }
+        if cpu >= count {
+            return Err(format!("no cpu {cpu}: this machine has {count}"));
+        }
+        if cpu >= 32 {
+            return Err(format!(
+                "cpu {cpu} is past the 32 the boundary mask can report"
+            ));
+        }
+        if session.harness.machine().cycles_per_frame() == 0 {
+            return Err(
+                "this machine reports 0 cycles per frame, so it cannot be stepped by cycle"
+                    .to_string(),
+            );
+        }
+
+        session.drain_exceptions();
+        let mut checked = session.exceptions.len();
+        let first_seen = checked;
+        let fires_at_start = session.watchdog_fires();
+        let mut frames = 0;
+        loop {
+            let mask = session.tick_once();
+            if let Some(e) = session.exceptions[checked..].iter().find(|e| {
+                e.cpu == cpu
+                    && matches!(e.exception.kind, ExceptionKind::Fault | ExceptionKind::Halt)
+            }) {
+                return Err(format!(
+                    "cpu {cpu} took an exception before reaching {}: {}",
+                    addr_list(addrs),
+                    exception_line(e.frame, e.cpu, &e.exception)
+                ));
+            }
+            checked = session.exceptions.len();
+            if (mask >> cpu) & 1 != 0
+                && let Some(pc) = session.pc(cpu)
+                && addrs.contains(&pc)
+            {
+                return Ok(frames);
+            }
+            if session.frame_tick != 0 {
+                continue;
+            }
+            frames += 1;
+            if let (Some(before), Some(now)) = (fires_at_start, session.watchdog_fires())
+                && now > before
+            {
+                return Err(format!(
+                    "the watchdog reset the machine in frame {} before cpu {cpu} reached {}",
+                    session.frame_count(),
+                    addr_list(addrs)
+                ));
+            }
+            if frames >= max_frames {
+                return Err(session.run_until_timeout(cpu, addrs, max_frames, first_seen));
+            }
         }
     }
 

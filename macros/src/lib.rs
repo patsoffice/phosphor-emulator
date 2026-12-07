@@ -37,6 +37,9 @@ use syn::{DeriveInput, Expr, Fields, Type, parse_macro_input};
 ///
 /// CPU index assignment is positional: first `#[debug_cpu]` is index 0, etc.,
 /// unless `index = N` says otherwise.
+/// `cpu_mut(i)` hands out the CPU at position `i` in `cpus()` order (local
+/// `#[debug_cpu]` fields in declaration order, then the `#[debug_bus]`'s),
+/// which `index = N` does not change.
 /// Device indices for `write_device_register` / `reset_device` match `devices()` order.
 #[proc_macro_derive(BusDebug, attributes(debug_device, debug_cpu, debug_map, debug_bus))]
 pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
@@ -124,6 +127,21 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
         let (name, ident) = (&entry.name, &entry.field_ident);
         quote! { (#name, &self.#ident as &dyn phosphor_core::core::debug::DebugCpu) }
     });
+
+    // Generate cpu_mut() arms over the cpus() index space: the position in
+    // declaration order, not `index = N`, which keys memory routing rather
+    // than the cpus() list.
+    let cpu_mut_arms = cpu_entries.iter().enumerate().map(|(position, entry)| {
+        let ident = &entry.field_ident;
+        quote! { #position => Some(&mut self.#ident as &mut dyn phosphor_core::core::debug::DebugCpu) }
+    });
+    let local_cpu_count = cpu_entries.len();
+    let cpu_mut_fallback = match &bus_field {
+        Some(bus) => quote! {
+            i => phosphor_core::core::debug::BusDebug::cpu_mut(&mut self.#bus, i - #local_cpu_count)
+        },
+        None => quote! { _ => None },
+    };
 
     // A CPU whose memory access is neither given explicitly nor served by a
     // local map must be reachable through a #[debug_bus] field — otherwise the
@@ -475,6 +493,13 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                     vec![#(#cpu_items),*];
                 #cpus_tail
                 items
+            }
+
+            fn cpu_mut(&mut self, index: usize) -> Option<&mut dyn phosphor_core::core::debug::DebugCpu> {
+                match index {
+                    #(#cpu_mut_arms,)*
+                    #cpu_mut_fallback,
+                }
             }
 
             fn read(&self, cpu_index: usize, addr: u32) -> Option<u8> {

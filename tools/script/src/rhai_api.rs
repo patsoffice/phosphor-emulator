@@ -161,6 +161,53 @@ fn register_machine(engine: &mut Engine) {
             })
         },
     );
+    // Register write by the name `regs()` reports it under. May step the
+    // machine to the CPU's next instruction boundary first: see
+    // `SessionMut::set_reg`.
+    engine.register_fn(
+        "set_reg",
+        |m: &mut Machine, cpu: i64, name: &str, value: i64| -> Result<(), Box<EvalAltResult>> {
+            if cpu < 0 {
+                return Err(format!("no cpu {cpu}").into());
+            }
+            m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
+                s.set_reg(cpu as usize, name, value as u64)
+                    .map_err(lock_err)
+            })
+        },
+    );
+    // Run until the CPU is about to execute an address (or any of an array of
+    // them), returning the frame boundaries crossed. Throws on the frame
+    // bound, a fault on that CPU, or a watchdog reset: see
+    // `SessionMut::run_until`.
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: i64,
+         max_frames: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            run_until(m, cpu, &[addr as u32], max_frames)
+        },
+    );
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
+         addrs: Array,
+         max_frames: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addrs = addrs
+                .into_iter()
+                .map(|a| {
+                    a.as_int()
+                        .map(|a| a as u32)
+                        .map_err(|t| format!("run_until addresses must be integers, not {t}"))
+                })
+                .collect::<Result<Vec<u32>, String>>()?;
+            run_until(m, cpu, &addrs, max_frames)
+        },
+    );
     // A control name that names nothing is an error, not a quiet no-op: see
     // `DebugSession::control_id`.
     engine.register_fn(
@@ -513,6 +560,23 @@ fn parse_kind(s: &str) -> Result<Vec<WatchpointKind>, Box<EvalAltResult>> {
         )
         .into()),
     }
+}
+
+/// Shared body for the two `run_until` overloads.
+fn run_until(
+    m: &mut Machine,
+    cpu: i64,
+    addrs: &[u32],
+    max_frames: i64,
+) -> Result<i64, Box<EvalAltResult>> {
+    if cpu < 0 {
+        return Err(format!("no cpu {cpu}").into());
+    }
+    m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
+        s.run_until(cpu as usize, addrs, max_frames.max(0) as u64)
+            .map(|frames| frames as i64)
+            .map_err(lock_err)
+    })
 }
 
 /// A locked session reports the refusal as a script error, naming the reason.
@@ -1209,5 +1273,154 @@ mod tests {
             matches!(*err, EvalAltResult::ErrorRuntime(..)),
             "expected a runtime error from open(), got {err:?}"
         );
+    }
+
+    /// The stub's hand-written debug bus keeps `cpu_mut`'s default `None`, so
+    /// the write is refused with the reason rather than silently dropped.
+    #[test]
+    fn set_reg_throws_where_the_bus_hands_out_no_cpu() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let err = engine
+            .run_with_scope(&mut scope, r#"m.set_reg(0, "A", 1);"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support register writes"), "{err}");
+    }
+
+    #[test]
+    fn set_reg_throws_for_a_bad_cpu_index() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for script in [r#"m.set_reg(-1, "A", 1);"#, r#"m.set_reg(5, "A", 1);"#] {
+            let err = engine
+                .run_with_scope(&mut scope, script)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no cpu"), "{script}: {err}");
+        }
+    }
+
+    #[test]
+    fn set_reg_throws_without_debug_support() {
+        let (engine, mut scope, _m) = engine_with_m(false);
+        let err = engine
+            .run_with_scope(&mut scope, r#"m.set_reg(0, "A", 1);"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no debug support"), "{err}");
+    }
+
+    // The stub CPU sits at PC 0x1234 on a boundary every cycle, 100 cycles to
+    // a frame.
+    #[test]
+    fn run_until_stops_where_the_pc_already_is_after_one_cycle() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let frames = engine
+            .eval_with_scope::<i64>(&mut scope, "m.run_until(0, 0x1234, 3)")
+            .unwrap();
+        assert_eq!(frames, 0);
+    }
+
+    #[test]
+    fn run_until_throws_at_the_bound_with_the_frames_spent() {
+        let (engine, mut scope, m) = engine_with_m(true);
+        let err = engine
+            .run_with_scope(&mut scope, "m.run_until(0, 0x9999, 2);")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("did not reach $009999 within 2 frame(s)"),
+            "{err}"
+        );
+        assert!(err.contains("pc $001234"), "{err}");
+        assert_eq!(m.borrow().frame_count(), 2, "exactly the bound was run");
+    }
+
+    #[test]
+    fn run_until_takes_an_array_of_addresses() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let frames = engine
+            .eval_with_scope::<i64>(&mut scope, "m.run_until(0, [0x9999, 0x1234], 1)")
+            .unwrap();
+        assert_eq!(frames, 0);
+        let err = engine
+            .run_with_scope(&mut scope, r#"m.run_until(0, [0x9999, "x"], 1);"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be integers"), "{err}");
+    }
+
+    #[test]
+    fn run_until_ignores_a_fault_taken_before_it_started() {
+        use phosphor_core::core::debug::{DebugException, ExceptionKind};
+
+        use crate::test_support::stub_session_with_exceptions;
+
+        let old_fault = DebugException {
+            seq: 1,
+            kind: ExceptionKind::Fault,
+            vector: 2,
+            label: "bus error".to_string(),
+            pc: 0x1000,
+            frame_pc: 0x1006,
+            sr: 0x2700,
+            handler: 0x2000,
+            access: None,
+        };
+        let (session, _rec) = stub_session_with_exceptions(true, vec![old_fault]);
+        let m: Machine = Rc::new(RefCell::new(session));
+        let mut scope = Scope::new();
+        scope.push("m", m);
+        let engine = build_engine();
+        let frames = engine
+            .eval_with_scope::<i64>(&mut scope, "m.run_until(0, 0x1234, 1)")
+            .unwrap();
+        assert_eq!(frames, 0, "the old fault did not stop the run");
+        let kept = engine
+            .eval_with_scope::<Array>(&mut scope, "m.exceptions(0, false, 8)")
+            .unwrap();
+        assert_eq!(kept.len(), 1, "and it is still there for exceptions()");
+    }
+
+    #[test]
+    fn run_until_is_refused_while_locked_and_for_bad_arguments() {
+        let (engine, mut scope, m) = engine_with_m(true);
+        for (script, expected) in [
+            ("m.run_until(-1, 0x1234, 1);", "no cpu"),
+            ("m.run_until(4, 0x1234, 1);", "no cpu"),
+            ("m.run_until(0, [], 1);", "at least one address"),
+        ] {
+            let err = engine
+                .run_with_scope(&mut scope, script)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{script}: {err}");
+        }
+        m.borrow_mut().set_locked(true);
+        let err = engine
+            .run_with_scope(&mut scope, "m.run_until(0, 0x1234, 1);")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked"), "{err}");
+    }
+
+    #[test]
+    fn run_until_throws_without_debug_support() {
+        let (engine, mut scope, _m) = engine_with_m(false);
+        let err = engine
+            .run_with_scope(&mut scope, "m.run_until(0, 0x1234, 1);")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no debug support"), "{err}");
+    }
+
+    #[test]
+    fn set_reg_is_refused_while_locked() {
+        let (engine, mut scope, m) = engine_with_m(true);
+        m.borrow_mut().set_locked(true);
+        let err = engine
+            .run_with_scope(&mut scope, r#"m.set_reg(0, "A", 1);"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked"), "{err}");
     }
 }
