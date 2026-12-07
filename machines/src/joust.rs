@@ -1,18 +1,14 @@
-use phosphor_core::core::bus::InterruptState;
+use phosphor_core::core::BusMaster;
 use phosphor_core::core::machine::{
-    ActionRole, AxisSign, DefaultBinding, Direction, InputConfigurable, InputControl, InputEvent,
-    InputId, InputKind, KeyId, MachineCore, Nvram, PadAxis, PadButton, PadControl, Profilable,
-    SaveState,
+    ActionRole, AxisSign, DefaultBinding, Direction, InputControl, InputEvent, InputId, InputKind,
+    KeyId, PadAxis, PadButton, PadControl,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::m6800::M6800;
-use phosphor_core::cpu::m6809::M6809;
-use phosphor_macros::{BusDebug, Saveable};
+use phosphor_macros::Saveable;
 
 use crate::rom_loader::{RomEntry, RomRegion};
 use crate::set_bit_active_high;
-use crate::williams::{self, WILLIAMS_SOUND_ROM, WilliamsBoard, WilliamsBus, WilliamsCpus};
+use crate::williams::{self, WILLIAMS_SOUND_ROM, WilliamsBoard};
+use crate::williams_machine::{Williams, WilliamsGame, WilliamsInputs};
 
 // Re-export decoder PROM under the original name for backward compatibility.
 pub use crate::williams::WILLIAMS_DECODER_PROM as JOUST_DECODER_PROM;
@@ -235,248 +231,78 @@ const JOUST_CONTROLS: &[InputControl] = &[
 // JoustSystem — Williams gen-1 board configured for Joust (1982)
 // ---------------------------------------------------------------------------
 
-/// Joust-specific wrapper around the shared Williams gen-1 board.
-///
-/// Adds the LS157 mux for player input multiplexing (CB2 selects P1 vs P2)
-/// and Joust-specific ROM definitions.
-#[derive(Saveable, BusDebug)]
-pub struct JoustSystem {
-    /// The CPUs are held beside the bus, not inside it, so their cycles
-    /// dispatch to a concrete `JoustBus` (see [`JoustSystem::split`]).
-    #[debug_cpu("M6809 Main")]
-    pub cpu: M6809,
-    #[debug_cpu("M6800 Sound")]
-    pub sound_cpu: M6800,
+/// The Joust game on the shared Williams machine: Joust's ROMs on the standard
+/// board, and the LS157 control mux.
+pub struct Joust;
 
-    #[debug_bus]
-    pub board: WilliamsBoard,
+impl WilliamsGame for Joust {
+    type Inputs = JoustInputs;
+    const MACHINE_ID: &'static str = "joust";
+    const CONTROLS: &'static [InputControl] = JOUST_CONTROLS;
 
-    // Joust-specific: LS157 mux input state
-    p1_controls: u8, // bits 0-2: left, right, flap (mux B input)
-    p2_controls: u8, // bits 0-2: left, right, flap (mux A input)
-    start_bits: u8,  // bit 4: P2 Start, bit 5: P1 Start
-}
-
-impl JoustSystem {
-    pub fn new() -> Self {
-        Self {
-            cpu: M6809::new(),
-            sound_cpu: M6800::new(),
-            board: WilliamsBoard::new(),
-            p1_controls: 0,
-            p2_controls: 0,
-            start_bits: 0,
-        }
-    }
-
-    /// Borrow the CPUs and the bus they drive as two disjoint pieces.
-    ///
-    /// The control mux is bus state — the Widget PIA reads through it — while
-    /// the CPUs are bus *masters*, so they sit on opposite sides of the split.
-    /// The borrow checker verifies it; no raw pointers.
-    #[inline]
-    fn split(&mut self) -> (WilliamsCpus<'_>, JoustBus<'_>) {
-        (
-            WilliamsCpus {
-                main: &mut self.cpu,
-                sound: &mut self.sound_cpu,
-            },
-            JoustBus {
-                board: &mut self.board,
-                p1_controls: self.p1_controls,
-                p2_controls: self.p2_controls,
-                start_bits: self.start_bits,
-            },
-        )
-    }
-
-    /// Main-CPU register snapshot (the CPUs live here, not on the board).
-    pub fn get_cpu_state(&self) -> phosphor_core::cpu::state::M6809State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.cpu.snapshot()
-    }
-
-    /// Sound-CPU register snapshot.
-    pub fn get_sound_cpu_state(&self) -> phosphor_core::cpu::state::M6800State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.sound_cpu.snapshot()
-    }
-
-    /// Read the CPU-facing bus, side effects and all.
-    ///
-    /// The bus is a view over the board rather than the machine itself, so
-    /// tests and tools reach it through here. Distinct from the debugger's
-    /// `BusDebug::peek`/`poke`, which deliberately avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        self.split().1.read(master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.split().1.write(master, addr, data);
-    }
-
-    /// One CPU cycle. Returns a bitmask of CPUs at an instruction boundary
-    /// (for the debugger, which steps instructions rather than cycles).
-    pub fn step_cycle(&mut self) -> u32 {
-        let (mut cpus, mut bus) = self.split();
-        williams::tick(&mut cpus, &mut bus);
-        WilliamsCpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
-    }
-
-    /// Tick one cycle.
-    pub fn tick(&mut self) {
-        self.step_cycle();
-    }
-
-    /// Load program ROM from a RomSet using the Joust ROM mapping.
-    ///
-    /// Matches ROM files by CRC32 checksum (for MAME ROMs with any filename)
-    /// with fallback to name-based lookup.
-    pub fn load_rom_set(
-        &mut self,
-        rom_set: &crate::rom_loader::RomSet,
-    ) -> Result<(), crate::rom_loader::RomLoadError> {
-        // Validate decoder PROMs (not yet wired into memory, but must be present)
-        crate::williams::WILLIAMS_DECODER_PROM.load(rom_set)?;
-
-        self.board.load_rom_regions(
-            rom_set,
-            &JOUST_BANKED_ROM,
-            &JOUST_PROGRAM_ROM,
-            &WILLIAMS_SOUND_ROM,
-        )
+    fn rom_regions() -> [&'static RomRegion; 3] {
+        [&JOUST_BANKED_ROM, &JOUST_PROGRAM_ROM, &WILLIAMS_SOUND_ROM]
     }
 }
 
-impl Default for JoustSystem {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Joust's controls: two players' left, right and flap through an LS157 mux,
+/// and the start buttons wired direct.
+#[derive(Saveable, Default)]
+#[save_version(1)]
+#[save_tlv]
+pub struct JoustInputs {
+    /// Bits 0-2: left, right, flap (mux B input).
+    #[save(id = 1)]
+    pub(crate) p1_controls: u8,
+    /// Bits 0-2: left, right, flap (mux A input).
+    #[save(id = 2)]
+    pub(crate) p2_controls: u8,
+    /// Bit 4: P2 Start, bit 5: P1 Start.
+    #[save(id = 3)]
+    pub(crate) start_bits: u8,
 }
 
-// ---------------------------------------------------------------------------
-// Bus — delegates to WilliamsBoard with Joust-specific mux hook
-// ---------------------------------------------------------------------------
-
-/// The Joust bus: the shared board with the LS157 control mux in front of the
-/// Widget PIA.
-///
-/// The mux inputs are latched by value: `handle_input` writes them between
-/// frames, and the view is rebuilt each time the machine is split.
-struct JoustBus<'a> {
-    board: &'a mut WilliamsBoard,
-    p1_controls: u8,
-    p2_controls: u8,
-    start_bits: u8,
-}
-
-impl JoustBus<'_> {
-    /// Update Widget PIA Port A based on the LS157 mux state.
+impl JoustInputs {
+    /// Update Widget PIA Port A from the LS157 mux.
     ///
-    /// The mux select line is Widget PIA CB2 output:
+    /// The mux select line is the Widget PIA's CB2 output:
     /// - CB2 = 1 (select B): P1 controls on bits 0-3
     /// - CB2 = 0 (select A): P2 controls on bits 0-3
     ///
     /// Start buttons on bits 4-5 are always present (direct wiring).
-    fn update_widget_mux(&mut self) {
-        let select_p1 = self.board.widget_pia.cb2_output();
+    fn update_widget_mux(&self, board: &mut WilliamsBoard) {
+        let select_p1 = board.widget_pia.cb2_output();
         let mux_bits = if select_p1 {
             self.p1_controls
         } else {
             self.p2_controls
         };
-        let port_a = self.start_bits | (mux_bits & 0x0F);
-        self.board.widget_pia.set_port_a_input(port_a);
+        board
+            .widget_pia
+            .set_port_a_input(self.start_bits | (mux_bits & 0x0F));
     }
 }
 
-impl WilliamsBus for JoustBus<'_> {
-    #[inline]
-    fn board(&mut self) -> &mut WilliamsBoard {
-        self.board
+impl WilliamsInputs for JoustInputs {
+    fn apply(&self, board: &mut WilliamsBoard) {
+        self.update_widget_mux(board);
     }
 
+    /// CB2 can change on any cycle, so the mux follows it every cycle.
     #[inline]
-    fn begin_cycle(&mut self) {
-        self.update_widget_mux();
+    fn begin_cycle(&self, board: &mut WilliamsBoard) {
+        self.update_widget_mux(board);
     }
-}
 
-impl Bus for JoustBus<'_> {
-    type Address = u16;
-    type Data = u8;
-
-    fn read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        // Joust-specific: update LS157 mux before Widget PIA reads
+    /// And again ahead of a main-CPU read of the Widget PIA.
+    #[inline]
+    fn before_read(&self, board: &mut WilliamsBoard, master: BusMaster, addr: u16) {
         if master != BusMaster::Cpu(1) && (0xC804..=0xC807).contains(&addr) {
-            self.update_widget_mux();
+            self.update_widget_mux(board);
         }
-        self.board.bus_read(master, addr)
     }
 
-    fn write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.board.bus_write(master, addr, data);
-    }
-
-    fn is_halted_for(&self, master: BusMaster) -> bool {
-        self.board.bus_is_halted_for(master)
-    }
-
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        self.board.bus_check_interrupts(target)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Machine traits — delegates to WilliamsBoard with Joust input wiring
-// ---------------------------------------------------------------------------
-
-crate::impl_board_delegation!(JoustSystem, board, williams::TIMING);
-
-impl MachineCore for JoustSystem {
-    crate::machine_core_metadata!("joust", williams::TIMING, williams::clock_tree);
-
-    fn run_frame(&mut self) {
-        self.board
-            .rom_pia
-            .set_port_a_input(self.board.rom_pia_input);
-        // The mux runs per cycle as the bus view's `begin_cycle` hook.
-        let (mut cpus, mut bus) = self.split();
-        williams::run_frame(&mut cpus, &mut bus);
-    }
-
-    fn reset(&mut self) {
-        self.board.reset();
-        self.p1_controls = 0;
-        self.p2_controls = 0;
-        self.start_bits = 0;
-        let (cpus, mut bus) = self.split();
-        cpus.main.reset(&mut bus, BusMaster::Cpu(0));
-        cpus.sound.reset(&mut bus, BusMaster::Cpu(1));
-    }
-}
-
-impl SaveState for JoustSystem {
-    crate::machine_save_state!();
-}
-
-impl Nvram for JoustSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.save_cmos())
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        self.board.load_cmos(data);
-    }
-}
-
-impl InputConfigurable for JoustSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        JOUST_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
+    fn handle_input(&mut self, board: &mut WilliamsBoard, event: InputEvent) {
         let InputEvent::Button { id, pressed } = event else {
             return;
         };
@@ -494,21 +320,16 @@ impl InputConfigurable for JoustSystem {
             INPUT_P1_START => set_bit_active_high(&mut self.start_bits, 5, pressed),
             INPUT_P2_START => set_bit_active_high(&mut self.start_bits, 4, pressed),
             // Coin goes to ROM PIA Port A bit 4 (Left Coin)
-            INPUT_COIN => {
-                set_bit_active_high(&mut self.board.rom_pia_input, 4, pressed);
-                self.board
-                    .rom_pia
-                    .set_port_a_input(self.board.rom_pia_input);
-            }
+            INPUT_COIN => set_bit_active_high(&mut board.rom_pia_input, 4, pressed),
             _ => {}
         }
-        // Re-drive the mux so the Widget PIA reflects the new input immediately,
-        // not just from the next cycle.
-        self.split().1.update_widget_mux();
     }
 }
-impl Profilable for JoustSystem {}
-impl phosphor_core::core::machine::DipSwitches for JoustSystem {}
+
+/// Joust (Williams, 1982) on the shared Williams gen-1 machine.
+pub type JoustSystem = Williams<Joust>;
+
+crate::impl_board_delegation!(JoustSystem, board, williams::TIMING);
 crate::impl_board_debug_trace!(JoustSystem, board);
 
 // ---------------------------------------------------------------------------
@@ -524,6 +345,7 @@ crate::register_machine!(JoustSystem, "joust", &["joust"], JOUST_CONTROLS);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phosphor_core::core::machine::{InputConfigurable, SaveState};
     use phosphor_core::cpu::CpuStateTrait;
 
     #[test]
@@ -541,9 +363,9 @@ mod tests {
         sys.board.sound_map.region_data_mut(SoundRegion::Ram)[0x20] = 0xEF;
 
         // Set Joust-specific input state
-        sys.p1_controls = 0x05;
-        sys.p2_controls = 0x03;
-        sys.start_bits = 0x30;
+        sys.inputs.p1_controls = 0x05;
+        sys.inputs.p2_controls = 0x03;
+        sys.inputs.start_bits = 0x30;
 
         // Save
         let data = sys.save_state().expect("save_state should return Some");
@@ -556,9 +378,9 @@ mod tests {
         let mut sys2 = JoustSystem::new();
         sys2.board.write_video_ram(0x100, 0xFF);
         sys2.board.rom_bank = 7;
-        sys2.p1_controls = 0xFF;
-        sys2.p2_controls = 0xFF;
-        sys2.start_bits = 0xFF;
+        sys2.inputs.p1_controls = 0xFF;
+        sys2.inputs.p2_controls = 0xFF;
+        sys2.inputs.start_bits = 0xFF;
 
         // Load
         sys2.load_state(&data).unwrap();
@@ -582,9 +404,9 @@ mod tests {
         );
 
         // Verify Joust-specific state
-        assert_eq!(sys2.p1_controls, 0x05);
-        assert_eq!(sys2.p2_controls, 0x03);
-        assert_eq!(sys2.start_bits, 0x30);
+        assert_eq!(sys2.inputs.p1_controls, 0x05);
+        assert_eq!(sys2.inputs.p2_controls, 0x03);
+        assert_eq!(sys2.inputs.start_bits, 0x30);
     }
 
     #[test]
@@ -603,15 +425,15 @@ mod tests {
             pressed: true,
         });
 
-        assert_eq!(typed.p1_controls, 0b100);
-        assert_eq!(typed.p1_controls, legacy.p1_controls);
+        assert_eq!(typed.inputs.p1_controls, 0b100);
+        assert_eq!(typed.inputs.p1_controls, legacy.inputs.p1_controls);
 
         // Release clears the bit again.
         typed.handle_input(InputEvent::Button {
             id: InputId(INPUT_P1_FLAP as u16),
             pressed: false,
         });
-        assert_eq!(typed.p1_controls, 0);
+        assert_eq!(typed.inputs.p1_controls, 0);
     }
 
     #[test]

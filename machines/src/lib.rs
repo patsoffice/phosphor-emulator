@@ -851,6 +851,7 @@ pub mod timepilot_sound;
 pub mod tkg04;
 pub mod toobin;
 pub mod williams;
+pub(crate) mod williams_machine;
 pub mod xevious;
 pub mod z80dma;
 pub mod zaxxon;

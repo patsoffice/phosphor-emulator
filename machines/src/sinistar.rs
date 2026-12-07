@@ -1,17 +1,13 @@
 use phosphor_core::core::machine::{
-    ActionRole, DefaultBinding, Direction, InputConfigurable, InputControl, InputEvent, InputId,
-    InputKind, KeyId, MachineCore, Nvram, Orientation, PadButton, PadControl, Profilable,
-    Renderable, SaveState,
+    ActionRole, DefaultBinding, Direction, InputControl, InputEvent, InputId, InputKind, KeyId,
+    Orientation, PadButton, PadControl, Renderable,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::m6800::M6800;
-use phosphor_core::cpu::m6809::M6809;
-use phosphor_macros::{BusDebug, Saveable};
+use phosphor_macros::Saveable;
 
-use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
+use crate::rom_loader::{RomEntry, RomRegion};
 use crate::set_bit_active_high;
-use crate::williams::{self, WilliamsBoard, WilliamsConfig, WilliamsCpus};
+use crate::williams::{self, WilliamsBoard, WilliamsConfig};
+use crate::williams_machine::{Williams, WilliamsGame, WilliamsInputs};
 
 // ---------------------------------------------------------------------------
 // Sinistar ROM definitions (parent set "sinistar", rev 3). ROMs are matched by
@@ -286,43 +282,42 @@ const SINISTAR_CONTROLS: &[InputControl] = &[
 // SinistarSystem — Williams board with the Sinistar (extra-RAM) variant
 // ---------------------------------------------------------------------------
 
-/// Sinistar (Williams, 1982). Wraps the shared [`WilliamsBoard`] configured for
-/// the extra-RAM memory map, and adds Sinistar's button wiring.
-///
-/// The 49-way joystick (Widget PIA Port A) and CVSD speech are added by later
-/// issues; until then the stick reads centered and the CVSD channel is silent.
-#[derive(Saveable, BusDebug)]
-pub struct SinistarSystem {
-    /// The CPUs are held beside the board, which is their bus: Sinistar adds
-    /// nothing to the board's address decoding.
-    #[debug_cpu("M6809 Main")]
-    pub cpu: M6809,
-    #[debug_cpu("M6800 Sound")]
-    pub sound_cpu: M6800,
+/// The Sinistar game on the shared Williams machine: the board in its
+/// extra-RAM variant with CVSD speech, the 49-way stick and Sinistar's
+/// buttons.
+pub struct Sinistar;
 
-    #[debug_bus]
-    pub board: WilliamsBoard,
+impl WilliamsGame for Sinistar {
+    type Inputs = SinistarInputs;
+    const MACHINE_ID: &'static str = "sinistar";
+    const CONTROLS: &'static [InputControl] = SINISTAR_CONTROLS;
+    const CONFIG: WilliamsConfig = WilliamsConfig::sinistar();
 
-    /// Widget PIA Port B (IN1): fire (b0), bomb (b1), P1 start (b4), P2 start (b5).
-    port_b: u8,
-
-    /// Held 49-way directions (bits: up/down/left/right per `BIT_*`).
-    dir: u8,
+    fn rom_regions() -> [&'static RomRegion; 3] {
+        [
+            &SINISTAR_BANKED_ROM,
+            &SINISTAR_PROGRAM_ROM,
+            &SINISTAR_SOUND_ROM,
+        ]
+    }
 }
 
-impl SinistarSystem {
-    pub fn new() -> Self {
-        let mut sys = Self {
-            cpu: M6809::new(),
-            sound_cpu: M6800::new(),
-            board: WilliamsBoard::with_config(WilliamsConfig::sinistar()),
-            port_b: 0,
-            dir: 0,
-        };
-        sys.apply_inputs();
-        sys
-    }
+/// Sinistar's controls: the buttons on Widget PIA Port B and the 49-way stick
+/// on Port A.
+#[derive(Saveable, Default)]
+#[save_version(1)]
+#[save_tlv]
+pub struct SinistarInputs {
+    /// Widget PIA Port B (IN1): fire (b0), bomb (b1), P1 start (b4), P2 start (b5).
+    #[save(id = 1)]
+    pub(crate) port_b: u8,
 
+    /// Held 49-way directions (bits: up/down/left/right per `BIT_*`).
+    #[save(id = 2)]
+    pub(crate) dir: u8,
+}
+
+impl SinistarInputs {
     /// Encode the held directions into the Widget PIA Port A byte the 49-way
     /// hardware reports: `(translate49[x>>4] << 4) | translate49[y>>4]`.
     fn port_a_49way(&self) -> u8 {
@@ -338,88 +333,41 @@ impl SinistarSystem {
         let y = axis(BIT_DOWN, BIT_UP);
         (TRANSLATE49[(x >> 4) as usize] << 4) | TRANSLATE49[(y >> 4) as usize]
     }
+}
 
-    /// Push the current input state onto the PIA input registers.
-    fn apply_inputs(&mut self) {
-        self.board.widget_pia.set_port_b_input(self.port_b);
-        self.board.widget_pia.set_port_a_input(self.port_a_49way());
-        self.board
-            .rom_pia
-            .set_port_a_input(self.board.rom_pia_input);
+impl WilliamsInputs for SinistarInputs {
+    fn apply(&self, board: &mut WilliamsBoard) {
+        board.widget_pia.set_port_b_input(self.port_b);
+        board.widget_pia.set_port_a_input(self.port_a_49way());
     }
 
-    /// Main-CPU register snapshot (the CPUs live here, not on the board).
-    pub fn get_cpu_state(&self) -> phosphor_core::cpu::state::M6809State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.cpu.snapshot()
-    }
-
-    /// Sound-CPU register snapshot.
-    pub fn get_sound_cpu_state(&self) -> phosphor_core::cpu::state::M6800State {
-        use phosphor_core::cpu::CpuStateTrait;
-        self.sound_cpu.snapshot()
-    }
-
-    /// Read the CPU-facing bus, side effects and all.
-    ///
-    /// The board is the bus, so tests and tools reach it through here.
-    /// Distinct from the debugger's `BusDebug::peek`/`poke`, which
-    /// deliberately avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        Bus::read(&mut self.board, master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        Bus::write(&mut self.board, master, addr, data);
-    }
-
-    /// One CPU cycle. Returns a bitmask of CPUs at an instruction boundary
-    /// (for the debugger, which steps instructions rather than cycles).
-    pub fn step_cycle(&mut self) -> u32 {
-        let mut cpus = WilliamsCpus {
-            main: &mut self.cpu,
-            sound: &mut self.sound_cpu,
+    fn handle_input(&mut self, board: &mut WilliamsBoard, event: InputEvent) {
+        let InputEvent::Button { id, pressed } = event else {
+            return;
         };
-        williams::tick(&mut cpus, &mut self.board);
-        WilliamsCpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
-    }
-
-    /// Tick one cycle.
-    pub fn tick(&mut self) {
-        self.step_cycle();
-    }
-
-    /// Load program, sound and decoder ROMs from a RomSet using Sinistar's map.
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
-        // Validate decoder PROMs (shared across gen-1 boards, not yet wired).
-        crate::williams::WILLIAMS_DECODER_PROM.load(rom_set)?;
-
-        self.board.load_rom_regions(
-            rom_set,
-            &SINISTAR_BANKED_ROM,
-            &SINISTAR_PROGRAM_ROM,
-            &SINISTAR_SOUND_ROM,
-        )
+        match id.0 as u8 {
+            // Player buttons -> Widget PIA Port B (IN1)
+            INPUT_FIRE => set_bit_active_high(&mut self.port_b, 0, pressed),
+            INPUT_BOMB => set_bit_active_high(&mut self.port_b, 1, pressed),
+            INPUT_P1_START => set_bit_active_high(&mut self.port_b, 4, pressed),
+            INPUT_P2_START => set_bit_active_high(&mut self.port_b, 5, pressed),
+            // Coin/service -> ROM PIA Port A (IN2)
+            INPUT_AUTO_UP => set_bit_active_high(&mut board.rom_pia_input, 0, pressed),
+            INPUT_ADVANCE => set_bit_active_high(&mut board.rom_pia_input, 1, pressed),
+            INPUT_COIN => set_bit_active_high(&mut board.rom_pia_input, 4, pressed),
+            // 49-way joystick directions -> Widget PIA Port A (analog-encoded)
+            INPUT_UP => set_bit_active_high(&mut self.dir, BIT_UP, pressed),
+            INPUT_DOWN => set_bit_active_high(&mut self.dir, BIT_DOWN, pressed),
+            INPUT_LEFT => set_bit_active_high(&mut self.dir, BIT_LEFT, pressed),
+            INPUT_RIGHT => set_bit_active_high(&mut self.dir, BIT_RIGHT, pressed),
+            _ => {}
+        }
     }
 }
 
-impl Default for SinistarSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bus — delegates to WilliamsBoard
-// ---------------------------------------------------------------------------
-
-// Sinistar adds nothing to the board's address decoding, so `WilliamsBoard`
-// *is* the bus — see its `Bus` impl in williams.rs.
-
-// ---------------------------------------------------------------------------
-// Machine traits
-// ---------------------------------------------------------------------------
+/// Sinistar (Williams, 1982) on the shared Williams machine, with the board in
+/// its extra-RAM variant.
+pub type SinistarSystem = Williams<Sinistar>;
 
 // Audio and debug delegate to the board. Renderable is hand-written only because
 // Sinistar's cabinet turns the monitor and its board-mates do not: it renders the
@@ -451,74 +399,6 @@ impl Renderable for SinistarSystem {
     }
 }
 
-impl MachineCore for SinistarSystem {
-    crate::machine_core_metadata!("sinistar", williams::TIMING, williams::clock_tree);
-
-    fn run_frame(&mut self) {
-        self.apply_inputs();
-        let mut cpus = WilliamsCpus {
-            main: &mut self.cpu,
-            sound: &mut self.sound_cpu,
-        };
-        williams::run_frame(&mut cpus, &mut self.board);
-    }
-
-    fn reset(&mut self) {
-        self.board.reset();
-        self.port_b = 0;
-        self.dir = 0;
-        self.apply_inputs();
-        self.cpu.reset(&mut self.board, BusMaster::Cpu(0));
-        self.sound_cpu.reset(&mut self.board, BusMaster::Cpu(1));
-    }
-}
-
-impl SaveState for SinistarSystem {
-    crate::machine_save_state!();
-}
-
-impl Nvram for SinistarSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.save_cmos())
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        self.board.load_cmos(data);
-    }
-}
-
-impl InputConfigurable for SinistarSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        SINISTAR_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
-        let InputEvent::Button { id, pressed } = event else {
-            return;
-        };
-        match id.0 as u8 {
-            // Player buttons -> Widget PIA Port B (IN1)
-            INPUT_FIRE => set_bit_active_high(&mut self.port_b, 0, pressed),
-            INPUT_BOMB => set_bit_active_high(&mut self.port_b, 1, pressed),
-            INPUT_P1_START => set_bit_active_high(&mut self.port_b, 4, pressed),
-            INPUT_P2_START => set_bit_active_high(&mut self.port_b, 5, pressed),
-            // Coin/service -> ROM PIA Port A (IN2)
-            INPUT_AUTO_UP => set_bit_active_high(&mut self.board.rom_pia_input, 0, pressed),
-            INPUT_ADVANCE => set_bit_active_high(&mut self.board.rom_pia_input, 1, pressed),
-            INPUT_COIN => set_bit_active_high(&mut self.board.rom_pia_input, 4, pressed),
-            // 49-way joystick directions -> Widget PIA Port A (analog-encoded)
-            INPUT_UP => set_bit_active_high(&mut self.dir, BIT_UP, pressed),
-            INPUT_DOWN => set_bit_active_high(&mut self.dir, BIT_DOWN, pressed),
-            INPUT_LEFT => set_bit_active_high(&mut self.dir, BIT_LEFT, pressed),
-            INPUT_RIGHT => set_bit_active_high(&mut self.dir, BIT_RIGHT, pressed),
-            _ => {}
-        }
-        self.apply_inputs();
-    }
-}
-
-impl Profilable for SinistarSystem {}
-impl phosphor_core::core::machine::DipSwitches for SinistarSystem {}
 crate::impl_board_debug_trace!(SinistarSystem, board);
 
 // ---------------------------------------------------------------------------
@@ -534,6 +414,7 @@ crate::register_machine!(SinistarSystem, "sinistar", &["sinistar"], SINISTAR_CON
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phosphor_core::core::machine::{InputConfigurable, SaveState};
 
     #[test]
     fn buttons_map_to_widget_port_b() {
@@ -546,13 +427,13 @@ mod tests {
             id: InputId(INPUT_P1_START as u16),
             pressed: true,
         });
-        assert_eq!(sys.port_b, 0b0001_0001); // fire (b0) + P1 start (b4)
+        assert_eq!(sys.inputs.port_b, 0b0001_0001); // fire (b0) + P1 start (b4)
 
         sys.handle_input(InputEvent::Button {
             id: InputId(INPUT_FIRE as u16),
             pressed: false,
         });
-        assert_eq!(sys.port_b, 0b0001_0000); // fire released, start held
+        assert_eq!(sys.inputs.port_b, 0b0001_0000); // fire released, start held
     }
 
     #[test]
@@ -565,23 +446,23 @@ mod tests {
             });
         };
 
-        assert_eq!(sys.port_a_49way(), 0x77, "idle stick reads centered");
+        assert_eq!(sys.inputs.port_a_49way(), 0x77, "idle stick reads centered");
 
         press(&mut sys, INPUT_LEFT, true);
         assert_eq!(
-            sys.port_a_49way(),
+            sys.inputs.port_a_49way(),
             0x07,
             "left: x index 0 (0x0), y centered"
         );
         press(&mut sys, INPUT_LEFT, false);
 
         press(&mut sys, INPUT_RIGHT, true);
-        assert_eq!(sys.port_a_49way(), 0x87, "right: x index 6 (0x8)");
+        assert_eq!(sys.inputs.port_a_49way(), 0x87, "right: x index 6 (0x8)");
         press(&mut sys, INPUT_RIGHT, false);
 
         press(&mut sys, INPUT_UP, true);
         assert_eq!(
-            sys.port_a_49way(),
+            sys.inputs.port_a_49way(),
             0x78,
             "up (forward): y index 6 (0x8), x centered"
         );
@@ -590,7 +471,11 @@ mod tests {
         // Opposing directions on an axis cancel back to center.
         press(&mut sys, INPUT_LEFT, true);
         press(&mut sys, INPUT_RIGHT, true);
-        assert_eq!(sys.port_a_49way() >> 4, 0x7, "left+right cancels to center");
+        assert_eq!(
+            sys.inputs.port_a_49way() >> 4,
+            0x7,
+            "left+right cancels to center"
+        );
     }
 
     #[test]
@@ -658,8 +543,8 @@ mod tests {
         sys.board
             .main_map
             .region_data_mut(williams::MainRegion::Sram)[0x10] = 0x9E;
-        sys.port_b = 0b0010_0011;
-        sys.dir = 0b0000_0101; // up + left held
+        sys.inputs.port_b = 0b0010_0011;
+        sys.inputs.dir = 0b0000_0101; // up + left held
 
         let data = sys.save_state().expect("save_state should return Some");
 
@@ -671,7 +556,7 @@ mod tests {
             sys2.board.main_map.region_data(williams::MainRegion::Sram)[0x10],
             0x9E
         );
-        assert_eq!(sys2.port_b, 0b0010_0011);
-        assert_eq!(sys2.dir, 0b0000_0101);
+        assert_eq!(sys2.inputs.port_b, 0b0010_0011);
+        assert_eq!(sys2.inputs.dir, 0b0000_0101);
     }
 }

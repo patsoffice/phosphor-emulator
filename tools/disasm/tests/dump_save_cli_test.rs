@@ -85,7 +85,7 @@ fn a_save_file_dumps_its_chunk_tree() {
     assert!(out.stdout.contains("load: ok"), "{}", out.stdout);
 
     let names = components(&out.stdout);
-    assert!(names.contains(&"JoustSystem.cpu".to_string()), "{names:?}");
+    assert!(names.contains(&"Williams.cpu".to_string()), "{names:?}");
     assert!(
         names.contains(&"WilliamsBoard.blitter".to_string()),
         "nested components should appear too: {names:?}"
@@ -128,6 +128,17 @@ fn the_optional_components_are_visible_when_present_and_absent_when_not() {
     }
 
     // Everything else is shared: the two boards differ by exactly those two.
+    // Each game's own input fields differ by design (three for Joust's mux,
+    // two for Sinistar's buttons and stick), so they are left out; this is a
+    // comparison of the boards.
+    let board_only = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .filter(|n| !n.starts_with("JoustInputs.") && !n.starts_with("SinistarInputs."))
+            .cloned()
+            .collect()
+    };
+    let (with, without) = (board_only(&with), board_only(&without));
     let shared: Vec<_> = with
         .iter()
         .filter(|n| !OPTIONAL.contains(&n.as_str()))
@@ -192,7 +203,7 @@ fn a_corrupt_file_is_reported_and_still_walked_as_far_as_it_goes() {
     assert!(out.ok, "stderr: {}", out.stderr);
     assert!(out.stdout.contains("MISMATCH"), "{}", out.stdout);
     assert!(
-        components(&out.stdout).contains(&"JoustSystem.cpu".to_string()),
+        components(&out.stdout).contains(&"Williams.cpu".to_string()),
         "{}",
         out.stdout
     );
@@ -210,7 +221,7 @@ fn a_truncated_file_prints_the_chunks_it_reached_then_the_failure() {
     assert!(out.ok, "stderr: {}", out.stderr);
     assert!(out.stdout.contains("load: FAILED"), "{}", out.stdout);
     assert!(
-        components(&out.stdout).contains(&"JoustSystem.cpu".to_string()),
+        components(&out.stdout).contains(&"Williams.cpu".to_string()),
         "the chunks read before the truncation should still be listed: {}",
         out.stdout
     );
