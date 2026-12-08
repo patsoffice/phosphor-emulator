@@ -161,6 +161,21 @@ fn register_machine(engine: &mut Engine) {
             })
         },
     );
+    // Bytes to ascending addresses, all or nothing: see
+    // `SessionMut::write_bytes`. An array of ints, or a blob.
+    engine.register_fn(
+        "write_bytes",
+        |m: &mut Machine, cpu: i64, addr: i64, bytes: Array| -> Result<(), Box<EvalAltResult>> {
+            let bytes = write_bytes_values(bytes)?;
+            write_bytes(m, cpu, addr, &bytes)
+        },
+    );
+    engine.register_fn(
+        "write_bytes",
+        |m: &mut Machine, cpu: i64, addr: i64, bytes: Blob| -> Result<(), Box<EvalAltResult>> {
+            write_bytes(m, cpu, addr, &bytes)
+        },
+    );
     // Register write by the name `regs()` reports it under. May step the
     // machine to the CPU's next instruction boundary first: see
     // `SessionMut::set_reg`.
@@ -610,6 +625,44 @@ fn run_until(
     })
 }
 
+/// Shared body for the two `write_bytes` overloads. Stricter than `poke`
+/// about its arguments, which truncates them: a negative or too-large address
+/// is an error here, not a wrapped one.
+fn write_bytes(
+    m: &mut Machine,
+    cpu: i64,
+    addr: i64,
+    bytes: &[u8],
+) -> Result<(), Box<EvalAltResult>> {
+    if cpu < 0 {
+        return Err(format!("no cpu {cpu}").into());
+    }
+    let addr = u32::try_from(addr)
+        .map_err(|_| format!("write_bytes address {addr} is outside 0 to $FFFFFFFF"))?;
+    m.borrow_mut()
+        .mutate()
+        .map_err(lock_err)
+        .and_then(|mut s| s.write_bytes(cpu as usize, addr, bytes).map_err(lock_err))
+}
+
+/// The byte values of the array form of `write_bytes`. Each must be an int
+/// from 0 to 255: a word passed where a byte was meant is an error rather
+/// than its low byte.
+fn write_bytes_values(bytes: Array) -> Result<Vec<u8>, String> {
+    bytes
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.as_int()
+                .ok()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!("write_bytes values must be ints from 0 to 255; element {i} is {v}")
+                })
+        })
+        .collect()
+}
+
 /// The stop addresses of the array forms of `run_until`.
 fn run_until_addrs(addrs: Array) -> Result<Vec<u32>, String> {
     addrs
@@ -881,6 +934,120 @@ mod tests {
                 .eval_with_scope::<bool>(&mut scope, "m.poke(0, 0x20, 0xEE)")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn write_bytes_stores_in_ascending_order() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for script in [
+            "m.write_bytes(0, 0x20, [0x12, 0x34, 0x56, 0x78]);",
+            "let b = blob(4); b[0] = 0x12; b[1] = 0x34; b[2] = 0x56; b[3] = 0x78; \
+             m.write_bytes(0, 0x20, b);",
+        ] {
+            let v = engine
+                .eval_with_scope::<Array>(
+                    &mut scope,
+                    &format!(
+                        "{script} let out = [m.read(0, 0x20), m.read(0, 0x21), \
+                         m.read(0, 0x22), m.read(0, 0x23)]; \
+                         m.write_bytes(0, 0x20, [0, 0, 0, 0]); out"
+                    ),
+                )
+                .unwrap_or_else(|e| panic!("{script}: {e}"));
+            let v: Vec<i64> = v.into_iter().map(|d| d.as_int().unwrap()).collect();
+            assert_eq!(v, [0x12, 0x34, 0x56, 0x78], "{script}");
+        }
+        engine
+            .run_with_scope(&mut scope, "m.write_bytes(0, 0x20, []);")
+            .expect("an empty write is a no-op");
+    }
+
+    #[test]
+    fn write_bytes_refuses_bad_arguments() {
+        let (engine, mut scope, m) = engine_with_m(true);
+        for (script, expected) in [
+            (
+                "m.write_bytes(0, 0x20, [1, 0x100]);",
+                "values must be ints from 0 to 255; element 1 is 256",
+            ),
+            (r#"m.write_bytes(0, 0x20, [1, "x"]);"#, "element 1 is x"),
+            ("m.write_bytes(0, 0x20, [-1]);", "element 0 is -1"),
+            (
+                "m.write_bytes(0, -1, [1]);",
+                "address -1 is outside 0 to $FFFFFFFF",
+            ),
+            ("m.write_bytes(-1, 0x20, [1]);", "no cpu -1"),
+            ("m.write_bytes(4, 0x20, [1]);", "no cpu 4"),
+            (
+                "m.write_bytes(0, 0xFFFFFFFF, [1, 2]);",
+                "write_bytes of 2 byte(s) at $FFFFFFFF runs past the end of the address space",
+            ),
+        ] {
+            let err = engine
+                .run_with_scope(&mut scope, script)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{script}: {err}");
+        }
+        assert_eq!(
+            engine
+                .eval_with_scope::<i64>(&mut scope, "m.read(0, 0x20)")
+                .unwrap(),
+            0x21,
+            "no refused write stored anything"
+        );
+        m.borrow_mut().set_locked(true);
+        let err = engine
+            .run_with_scope(&mut scope, "m.write_bytes(0, 0x20, [1]);")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked"), "{err}");
+    }
+
+    #[test]
+    fn write_bytes_refuses_io_and_unmapped_and_writes_nothing() {
+        use crate::test_support::{STUB_IO, STUB_UNMAPPED};
+
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for (at, expected) in [
+            (
+                STUB_IO,
+                format!("${STUB_IO:06X} is I/O, so nothing was written"),
+            ),
+            (
+                STUB_UNMAPPED,
+                format!("${STUB_UNMAPPED:06X} is not backed memory"),
+            ),
+        ] {
+            // Two bytes of backed memory first, then the refused address.
+            let start = at - 2;
+            let err = engine
+                .run_with_scope(
+                    &mut scope,
+                    &format!("m.write_bytes(0, {start}, [0xAA, 0xBB, 0xCC]);"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&expected), "{err}");
+            let left = engine
+                .eval_with_scope::<i64>(&mut scope, &format!("m.read(0, {start})"))
+                .unwrap();
+            assert_eq!(
+                left,
+                i64::from((start as u8).wrapping_add(1)),
+                "the backed bytes before ${at:X} were not written"
+            );
+        }
+    }
+
+    #[test]
+    fn write_bytes_throws_without_debug_support() {
+        let (engine, mut scope, _m) = engine_with_m(false);
+        let err = engine
+            .run_with_scope(&mut scope, "m.write_bytes(0, 0x20, [1]);")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no debug support"), "{err}");
     }
 
     #[test]

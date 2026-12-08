@@ -124,6 +124,71 @@ fn the_same_call_runs_from_a_script() {
     assert_eq!(frames, 0);
 }
 
+/// The script above with its fixture planted by `write_bytes` instead of
+/// byte pokes: the same call, the same result.
+#[test]
+fn the_same_call_planted_with_write_bytes() {
+    let s = bare_session();
+    let m = std::rc::Rc::new(std::cell::RefCell::new(s));
+    let mut scope = rhai::Scope::new();
+    scope.push("m", m);
+    let script = format!(
+        r#"
+        let entry = {ENTRY}; let trap = {TRAP}; let stack = {STACK};
+        m.write_bytes(0, entry, [0x70, 0x01, 0x4E, 0x75]);   // MOVEQ #1,D0 ; RTS
+        m.write_bytes(0, trap, [0x4A, 0xFC]);
+        m.write_bytes(0, stack, [(trap >> 24) & 0xFF, (trap >> 16) & 0xFF, (trap >> 8) & 0xFF, trap & 0xFF]);
+        m.set_reg(0, "sr", 0x2700);
+        m.set_reg(0, "a7", stack);
+        m.set_reg(0, "pc", entry);
+        let frames = m.run_until(0, trap, 2);
+        if m.regs(0)["D0"] != 1 {{ throw "D0 was not 1"; }}
+        if m.regs(0)["A7"] != stack + 4 {{ throw "stack not restored"; }}
+        frames
+        "#
+    );
+    let frames = build_engine()
+        .eval_with_scope::<i64>(&mut scope, &script)
+        .unwrap();
+    assert_eq!(frames, 0);
+}
+
+#[test]
+fn write_bytes_refuses_io_and_writes_nothing() {
+    let mut s = bare_session();
+    // The watchdog strobe register: System 1 decodes it in its bus code, so
+    // the debug map reports it as not backed rather than as I/O.
+    let err = s
+        .mutate()
+        .unwrap()
+        .write_bytes(0, 0x88_0000, &[0, 0])
+        .unwrap_err();
+    assert!(
+        err.contains("$880000 is not backed memory (unmapped, or I/O outside the map), so nothing was written"),
+        "{err}"
+    );
+
+    // Running off the end of work RAM: the bytes that would have landed in
+    // RAM are not written either.
+    let last = WORK_RAM + 0x1FFE;
+    s.mutate()
+        .unwrap()
+        .write_bytes(0, last, &[0xAA, 0xBB])
+        .unwrap();
+    let err = s
+        .mutate()
+        .unwrap()
+        .write_bytes(0, last, &[1, 2, 3, 4])
+        .unwrap_err();
+    assert!(err.contains("$402000"), "{err}");
+    assert!(err.contains("nothing was written"), "{err}");
+    assert_eq!(
+        (s.read(0, last), s.read(0, last + 1)),
+        (Some(0xAA), Some(0xBB)),
+        "the RAM half of the refused write was left alone"
+    );
+}
+
 #[test]
 fn the_array_form_stops_at_the_first_address_reached() {
     let mut s = bare_session();

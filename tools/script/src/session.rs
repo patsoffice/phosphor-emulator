@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use phosphor_core::core::address_space::DebugRead;
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::debug_hang::{HangDetector, HangReport};
 use phosphor_core::core::debug_trace::DebugEvent;
@@ -817,6 +818,59 @@ impl SessionMut<'_> {
             }
             None => Ok(false),
         }
+    }
+
+    /// Write `bytes` to `cpu`'s address space at ascending addresses from
+    /// `addr`, each as a [`poke`](Self::poke): a debugger write, tagged as one
+    /// in the event trace. For planting a fixture, where a run of single-byte
+    /// pokes would otherwise spell out every word and long.
+    ///
+    /// Unlike `poke`, which skips an I/O or unmapped address without a word,
+    /// every address is checked first, and if any is not backed memory
+    /// nothing is written. A fixture that lands half in RAM is worse than one
+    /// that fails. Backed memory includes ROM, which a poke patches; the
+    /// debug bus does not tell RAM from ROM, so neither does this.
+    ///
+    /// Errors: no debug support, no such CPU, a run past the end of the
+    /// address space, or an address that is I/O or unmapped (the first one,
+    /// named in the message).
+    pub fn write_bytes(&mut self, cpu: usize, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        let count = self.session.cpu_count();
+        let bus = self
+            .session
+            .harness
+            .machine_mut()
+            .debug_bus_mut()
+            .ok_or("this machine has no debug support")?;
+        if cpu >= count {
+            return Err(format!("no cpu {cpu}: this machine has {count}"));
+        }
+        let what = || format!("write_bytes of {} byte(s) at ${addr:06X}", bytes.len());
+        let mut addrs = Vec::with_capacity(bytes.len());
+        for i in 0..bytes.len() {
+            let a = u32::try_from(i)
+                .ok()
+                .and_then(|i| addr.checked_add(i))
+                .ok_or_else(|| format!("{} runs past the end of the address space", what()))?;
+            let problem = match bus.peek(cpu, a) {
+                DebugRead::Backed { .. } => {
+                    addrs.push(a);
+                    continue;
+                }
+                DebugRead::Io => "is I/O",
+                // A board may decode registers in its bus code rather than
+                // declare them in its map, so its I/O lands here too.
+                DebugRead::Unmapped => "is not backed memory (unmapped, or I/O outside the map)",
+            };
+            return Err(format!(
+                "{}: ${a:06X} {problem}, so nothing was written",
+                what()
+            ));
+        }
+        for (a, &b) in addrs.into_iter().zip(bytes) {
+            bus.poke(cpu, a, b);
+        }
+        Ok(())
     }
 
     /// Write one register of `cpu`, by the name [`regs`](DebugSession::regs)

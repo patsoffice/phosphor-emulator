@@ -107,6 +107,7 @@ accessor.
 | `m.regs(cpu)` | `regs` | `Map` — register name → value |
 | `m.disasm(cpu, addr)` | `disasm` | `String` — one instruction (empty if no debug support) |
 | `m.poke(cpu, addr, value)` | `poke` | `bool` — write a debug byte; `false` if the machine has no debug support |
+| `m.write_bytes(cpu, addr, bytes)` | `write_bytes` | `()`: poke an array of byte values (or a blob) to ascending addresses from `addr`. All or nothing: throws, writing nothing, if any address is not backed memory, or on a value outside 0 to 255 |
 | `m.set_reg(cpu, name, value)` | `set_reg` | `()`: write one register by the name `regs` reports (any case). Steps to the CPU's next instruction boundary first. Throws on an unknown name (listing the valid ones), a refused value, or a CPU without register writes (68000 only, for now) |
 | `m.run_until(cpu, addr, max_frames)` | `run_until` | `int`: frame boundaries crossed before the CPU was about to execute `addr`. Throws at the bound, on a fault or halt on that CPU, or on a watchdog reset |
 | `m.run_until(cpu, [addr, ...], max_frames)` | `run_until` | `int`: as above, stopping at the first address reached |
@@ -185,24 +186,41 @@ sustained motion is one call per frame:
 for i in 0..60 { m.input_relative("p1_trackball_x", 3.0); m.run_frames(1); }
 ```
 
-`poke` writes to backed RAM; I/O and unmapped addresses are ignored (as a
+`poke` writes to backed memory: RAM, or ROM, which it patches. I/O and
+unmapped addresses are ignored (as a
 memory-viewer poke would be). It is an explicit *debug* write, distinct from the
 legitimate machine inputs `input` drives — and it records a
 `DebugAccessSource::Frontend` event, so with tracing on a poke shows up in
 `events()` tagged `frontend`, never masquerading as a hardware store.
 
+`write_bytes` is the same write for a run of bytes, with one difference: it
+checks every address before writing any, and throws instead of skipping. A
+fixture that lands half in RAM is worse than one that fails. Bytes go to
+ascending addresses, so a 68000 word or long is its big-endian bytes in order:
+
+```rhai
+let v = 0x00401234;
+m.write_bytes(0, SCRATCH_SP + 4, [(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]);
+```
+
+The check is only as fine as the board's debug map. A register a board decodes
+in its bus code rather than its map (System 1's I/O is like this) is refused as
+"not backed memory" rather than as I/O. ROM counts as backed, as it does for
+`poke`: the debug bus does not tell RAM from ROM.
+
 ### Planted calls
 
-`poke`, `set_reg` and `run_until` together call one ROM function with exact
-arguments and stop when it returns, so a committed script can assert what a
-routine does without driving the game to it. On a 68000, the return address is
-a scratch cell holding `ILLEGAL` (`$4AFC`), and `run_until` stops *before*
-executing it, so no exception is involved when the call returns normally:
+`write_bytes` (or `poke`), `set_reg` and `run_until` together call one ROM
+function with exact arguments and stop when it returns, so a committed script
+can assert what a routine does without driving the game to it. On a 68000, the
+return address is a scratch cell holding `ILLEGAL` (`$4AFC`), and `run_until`
+stops *before* executing it, so no exception is involved when the call returns
+normally:
 
 ```rhai
 // The ILLEGAL cell, then a frame: return address, then the arguments as longs.
-m.poke(0, TRAP, 0x4A); m.poke(0, TRAP + 1, 0xFC);
-// ...poke the fixture, and TRAP, slot, x, y at SCRATCH_SP...
+m.write_bytes(0, TRAP, [0x4A, 0xFC]);
+// ...write the fixture, and TRAP, slot, x, y at SCRATCH_SP...
 m.set_reg(0, "sr", 0x2700);       // first: masks interrupts before PC moves
 m.set_reg(0, "a7", SCRATCH_SP);
 m.set_reg(0, "pc", 0x17CB8);
@@ -213,6 +231,12 @@ if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
 
 - Use SR `$2700` unless the routine needs interrupts: with the mask at 0 the
   game's interrupt handlers run mid-call and can change RAM around the fixture.
+- The third argument of `run_until` counts **frames**, not instructions or
+  steps, and every form returns the same thing: the frame boundaries crossed
+  before the stop, 0 when the call ended inside the frame it started in. The
+  array form does not say which address it stopped at; `m.pc(cpu)` does, since
+  the CPU is left about to execute it. On a throw there is no return value,
+  and the message says where the CPU got to.
 - `run_until` steps by cycle, about 60 frames a second on System 1 in a release
   build. A leaf call ends inside its first frame, so a bound of a few frames is
   plenty; the bound only costs anything when the call hangs.

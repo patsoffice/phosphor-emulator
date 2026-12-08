@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use phosphor_core::core::address_space::DebugRead;
 use phosphor_core::core::debug::{BusDebug, DebugCpu, DebugException, DebugRegister, Debuggable};
 use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind, DebugTrace};
 use phosphor_core::core::machine::{
@@ -26,6 +27,11 @@ use phosphor_core::cpu::disasm::DisassembledInstruction;
 use phosphor_harness::Harness;
 
 use crate::session::DebugSession;
+
+/// The stub bus's one I/O address, as `peek` reports it.
+pub const STUB_IO: u32 = 0xF000;
+/// The stub bus's one unmapped address, as `peek` reports it.
+pub const STUB_UNMAPPED: u32 = 0xF100;
 
 /// The stub's single control, so tests can assert the resolved `InputId`.
 pub const COIN_ID: InputId = InputId(7);
@@ -133,6 +139,19 @@ impl BusDebug for StubBus {
                 .copied()
                 .unwrap_or((addr as u8).wrapping_add(1)),
         )
+    }
+    /// Everything is backed memory except [`STUB_IO`] and [`STUB_UNMAPPED`],
+    /// so `write_bytes` has one of each to refuse.
+    fn peek(&self, cpu_index: usize, addr: u32) -> DebugRead {
+        match addr {
+            STUB_IO => DebugRead::Io,
+            STUB_UNMAPPED => DebugRead::Unmapped,
+            _ => DebugRead::Backed {
+                value: u32::from(self.read(cpu_index, addr).unwrap_or(0)),
+                width: 1,
+                region_id: 0,
+            },
+        }
     }
     fn write(&mut self, cpu_index: usize, addr: u32, data: u8) {
         self.poked.insert(addr, data);
