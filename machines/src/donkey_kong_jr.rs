@@ -1,18 +1,11 @@
-use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::machine::{
-    DipApplyTiming, DipChoice, DipOption, DipSwitchBank, InputConfigurable, InputControl,
-    InputEvent, MachineCore, SaveState,
+    DipApplyTiming, DipChoice, DipOption, DipSwitchBank, InputControl,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::i8035::I8035;
-use phosphor_core::cpu::z80::Z80;
-use phosphor_macros::{BusDebug, Saveable};
 
 use crate::donkeykongjunior_sound::DkongJrDiscreteSound;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::set_bit_active_high;
-use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board, Tkg04Bus, Tkg04Cpus};
+use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board};
+use crate::tkg04_machine::{Tkg04Game, Tkg04System};
 
 // ---------------------------------------------------------------------------
 // Donkey Kong Jr ROM definitions
@@ -153,7 +146,7 @@ pub const INPUT_P2_JUMP: u8 = 12;
 // Donkey Kong Jr game wrapper
 // ---------------------------------------------------------------------------
 
-/// Donkey Kong Junior (Nintendo, 1982) on the shared DK hardware platform.
+/// The Donkey Kong Junior game on the shared TKG-04 machine.
 ///
 /// Key hardware differences from DK:
 /// - 24KB program ROM (0x0000-0x5FFF) vs DK's 16KB
@@ -162,343 +155,123 @@ pub const INPUT_P2_JUMP: u8 = 12;
 /// - Sound CPU MOVX reads sound latch directly (5 bits, no tune ROM banking)
 /// - P2 virtual port: bit 6 from ls259.4h, bit 4 from dev_6h bit 6, XOR 0x70
 /// - ls259.4h latch at 0x7C80-0x7C87 for sound/gfx control
-#[derive(Saveable, BusDebug)]
-pub struct DkongJrSystem {
-    /// The CPUs are held beside the bus, not inside it, so their cycles
-    /// dispatch to a concrete bus view.
-    #[debug_cpu("Z80 Main")]
-    pub cpu: Z80,
-    #[debug_cpu("I8035 Sound")]
-    pub sound_cpu: I8035,
+pub struct DonkeyKongJr;
 
-    #[debug_bus]
-    pub board: Tkg04Board,
+impl Tkg04Game for DonkeyKongJr {
+    type Sound = DkongJrDiscreteSound;
+    const MACHINE_ID: &'static str = "donkeykongjunior";
+    // Identical input layout to Donkey Kong.
+    const CONTROLS: &'static [InputControl] = crate::donkey_kong::DKONG_CONTROLS;
 
-    /// The discrete effect circuit. It lives here rather than on the board
-    /// because it is this game's: Donkey Kong Jr. shares the TKG-04's DAC, sound
-    /// CPU and amplifier with Donkey Kong and not one source part of its four
-    /// effect voices.
-    #[debug_device("Discrete")]
-    pub sound: DkongJrDiscreteSound,
-}
-
-impl Default for DkongJrSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DkongJrSystem {
-    pub fn new() -> Self {
-        Self {
-            cpu: Z80::new(),
-            sound_cpu: I8035::new(),
-            board: Tkg04Board::new(0x1000), // 8KB tile ROM → plane 1 at 0x1000
-            sound: DkongJrDiscreteSound::new(),
-        }
+    fn new_board() -> Tkg04Board {
+        Tkg04Board::new(0x1000) // 8KB tile ROM → plane 1 at 0x1000
     }
 
-    /// Borrow the CPUs and the bus they drive as two disjoint pieces.
-    #[inline]
-    fn split(&mut self) -> (Tkg04Cpus<'_>, DkongJrBus<'_>) {
-        (
-            Tkg04Cpus {
-                main: &mut self.cpu,
-                sound: &mut self.sound_cpu,
-            },
-            DkongJrBus(&mut self.board, &mut self.sound),
-        )
+    fn new_sound() -> DkongJrDiscreteSound {
+        DkongJrDiscreteSound::new()
     }
 
-    /// One CPU cycle. Returns a bitmask of CPUs at an instruction boundary
-    /// (for the debugger, which steps instructions rather than cycles).
-    pub fn step_cycle(&mut self) -> u32 {
-        let (mut cpus, mut bus) = self.split();
-        tkg04::tick(&mut cpus, &mut bus);
-        Tkg04Cpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        self.split().1.read(master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.split().1.write(master, addr, data);
-    }
-
-    /// Load all ROM sets.
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
+    fn load_rom_set(board: &mut Tkg04Board, rom_set: &RomSet) -> Result<(), RomLoadError> {
         // Try "dkongjr2" contiguous layout first, then fall back to the parent
         // "dkongjr" set which uses ROM_CONTINUE (non-contiguous loading).
         let rom_data = match DKONGJR_PROGRAM_ROM.load(rom_set) {
             Ok(data) => data,
             Err(_) => load_parent_program_rom(rom_set)?,
         };
-        self.board.main_map.load_region(MainRegion::Rom, &rom_data);
+        board.main_map.load_region(MainRegion::Rom, &rom_data);
 
         let sound_data = DKONGJR_SOUND_ROM.load(rom_set)?;
-        self.board
-            .sound_map
-            .load_region(SoundRegion::Rom, &sound_data);
+        board.sound_map.load_region(SoundRegion::Rom, &sound_data);
         // DK Jr has no tune ROM (board.tune_rom stays zeroed)
 
         let tile_data = DKONGJR_TILE_ROM.load(rom_set)?;
-        self.board.tile_rom.copy_from_slice(&tile_data);
+        board.tile_rom.copy_from_slice(&tile_data);
 
         let sprite_data = DKONGJR_SPRITE_ROM.load(rom_set)?;
-        self.board.sprite_rom.copy_from_slice(&sprite_data);
+        board.sprite_rom.copy_from_slice(&sprite_data);
 
         let prom_data = DKONGJR_PALETTE_PROMS.load(rom_set)?;
-        self.board.palette_prom.copy_from_slice(&prom_data[..0x200]);
-        self.board
-            .color_prom
-            .copy_from_slice(&prom_data[0x200..0x300]);
+        board.palette_prom.copy_from_slice(&prom_data[..0x200]);
+        board.color_prom.copy_from_slice(&prom_data[0x200..0x300]);
 
-        self.board.build_palette();
-        self.board.decode_gfx_roms();
+        board.build_palette();
+        board.decode_gfx_roms();
         Ok(())
     }
-}
 
-// ---------------------------------------------------------------------------
-// Bus implementation (DK Jr-specific memory map)
-// ---------------------------------------------------------------------------
-
-/// The Donkey Kong Jr bus: the shared board behind DK Jr's address decoding.
-/// A newtype for the same reason as [`crate::donkey_kong`]'s — the decode is
-/// game-specific, the state behind it is all board.
-struct DkongJrBus<'a>(&'a mut Tkg04Board, &'a mut DkongJrDiscreteSound);
-
-impl Tkg04Bus for DkongJrBus<'_> {
-    type Sound = DkongJrDiscreteSound;
-
-    #[inline]
-    fn board(&mut self) -> &mut Tkg04Board {
-        self.0
+    /// IN2: DK Jr does not have the MCU line connected (bit 6 always 0).
+    fn read_in2(board: &Tkg04Board) -> u8 {
+        board.in2 & !0x40
     }
 
-    #[inline]
-    fn parts(&mut self) -> (&mut Tkg04Board, &mut DkongJrDiscreteSound) {
-        (self.0, self.1)
-    }
-}
-
-impl Bus for DkongJrBus<'_> {
-    type Address = u16;
-    type Data = u8;
-
-    fn read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        match master {
-            // Main CPU (Z80)
-            BusMaster::Cpu(0) => {
-                let data = match self.0.main_map.page(addr).region_id {
-                    MainRegion::ROM
-                    | MainRegion::RAM
-                    | MainRegion::SPRITE_RAM
-                    | MainRegion::VIDEO_RAM => self.0.main_map.read_backing(addr),
-                    MainRegion::IO_DMA if addr <= 0x7808 => self.0.dma.read(addr - 0x7800),
-                    MainRegion::IO_PORTS => match addr {
-                        0x7C00 => self.0.in0,
-                        0x7C80 => self.0.in1,
-                        0x7D00 => {
-                            // IN2: DK Jr does not have the MCU line connected (bit 6 always 0)
-                            self.0.in2 & !0x40
-                        }
-                        0x7D80 => self.0.dsw0,
-                        _ => 0x00,
-                    },
-                    _ => 0x00,
-                };
-                self.0.main_map.watch_read(0, master, addr, data);
-                self.0.trace_main_read(addr, data);
-                data
-            }
-
-            // Sound CPU (I8035) - program memory
-            BusMaster::Cpu(1) => self.0.sound_map.read_backing(addr & 0x0FFF),
-
-            _ => 0x00,
-        }
-    }
-
-    fn write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        match master {
-            BusMaster::Cpu(0) => {
-                // Check the watchpoint before the side effect so the hit
-                // records pre-write state (WatchpointPhase::Before).
-                self.0.main_map.watch_write(0, master, addr, data);
-                self.0.trace_main_write(addr, data);
-                match self.0.main_map.page(addr).region_id {
-                    MainRegion::RAM | MainRegion::SPRITE_RAM | MainRegion::VIDEO_RAM => {
-                        self.0.main_map.write_backing(addr, data);
-                    }
-                    MainRegion::IO_DMA if addr <= 0x7808 => {
-                        self.0.dma.write(addr - 0x7800, data);
-                    }
-                    MainRegion::IO_PORTS => match addr {
-                        // Sound latch (ls174.3d)
-                        0x7C00 => self.0.sound_latch = data,
-
-                        // ls259.4h latch (0x7C80-0x7C87): sound/gfx control
-                        0x7C80..=0x7C87 => {
-                            let bit = (addr & 0x07) as u8;
-                            self.0.sound_control_latch_4h.write(bit, data & 1 != 0);
-                            // Bit 0 of ls259.4h is also the gfx bank select
-                            if bit == 0 {
-                                self.0.gfx_bank = data & 1;
-                            }
-                        }
-
-                        // 74LS259 sound control latch (dev_6h): addr bits 0-2 select bit
-                        0x7D00..=0x7D07 => {
-                            let bit = (addr & 0x07) as u8;
-                            let value = data & 1 != 0;
-                            self.0.write_sound_control_bit(bit, value);
-                            // Bits 0-2 trigger walking, jump and climbing; bit 7
-                            // picks which pair of counter taps the walking voice
-                            // uses, so the same trigger makes two pitches. Bits
-                            // 3-6 reach the sound CPU rather than this circuit.
-                            self.1.write_sound_bit(bit, value);
-                        }
-
-                        // ls259.5h latch (0x7D80-0x7D87)
-                        // 0x7D80 also triggers sound CPU IRQ
-                        0x7D80 => {
-                            self.0.sound_irq_pending = data != 0;
-                            self.1.write_latch_5h_bit(0, data & 1 != 0);
-                        }
-
-                        // Bit 1 is the falling voice's enable. Unlike the other
-                        // three effects it is a level rather than a trigger:
-                        // there is no one-shot on its part of the drawing, and
-                        // the game holds it for the length of the fall.
-                        0x7D81 => self.1.write_latch_5h_bit(1, data & 1 != 0),
-
-                        0x7D82 => self.0.flip_screen = (data & 1) != 0,
-                        0x7D83 => self.0.sprite_bank = (data & 1) != 0,
-                        0x7D84 => {
-                            self.0.nmi_mask = (data & 1) != 0;
-                            if !self.0.nmi_mask {
-                                self.0.vblank_nmi_pending = false;
-                            }
-                        }
-                        0x7D85 => self.0.trigger_sprite_dma(),
-                        0x7D86 => {
-                            if data & 1 != 0 {
-                                self.0.palette_bank |= 0x01;
-                            } else {
-                                self.0.palette_bank &= !0x01;
-                            }
-                        }
-                        0x7D87 => {
-                            if data & 1 != 0 {
-                                self.0.palette_bank |= 0x02;
-                            } else {
-                                self.0.palette_bank &= !0x02;
-                            }
-                        }
-
-                        _ => {}
-                    },
-                    _ => {} // ROM or unmapped: ignored
+    fn write_port(board: &mut Tkg04Board, sound: &mut DkongJrDiscreteSound, addr: u16, data: u8) {
+        let value = data & 1 != 0;
+        match addr {
+            // ls259.4h latch (0x7C80-0x7C87): sound/gfx control
+            0x7C80..=0x7C87 => {
+                let bit = (addr & 0x07) as u8;
+                board.sound_control_latch_4h.write(bit, value);
+                // Bit 0 of ls259.4h is also the gfx bank select
+                if bit == 0 {
+                    board.gfx_bank = data & 1;
                 }
             }
 
-            // Sound CPU writes to program memory are ignored
-            BusMaster::Cpu(1) => {}
+            // 74LS259 sound control latch (dev_6h). Bits 0-2 trigger walking,
+            // jump and climbing; bit 7 picks which pair of counter taps the
+            // walking voice uses, so the same trigger makes two pitches. Bits
+            // 3-6 reach the sound CPU rather than this circuit.
+            0x7D00..=0x7D07 => sound.write_sound_bit((addr & 0x07) as u8, value),
+
+            // ls259.5h latch (0x7D80-0x7D87). 0x7D80 is also the sound CPU
+            // IRQ trigger, which the shared decode has taken.
+            0x7D80 => sound.write_latch_5h_bit(0, value),
+
+            // Bit 1 is the falling voice's enable. Unlike the other three
+            // effects it is a level rather than a trigger: there is no one-shot
+            // on its part of the drawing, and the game holds it for the length
+            // of the fall.
+            0x7D81 => sound.write_latch_5h_bit(1, value),
 
             _ => {}
         }
     }
 
-    fn io_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        match master {
-            // Main CPU: no I/O port reads used
-            BusMaster::Cpu(0) => 0xFF,
-
-            // Sound CPU I/O
-            BusMaster::Cpu(1) => match addr {
-                // MOVX/INS A,BUS: read sound latch directly (ls174.3d, 5 bits)
-                // DK Jr has no tune ROM — MOVX always reads the sound latch.
-                // ls174.3d maskout=0xe0 → only bits 0-4 are valid.
-                0x00..=0x100 => self.0.sound_latch & 0x1F,
-
-                // IN A,P1: read P1 latch
-                0x101 => self.0.sound_p1,
-
-                // IN A,P2: virtual port (m_dev_vp2) with XOR 0x70
-                // Bit 6: from ls259.4h bit 1
-                // Bit 5: from dev_6h (sound_control_latch) bit 3
-                // Bit 4: from dev_6h bit 6
-                // Then XOR with 0x70 (invert bits 4,5,6)
-                0x102 => {
-                    let mut val = self.0.sound_p2;
-                    // Bit 6: from ls259.4h bit 1
-                    val = (val & !0x40)
-                        | if self.0.sound_control_latch_4h.bit(1) {
-                            0x40
-                        } else {
-                            0x00
-                        };
-                    // Bit 5: from sound_control_latch (dev_6h) bit 3
-                    val = (val & !0x20)
-                        | if self.0.sound_control_latch.bit(3) {
-                            0x20
-                        } else {
-                            0x00
-                        };
-                    // Bit 4: from sound_control_latch (dev_6h) bit 6
-                    val = (val & !0x10)
-                        | if self.0.sound_control_latch.bit(6) {
-                            0x10
-                        } else {
-                            0x00
-                        };
-                    val ^ 0x70 // XOR with 0x70 (invert bits 4,5,6)
-                }
-
-                // T0: inverted bit 5 of sound control latch (same as DK)
-                0x110 => u8::from(!self.0.sound_control_latch.bit(5)),
-
-                // T1: inverted bit 4 of sound control latch (same as DK)
-                0x111 => u8::from(!self.0.sound_control_latch.bit(4)),
-
-                _ => 0xFF,
-            },
-
-            _ => 0xFF,
-        }
+    /// MOVX/`INS A,BUS`: DK Jr has no tune ROM, so it always reads the sound
+    /// latch (ls174.3d, maskout 0xe0: only bits 0-4 are valid).
+    fn sound_bus_read(board: &Tkg04Board, _addr: u16) -> u8 {
+        board.sound_latch & 0x1F
     }
 
-    fn io_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        match master {
-            BusMaster::Cpu(0) => {}
-
-            BusMaster::Cpu(1) => match addr {
-                // OUTL P1,A: DAC output
-                0x101 => self.0.dac.write(data),
-
-                // OUTL P2,A: control port (tracked by I8035 internally)
-                0x102 => {}
-
-                _ => {}
-            },
-
-            _ => {}
-        }
-    }
-
-    fn is_halted_for(&self, _master: BusMaster) -> bool {
-        false
-    }
-
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        self.0.check_interrupts(target)
+    /// The virtual P2 port (m_dev_vp2): bit 6 from ls259.4h bit 1, bit 5 from
+    /// dev_6h bit 3, bit 4 from dev_6h bit 6, then XOR 0x70 (inverting bits
+    /// 4, 5 and 6).
+    fn sound_p2_read(board: &Tkg04Board) -> u8 {
+        let mut val = board.sound_p2;
+        val = (val & !0x40)
+            | if board.sound_control_latch_4h.bit(1) {
+                0x40
+            } else {
+                0x00
+            };
+        val = (val & !0x20)
+            | if board.sound_control_latch.bit(3) {
+                0x20
+            } else {
+                0x00
+            };
+        val = (val & !0x10)
+            | if board.sound_control_latch.bit(6) {
+                0x10
+            } else {
+                0x00
+            };
+        val ^ 0x70
     }
 }
+
+/// Donkey Kong Junior (Nintendo, 1982) on the shared TKG-04 machine.
+pub type DkongJrSystem = Tkg04System<DonkeyKongJr>;
 
 // ---------------------------------------------------------------------------
 // Machine traits (MachineCore + capabilities)
@@ -509,67 +282,6 @@ impl Bus for DkongJrBus<'_> {
 crate::impl_board_renderable!(DkongJrSystem, board, tkg04::TIMING, orientation);
 crate::impl_board_audio!(DkongJrSystem, sound);
 crate::impl_board_debug!(DkongJrSystem, board, tkg04::TIMING);
-
-impl InputConfigurable for DkongJrSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        // Identical input layout to Donkey Kong.
-        crate::donkey_kong::DKONG_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
-        let InputEvent::Button { id, pressed } = event else {
-            return;
-        };
-        match id.0 as u8 {
-            INPUT_P1_RIGHT => set_bit_active_high(&mut self.board.in0, 0, pressed),
-            INPUT_P1_LEFT => set_bit_active_high(&mut self.board.in0, 1, pressed),
-            INPUT_P1_UP => set_bit_active_high(&mut self.board.in0, 2, pressed),
-            INPUT_P1_DOWN => set_bit_active_high(&mut self.board.in0, 3, pressed),
-            INPUT_P1_JUMP => set_bit_active_high(&mut self.board.in0, 4, pressed),
-
-            INPUT_P2_RIGHT => set_bit_active_high(&mut self.board.in1, 0, pressed),
-            INPUT_P2_LEFT => set_bit_active_high(&mut self.board.in1, 1, pressed),
-            INPUT_P2_UP => set_bit_active_high(&mut self.board.in1, 2, pressed),
-            INPUT_P2_DOWN => set_bit_active_high(&mut self.board.in1, 3, pressed),
-            INPUT_P2_JUMP => set_bit_active_high(&mut self.board.in1, 4, pressed),
-
-            INPUT_P1_START => set_bit_active_high(&mut self.board.in2, 2, pressed),
-            INPUT_P2_START => set_bit_active_high(&mut self.board.in2, 3, pressed),
-            INPUT_COIN => set_bit_active_high(&mut self.board.in2, 7, pressed),
-
-            _ => {}
-        }
-    }
-}
-
-impl MachineCore for DkongJrSystem {
-    crate::machine_core_metadata!("donkeykongjunior", tkg04::TIMING, tkg04::clock_tree);
-
-    fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
-        self.board.gfx_sheets()
-    }
-
-    fn run_frame(&mut self) {
-        let (mut cpus, mut bus) = self.split();
-        tkg04::run_frame(&mut cpus, &mut bus);
-    }
-
-    fn reset(&mut self) {
-        self.board.reset();
-        self.sound.reset();
-        self.board.dsw0 = 0x80; // upright cabinet, 3 lives, 10000 bonus, 1 coin/1 play
-        let (cpus, mut bus) = self.split();
-        cpus.main.reset(&mut bus, BusMaster::Cpu(0));
-        cpus.sound.reset(&mut bus, BusMaster::Cpu(1));
-    }
-}
-
-impl SaveState for DkongJrSystem {
-    crate::machine_save_state!();
-}
-
-impl phosphor_core::core::machine::Nvram for DkongJrSystem {}
-impl phosphor_core::core::machine::Profilable for DkongJrSystem {}
 /// DIP switch metadata for Donkey Kong Jr's DSW0 byte (read at 0x7D80). Same
 /// layout as Donkey Kong except the Bonus Life thresholds; the option defaults
 /// OR to the historical 0x80 (3 lives, 10000 bonus, 1C/1C, upright).

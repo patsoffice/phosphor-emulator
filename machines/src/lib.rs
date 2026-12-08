@@ -850,6 +850,7 @@ pub mod tempest;
 pub mod timepilot;
 pub mod timepilot_sound;
 pub mod tkg04;
+pub(crate) mod tkg04_machine;
 pub mod toobin;
 pub mod williams;
 pub(crate) mod williams_machine;

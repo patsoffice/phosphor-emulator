@@ -1,21 +1,15 @@
-use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::machine::{
-    ActionRole, DipApplyTiming, DipChoice, DipOption, DipSwitchBank, Direction, InputConfigurable,
-    InputControl, InputEvent, InputId, InputKind, MachineCore, SaveState,
+    ActionRole, DipApplyTiming, DipChoice, DipOption, DipSwitchBank, Direction, InputControl,
+    InputId, InputKind,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
-use phosphor_core::cpu::i8035::I8035;
-use phosphor_core::cpu::z80::Z80;
-use phosphor_macros::{BusDebug, Saveable};
 
 use phosphor_core::gfx::decode::GfxLayout;
 
 use crate::donkeykong_sound::DkongDiscreteSound;
 use crate::gfx_registry::GfxRegion;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::set_bit_active_high;
-use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board, Tkg04Bus, Tkg04Cpus};
+use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board};
+use crate::tkg04_machine::{Tkg04Game, Tkg04System};
 
 // ---------------------------------------------------------------------------
 // Donkey Kong ROM definitions (TKG-04 / "dkong" MAME set)
@@ -380,338 +374,104 @@ pub const DKONG_CONTROLS: &[InputControl] = &[
 // Donkey Kong game wrapper
 // ---------------------------------------------------------------------------
 
-/// Donkey Kong (Nintendo, 1981) on the shared DK hardware platform.
-#[derive(Saveable, BusDebug)]
-pub struct DkongSystem {
-    /// The CPUs are held beside the bus, not inside it, so their cycles
-    /// dispatch to a concrete bus view.
-    #[debug_cpu("Z80 Main")]
-    pub cpu: Z80,
-    #[debug_cpu("I8035 Sound")]
-    pub sound_cpu: I8035,
+/// The Donkey Kong game on the shared TKG-04 machine.
+pub struct DonkeyKong;
 
-    #[debug_bus]
-    pub board: Tkg04Board,
+impl Tkg04Game for DonkeyKong {
+    type Sound = DkongDiscreteSound;
+    const MACHINE_ID: &'static str = "donkeykong";
+    const CONTROLS: &'static [InputControl] = DKONG_CONTROLS;
 
-    /// The discrete effect circuit. It lives here rather than on the board
-    /// because it is this game's, not the TKG-04's: Donkey Kong Jr. runs
-    /// entirely different parts behind the same latch and the same DAC.
-    #[debug_device("Discrete")]
-    pub sound: DkongDiscreteSound,
-}
-
-impl Default for DkongSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DkongSystem {
-    pub fn new() -> Self {
-        Self {
-            cpu: Z80::new(),
-            sound_cpu: I8035::new(),
-            board: Tkg04Board::new(0x800), // 4KB tile ROM → plane 1 at 0x800
-            sound: DkongDiscreteSound::new(),
-        }
+    fn new_board() -> Tkg04Board {
+        Tkg04Board::new(0x800) // 4KB tile ROM → plane 1 at 0x800
     }
 
-    /// Load all ROM sets.
-    /// Borrow the CPUs and the bus they drive as two disjoint pieces.
-    #[inline]
-    fn split(&mut self) -> (Tkg04Cpus<'_>, DkongBus<'_>) {
-        (
-            Tkg04Cpus {
-                main: &mut self.cpu,
-                sound: &mut self.sound_cpu,
-            },
-            DkongBus(&mut self.board, &mut self.sound),
-        )
+    fn new_sound() -> DkongDiscreteSound {
+        DkongDiscreteSound::new()
     }
 
-    /// One CPU cycle. Returns a bitmask of CPUs at an instruction boundary
-    /// (for the debugger, which steps instructions rather than cycles).
-    pub fn step_cycle(&mut self) -> u32 {
-        let (mut cpus, mut bus) = self.split();
-        tkg04::tick(&mut cpus, &mut bus);
-        Tkg04Cpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        self.split().1.read(master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.split().1.write(master, addr, data);
-    }
-
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
+    fn load_rom_set(board: &mut Tkg04Board, rom_set: &RomSet) -> Result<(), RomLoadError> {
         let rom_data = DKONG_PROGRAM_ROM.load(rom_set)?;
-        self.board
-            .main_map
-            .load_region_at(MainRegion::Rom, 0, &rom_data);
+        board.main_map.load_region_at(MainRegion::Rom, 0, &rom_data);
 
         let sound_data = DKONG_SOUND_ROM.load(rom_set)?;
-        self.board
+        board
             .sound_map
             .load_region_at(SoundRegion::Rom, 0, &sound_data);
-        self.board
+        board
             .sound_map
             .load_region_at(SoundRegion::Rom, 0x0800, &sound_data); // mirror
 
         let tune_data = DKONG_TUNE_ROM.load(rom_set)?;
-        self.board.tune_rom.copy_from_slice(&tune_data);
+        board.tune_rom.copy_from_slice(&tune_data);
 
         let tile_data = DKONG_TILE_ROM.load(rom_set)?;
-        self.board.tile_rom[..0x1000].copy_from_slice(&tile_data);
+        board.tile_rom[..0x1000].copy_from_slice(&tile_data);
 
         let sprite_data = DKONG_SPRITE_ROM.load(rom_set)?;
-        self.board.sprite_rom.copy_from_slice(&sprite_data);
+        board.sprite_rom.copy_from_slice(&sprite_data);
 
         let prom_data = DKONG_PALETTE_PROMS.load(rom_set)?;
-        self.board.palette_prom.copy_from_slice(&prom_data[..0x200]);
-        self.board
-            .color_prom
-            .copy_from_slice(&prom_data[0x200..0x300]);
+        board.palette_prom.copy_from_slice(&prom_data[..0x200]);
+        board.color_prom.copy_from_slice(&prom_data[0x200..0x300]);
 
-        self.board.build_palette();
-        self.board.decode_gfx_roms();
+        board.build_palette();
+        board.decode_gfx_roms();
         Ok(())
     }
-}
 
-// ---------------------------------------------------------------------------
-// Bus implementation (DK-specific memory map)
-// ---------------------------------------------------------------------------
-
-/// The Donkey Kong bus: the shared board behind DK's address decoding.
-///
-/// Nothing but the board is on this bus — the wrapper is a newtype so the
-/// game-specific decode has somewhere to live without the machine (which owns
-/// the CPUs) implementing `Bus` itself.
-struct DkongBus<'a>(&'a mut Tkg04Board, &'a mut DkongDiscreteSound);
-
-impl Tkg04Bus for DkongBus<'_> {
-    type Sound = DkongDiscreteSound;
-
-    #[inline]
-    fn board(&mut self) -> &mut Tkg04Board {
-        self.0
+    /// IN2: active-high inputs, with the sound CPU's status at bit 6.
+    fn read_in2(board: &Tkg04Board) -> u8 {
+        let sound_status = if board.sound_p2 & 0x10 != 0 {
+            0x00
+        } else {
+            0x40
+        };
+        (board.in2 & !0x40) | sound_status
     }
 
-    #[inline]
-    fn parts(&mut self) -> (&mut Tkg04Board, &mut DkongDiscreteSound) {
-        (self.0, self.1)
+    fn write_port(_board: &mut Tkg04Board, sound: &mut DkongDiscreteSound, addr: u16, data: u8) {
+        // 74LS259 sound control latch: bits 0-2 are walk, jump and stomp. The
+        // rest of the latch reaches the sound CPU rather than this circuit.
+        if let 0x7D00..=0x7D02 = addr {
+            sound.write_sound_bit((addr & 0x07) as u8, data & 1 != 0);
+        }
     }
-}
 
-impl Bus for DkongBus<'_> {
-    type Address = u16;
-    type Data = u8;
-
-    fn read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        match master {
-            // Main CPU (Z80)
-            BusMaster::Cpu(0) => {
-                let data = match self.0.main_map.page(addr).region_id {
-                    MainRegion::ROM
-                    | MainRegion::RAM
-                    | MainRegion::SPRITE_RAM
-                    | MainRegion::VIDEO_RAM => self.0.main_map.read_backing(addr),
-                    MainRegion::IO_DMA if addr <= 0x7808 => self.0.dma.read(addr - 0x7800),
-                    MainRegion::IO_PORTS => match addr {
-                        0x7C00 => self.0.in0,
-                        0x7C80 => self.0.in1,
-                        0x7D00 => {
-                            // IN2: active-high inputs + sound status at bit 6
-                            let sound_status = if self.0.sound_p2 & 0x10 != 0 {
-                                0x00
-                            } else {
-                                0x40
-                            };
-                            (self.0.in2 & !0x40) | sound_status
-                        }
-                        0x7D80 => self.0.dsw0,
-                        _ => 0x00,
-                    },
-                    _ => 0x00,
-                };
-                self.0.main_map.watch_read(0, master, addr, data);
-                self.0.trace_main_read(addr, data);
-                data
+    /// MOVX and `INS A,BUS`: the tune ROM, banked from P2 bits 2-0, or the
+    /// command latch when P2 bit 6 selects it.
+    fn sound_bus_read(board: &Tkg04Board, addr: u16) -> u8 {
+        if board.sound_p2 & 0x40 != 0 {
+            // Command mode: read sound latch (lower 4 bits, inverted by ls175.3d)
+            (board.sound_latch & 0x0F) ^ 0x0F
+        } else {
+            // Tune ROM mode: bank select from P2 bits 2-0
+            let bank = (board.sound_p2 & 0x07) as usize;
+            let offset = (addr & 0xFF) as usize;
+            let rom_addr = bank * 256 + offset;
+            if rom_addr < board.tune_rom.len() {
+                board.tune_rom[rom_addr]
+            } else {
+                0xFF
             }
-
-            // Sound CPU (I8035) - program memory
-            BusMaster::Cpu(1) => self.0.sound_map.read_backing(addr & 0x0FFF),
-
-            _ => 0x00,
         }
     }
 
-    fn write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        match master {
-            BusMaster::Cpu(0) => {
-                // Check the watchpoint before the side effect so the hit
-                // records pre-write state (WatchpointPhase::Before).
-                self.0.main_map.watch_write(0, master, addr, data);
-                self.0.trace_main_write(addr, data);
-                match self.0.main_map.page(addr).region_id {
-                    MainRegion::RAM | MainRegion::SPRITE_RAM | MainRegion::VIDEO_RAM => {
-                        self.0.main_map.write_backing(addr, data);
-                    }
-                    MainRegion::IO_DMA if addr <= 0x7808 => {
-                        self.0.dma.write(addr - 0x7800, data);
-                    }
-                    MainRegion::IO_PORTS => match addr {
-                        // Sound latch (ls175.3d)
-                        0x7C00 => self.0.sound_latch = data,
-
-                        // 74LS259 sound control latch: addr bits 0-2 select bit
-                        0x7D00..=0x7D07 => {
-                            let bit = (addr & 0x07) as u8;
-                            let value = data & 1 != 0;
-                            self.0.write_sound_control_bit(bit, value);
-                            // Bits 0-2 are walk, jump and stomp. The rest of the
-                            // latch reaches the sound CPU rather than this
-                            // circuit.
-                            if bit < 3 {
-                                self.1.write_sound_bit(bit, value);
-                            }
-                        }
-
-                        // Sound CPU IRQ trigger
-                        0x7D80 => {
-                            self.0.sound_irq_pending = data != 0;
-                        }
-
-                        // Flip screen
-                        0x7D82 => self.0.flip_screen = (data & 1) != 0,
-
-                        // Sprite bank select
-                        0x7D83 => self.0.sprite_bank = (data & 1) != 0,
-
-                        // NMI mask
-                        0x7D84 => {
-                            self.0.nmi_mask = (data & 1) != 0;
-                            if !self.0.nmi_mask {
-                                self.0.vblank_nmi_pending = false;
-                            }
-                        }
-
-                        // DMA DRQ: trigger sprite DMA transfer from i8257 channel 0
-                        0x7D85 => self.0.trigger_sprite_dma(),
-
-                        // Palette bank (2-bit, one bit per address)
-                        0x7D86 => {
-                            if data & 1 != 0 {
-                                self.0.palette_bank |= 0x01;
-                            } else {
-                                self.0.palette_bank &= !0x01;
-                            }
-                        }
-                        0x7D87 => {
-                            if data & 1 != 0 {
-                                self.0.palette_bank |= 0x02;
-                            } else {
-                                self.0.palette_bank &= !0x02;
-                            }
-                        }
-
-                        _ => {}
-                    },
-                    _ => {} // ROM or unmapped: ignored
-                }
-            }
-
-            // Sound CPU writes to program memory are ignored
-            BusMaster::Cpu(1) => {}
-
-            _ => {}
-        }
-    }
-
-    fn io_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        match master {
-            // Main CPU: no I/O port reads used on DK
-            BusMaster::Cpu(0) => 0xFF,
-
-            // Sound CPU I/O
-            BusMaster::Cpu(1) => match addr {
-                // MOVX and INS A,BUS: dkong_tune_r logic
-                0x00..=0x100 => {
-                    if self.0.sound_p2 & 0x40 != 0 {
-                        // Command mode: read sound latch (lower 4 bits, inverted by ls175.3d)
-                        (self.0.sound_latch & 0x0F) ^ 0x0F
-                    } else {
-                        // Tune ROM mode: bank select from P2 bits 2-0
-                        let bank = (self.0.sound_p2 & 0x07) as usize;
-                        let offset = (addr & 0xFF) as usize;
-                        let rom_addr = bank * 256 + offset;
-                        if rom_addr < self.0.tune_rom.len() {
-                            self.0.tune_rom[rom_addr]
-                        } else {
-                            0xFF
-                        }
-                    }
-                }
-
-                // IN A,P1: read P1 latch
-                0x101 => self.0.sound_p1,
-
-                // IN A,P2: virtual port with bit 5 from sound control latch bit 3 (XOR'd)
-                0x102 => {
-                    let mut val = self.0.sound_p2;
-                    val = (val & !0x20)
-                        | if self.0.sound_control_latch.bit(3) {
-                            0x20
-                        } else {
-                            0x00
-                        };
-                    val ^ 0x20
-                }
-
-                // T0: inverted bit 5 of sound control latch
-                0x110 => u8::from(!self.0.sound_control_latch.bit(5)),
-
-                // T1: inverted bit 4 of sound control latch
-                0x111 => u8::from(!self.0.sound_control_latch.bit(4)),
-
-                _ => 0xFF,
-            },
-
-            _ => 0xFF,
-        }
-    }
-
-    fn io_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        match master {
-            BusMaster::Cpu(0) => {}
-
-            BusMaster::Cpu(1) => match addr {
-                // OUTL P1,A: DAC output
-                0x101 => self.0.dac.write(data),
-
-                // OUTL P2,A: control port (tracked by I8035 internally)
-                0x102 => {}
-
-                _ => {}
-            },
-
-            _ => {}
-        }
-    }
-
-    fn is_halted_for(&self, _master: BusMaster) -> bool {
-        false
-    }
-
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        self.0.check_interrupts(target)
+    /// The virtual P2 port, with bit 5 from sound control latch bit 3 (XOR'd).
+    fn sound_p2_read(board: &Tkg04Board) -> u8 {
+        let mut val = board.sound_p2;
+        val = (val & !0x20)
+            | if board.sound_control_latch.bit(3) {
+                0x20
+            } else {
+                0x00
+            };
+        val ^ 0x20
     }
 }
+
+/// Donkey Kong (Nintendo, 1981) on the shared TKG-04 machine.
+pub type DkongSystem = Tkg04System<DonkeyKong>;
 
 // ---------------------------------------------------------------------------
 // Machine traits (MachineCore + capabilities)
@@ -722,66 +482,6 @@ impl Bus for DkongBus<'_> {
 crate::impl_board_renderable!(DkongSystem, board, tkg04::TIMING, orientation);
 crate::impl_board_audio!(DkongSystem, sound);
 crate::impl_board_debug!(DkongSystem, board, tkg04::TIMING);
-
-impl InputConfigurable for DkongSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        DKONG_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
-        let InputEvent::Button { id, pressed } = event else {
-            return;
-        };
-        match id.0 as u8 {
-            INPUT_P1_RIGHT => set_bit_active_high(&mut self.board.in0, 0, pressed),
-            INPUT_P1_LEFT => set_bit_active_high(&mut self.board.in0, 1, pressed),
-            INPUT_P1_UP => set_bit_active_high(&mut self.board.in0, 2, pressed),
-            INPUT_P1_DOWN => set_bit_active_high(&mut self.board.in0, 3, pressed),
-            INPUT_P1_JUMP => set_bit_active_high(&mut self.board.in0, 4, pressed),
-
-            INPUT_P2_RIGHT => set_bit_active_high(&mut self.board.in1, 0, pressed),
-            INPUT_P2_LEFT => set_bit_active_high(&mut self.board.in1, 1, pressed),
-            INPUT_P2_UP => set_bit_active_high(&mut self.board.in1, 2, pressed),
-            INPUT_P2_DOWN => set_bit_active_high(&mut self.board.in1, 3, pressed),
-            INPUT_P2_JUMP => set_bit_active_high(&mut self.board.in1, 4, pressed),
-
-            INPUT_P1_START => set_bit_active_high(&mut self.board.in2, 2, pressed),
-            INPUT_P2_START => set_bit_active_high(&mut self.board.in2, 3, pressed),
-            INPUT_COIN => set_bit_active_high(&mut self.board.in2, 7, pressed),
-
-            _ => {}
-        }
-    }
-}
-
-impl MachineCore for DkongSystem {
-    crate::machine_core_metadata!("donkeykong", tkg04::TIMING, tkg04::clock_tree);
-
-    fn run_frame(&mut self) {
-        let (mut cpus, mut bus) = self.split();
-        tkg04::run_frame(&mut cpus, &mut bus);
-    }
-
-    fn reset(&mut self) {
-        self.board.reset();
-        self.sound.reset();
-        self.board.dsw0 = 0x80; // upright cabinet, 3 lives, 7000 bonus, 1 coin/1 play
-        let (cpus, mut bus) = self.split();
-        cpus.main.reset(&mut bus, BusMaster::Cpu(0));
-        cpus.sound.reset(&mut bus, BusMaster::Cpu(1));
-    }
-
-    fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
-        self.board.gfx_sheets()
-    }
-}
-
-impl SaveState for DkongSystem {
-    crate::machine_save_state!();
-}
-
-impl phosphor_core::core::machine::Nvram for DkongSystem {}
-impl phosphor_core::core::machine::Profilable for DkongSystem {}
 /// DIP switch metadata for Donkey Kong's DSW0 byte (read at 0x7D80). Choice
 /// bits and labels follow MAME's `dkong` layout; the option defaults OR to the
 /// historical 0x80 the board powers on with (3 lives, 7000 bonus, 1C/1C,
@@ -918,7 +618,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phosphor_core::core::machine::DipSwitches;
+    use phosphor_core::core::machine::{DipSwitches, SaveState};
     use phosphor_core::cpu::CpuStateTrait;
 
     #[test]
