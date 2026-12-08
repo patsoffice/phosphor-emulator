@@ -1,7 +1,8 @@
 //! Q*Bert's Qubes (1983, Mylstar) on the Gottlieb board.
 //!
-//! Thin wrapper around `GottliebBoard` with the game's ROM loading and input
-//! wiring. The `Bus` implementation lives on the shared board (see `qbert.rs`):
+//! The game's ROMs and its control and DIP tables, on the machine it shares
+//! with Q*Bert (`gottlieb_machine`). The `Bus` implementation lives on the
+//! shared board (see `qbert.rs`):
 //! Qubes decodes the same map, with four program ROMs from $8000 instead of
 //! three from $A000 and 64 KB of sprite ROMs instead of 32 KB.
 //!
@@ -14,22 +15,19 @@
 //! machine, `qbertqub` ports and `init_qbertqub`, and the game code itself,
 //! which toggles the bank bit around sprite work and never writes $5804.
 
-use std::time::Instant;
-
 use phosphor_core::core::machine::{
-    DipApplyTiming, DipChoice, DipOption, DipSwitchBank, Direction, InputConfigurable,
-    InputControl, InputEvent, InputId, InputKind, MachineCore, Nvram, Profilable, ProfileSpan,
-    SaveState,
+    DipApplyTiming, DipChoice, DipOption, DipSwitchBank, Direction, InputControl, InputId,
+    InputKind,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
 use phosphor_core::gfx::GfxLayout;
-use phosphor_macros::Saveable;
 
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::gottlieb::{self, GottliebBoard};
-use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::set_bit_active_high;
+use crate::gottlieb;
+use crate::gottlieb_machine::{
+    Gottlieb, GottliebGame, GottliebRoms, INPUT_COIN1, INPUT_COIN2, INPUT_DOWN, INPUT_LEFT,
+    INPUT_RIGHT, INPUT_SERVICE, INPUT_START1, INPUT_START2, INPUT_UP,
+};
+use crate::rom_loader::{RomEntry, RomRegion};
 
 // ---------------------------------------------------------------------------
 // ROM definitions (from MAME gottlieb.cpp: qbertqub set)
@@ -145,18 +143,7 @@ static QBERTSQUBES_VOTRAX_ROM: RomRegion = RomRegion {
 // Input definitions
 // ---------------------------------------------------------------------------
 
-// IN1: start/coin (active-high except service)
-const INPUT_START1: u8 = 0;
-const INPUT_START2: u8 = 1;
-const INPUT_COIN1: u8 = 2;
-const INPUT_COIN2: u8 = 3;
-const INPUT_SERVICE: u8 = 4;
-
-// IN4: joystick (active-high)
-const INPUT_RIGHT: u8 = 10;
-const INPUT_LEFT: u8 = 11;
-const INPUT_UP: u8 = 12;
-const INPUT_DOWN: u8 = 13;
+// The control ids are Q*Bert's and live in `gottlieb_machine`.
 
 /// Typed logical controls. `InputId`s reuse the `INPUT_*` numbering; default
 /// bindings mirror the legacy name-matched defaults.
@@ -247,87 +234,31 @@ const QBERTSQUBES_CONTROLS: &[InputControl] = &[
 // QbertQubesSystem
 // ---------------------------------------------------------------------------
 
-/// Q*Bert's Qubes (1983, Mylstar) on the Gottlieb board.
-///
-/// Wraps `GottliebBoard` with the game's ROM loading and input wiring. The
-/// I8088 memory map is the shared `Bus for GottliebBoard` in `qbert.rs`.
-#[derive(Saveable, phosphor_macros::BusDebug)]
-pub struct QbertQubesSystem {
-    /// The 8088 is held beside the board, which is its bus.
-    #[debug_cpu("I8088 Main")]
-    pub cpu: phosphor_core::cpu::i8088::I8088,
+/// The Qubes game on the shared Gottlieb machine: a 32 KB program from $8000,
+/// 64 KB of sprites banked from the output latch's bit 4, and the coin slots
+/// swapped against Q*Bert (COIN1 on IN1 bit 3).
+pub struct QbertsQubes;
 
-    #[debug_bus]
-    pub board: GottliebBoard,
-}
+impl GottliebGame for QbertsQubes {
+    const MACHINE_ID: &'static str = "qbertsqubes";
+    const CONTROLS: &'static [InputControl] = QBERTSQUBES_CONTROLS;
+    const COIN_BITS: [u8; 2] = [3, 2];
+    const OUTPUT_BIT4_BANKS_SPRITES: bool = true;
 
-impl QbertQubesSystem {
-    pub fn new() -> Self {
-        let mut board = GottliebBoard::new();
-        // IN1 default: service bit 6 is active-LOW (idle high)
-        board.input_ports[0] = 0x40;
-        Self {
-            cpu: phosphor_core::cpu::i8088::I8088::new(),
-            board,
+    fn roms() -> GottliebRoms {
+        GottliebRoms {
+            program: &QBERTSQUBES_PROGRAM_ROM,
+            sound: &QBERTSQUBES_SOUND_ROM,
+            votrax: &QBERTSQUBES_VOTRAX_ROM,
+            tiles: &QBERTSQUBES_TILE_ROM,
+            sprites: &QBERTSQUBES_SPRITE_ROM,
         }
     }
-
-    /// One CPU cycle, returning the instruction-boundary mask the debugger steps
-    /// instructions with: bit 0 the I8088, bit 1 the sound board's 6502.
-    pub fn step_cycle(&mut self) -> u32 {
-        gottlieb::tick(&mut self.cpu, &mut self.board);
-        self.board.instruction_boundaries(&self.cpu)
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u32) -> u8 {
-        Bus::read(&mut self.board, master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u32, data: u8) {
-        Bus::write(&mut self.board, master, addr, data);
-    }
-
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
-        // Program ROM (32KB, loaded at end of 0x6000-0xFFFF region → 0x8000-0xFFFF)
-        let prog_data = QBERTSQUBES_PROGRAM_ROM.load(rom_set)?;
-        self.board.load_program_rom(&prog_data);
-
-        // Sound ROM (8KB, loaded into sound board)
-        let sound_data = QBERTSQUBES_SOUND_ROM.load(rom_set)?;
-        self.board.load_sound_rom(&sound_data);
-
-        // Votrax SC-01A phoneme ROM (optional; speech disabled if missing)
-        if let Ok(votrax_data) = QBERTSQUBES_VOTRAX_ROM.load(rom_set) {
-            self.board.load_votrax_rom(&votrax_data);
-        }
-
-        // GFX ROMs
-        let tile_data = QBERTSQUBES_TILE_ROM.load(rom_set)?;
-        let sprite_data = QBERTSQUBES_SPRITE_ROM.load(rom_set)?;
-        self.board.decode_gfx(&tile_data, &sprite_data);
-
-        // Qubes uses ROM tiles for all codes (init_romtiles)
-        self.board.gfxcharlo = true;
-        self.board.gfxcharhi = true;
-
-        // And its output latch banks the 512 sprites from bit 4.
-        self.board.output_bit4_banks_sprites = true;
-
-        // IN1 default: service bit 6 is active-LOW (idle high)
-        self.board.input_ports[0] = 0x40;
-
-        Ok(())
-    }
 }
 
-impl Default for QbertQubesSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Q*Bert's Qubes (1983, Mylstar) on the Gottlieb board. The I8088 memory map
+/// is the shared `Bus for GottliebBoard` in `qbert.rs`.
+pub type QbertQubesSystem = Gottlieb<QbertsQubes>;
 
 // ---------------------------------------------------------------------------
 // Machine traits (MachineCore + capabilities)
@@ -341,120 +272,6 @@ crate::impl_board_delegation!(
     overlay_stats
 );
 
-impl QbertQubesSystem {
-    /// The live clock domains, under the FPS counter.
-    ///
-    /// Same board as Q*Bert, whose speech clock is a VCO the game steers at
-    /// runtime, so the same live rates are worth watching here.
-    fn overlay_stats_impl(&self) -> Option<String> {
-        Some(self.board.clock_summary())
-    }
-}
-
-impl InputConfigurable for QbertQubesSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        QBERTSQUBES_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
-        let InputEvent::Button { id, pressed } = event else {
-            return;
-        };
-        match id.0 as u8 {
-            // IN1: start/coin (active-high, bits 0-3; service active-low, bit 6).
-            // The coin slots are swapped against Q*Bert: COIN1 is bit 3 here.
-            INPUT_START1 => set_bit_active_high(&mut self.board.input_ports[0], 0, pressed),
-            INPUT_START2 => set_bit_active_high(&mut self.board.input_ports[0], 1, pressed),
-            INPUT_COIN1 => set_bit_active_high(&mut self.board.input_ports[0], 3, pressed),
-            INPUT_COIN2 => set_bit_active_high(&mut self.board.input_ports[0], 2, pressed),
-            // Active-LOW: clear on press, set on release
-            INPUT_SERVICE => crate::set_bit_active_low(&mut self.board.input_ports[0], 6, pressed),
-            // IN4: joystick (active-high, bits 0-3)
-            INPUT_RIGHT => set_bit_active_high(&mut self.board.input_ports[3], 0, pressed),
-            INPUT_LEFT => set_bit_active_high(&mut self.board.input_ports[3], 1, pressed),
-            INPUT_UP => set_bit_active_high(&mut self.board.input_ports[3], 2, pressed),
-            INPUT_DOWN => set_bit_active_high(&mut self.board.input_ports[3], 3, pressed),
-            _ => {}
-        }
-    }
-}
-
-impl MachineCore for QbertQubesSystem {
-    crate::machine_core_metadata!("qbertsqubes", gottlieb::TIMING, gottlieb::clock_tree);
-
-    fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
-        use phosphor_core::core::machine::GfxSheet;
-        vec![
-            GfxSheet {
-                name: "tiles",
-                cache: &self.board.tile_rom_cache,
-                palette: &self.board.palette_rgb,
-            },
-            GfxSheet {
-                name: "sprites",
-                cache: &self.board.sprite_cache,
-                palette: &self.board.palette_rgb,
-            },
-        ]
-    }
-
-    fn run_frame(&mut self) {
-        let t0 = self.board.profiling.then(Instant::now);
-
-        // The board renders on the frame's last cycle inside `tick`, so the
-        // single render site is shared with the debugger's `debug_tick` path.
-        gottlieb::run_frame(&mut self.cpu, &mut self.board);
-
-        if let Some(t0) = t0 {
-            // The render now runs inside the loop, so split it back out of the
-            // total using the duration the board recorded.
-            let total = t0.elapsed();
-            let gfx = self.board.last_render;
-            self.board.profile_spans.clear();
-            self.board.profile_spans.push(ProfileSpan {
-                name: "cpu",
-                duration: total.saturating_sub(gfx),
-            });
-            self.board.profile_spans.push(ProfileSpan {
-                name: "gfx",
-                duration: gfx,
-            });
-        }
-    }
-
-    fn reset(&mut self) {
-        self.board.reset_board();
-        self.cpu.reset(&mut self.board, BusMaster::Cpu(0));
-        // Re-initialize IN1 idle state
-        self.board.input_ports[0] = 0x40;
-    }
-}
-
-impl SaveState for QbertQubesSystem {
-    crate::machine_save_state!();
-}
-
-impl Nvram for QbertQubesSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.map.region_data(gottlieb::Region::Nvram))
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        let nvram = self.board.map.region_data_mut(gottlieb::Region::Nvram);
-        let len = data.len().min(nvram.len());
-        nvram[..len].copy_from_slice(&data[..len]);
-    }
-}
-
-impl Profilable for QbertQubesSystem {
-    fn set_profiling(&mut self, enabled: bool) {
-        self.board.profiling = enabled;
-    }
-
-    fn frame_profile_spans(&self) -> &[ProfileSpan] {
-        &self.board.profile_spans
-    }
-}
 /// DIP switch metadata for Qubes' DSW byte (read flat at 0x5800, which the
 /// Gottlieb board exposes as I/O port 0 -> `board.dsw`). Choice bits and labels
 /// follow MAME's `qbertqub` layout; every option defaults to 0x00, the value
@@ -697,7 +514,8 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phosphor_core::core::machine::DipSwitches;
+    use phosphor_core::core::BusMaster;
+    use phosphor_core::core::machine::{DipSwitches, InputConfigurable, InputEvent, SaveState};
 
     #[test]
     fn dip_default_and_metadata() {

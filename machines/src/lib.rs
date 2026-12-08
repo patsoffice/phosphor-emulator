@@ -800,6 +800,7 @@ pub mod galaxian;
 pub mod galaxian_video;
 pub mod gfx_registry;
 pub mod gottlieb;
+pub(crate) mod gottlieb_machine;
 pub mod gravitar;
 pub mod gridlee;
 pub mod gyruss;
