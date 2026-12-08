@@ -825,15 +825,22 @@ impl SessionMut<'_> {
     /// in the event trace. For planting a fixture, where a run of single-byte
     /// pokes would otherwise spell out every word and long.
     ///
-    /// Unlike `poke`, which skips an I/O or unmapped address without a word,
-    /// every address is checked first, and if any is not backed memory
-    /// nothing is written. A fixture that lands half in RAM is worse than one
-    /// that fails. Backed memory includes ROM, which a poke patches; the
-    /// debug bus does not tell RAM from ROM, so neither does this.
+    /// Unlike `poke`, which skips an I/O or unmapped address without a word
+    /// and patches ROM, every address is checked first, and if any is not
+    /// memory the CPU can write, nothing is written. A fixture that lands half
+    /// in RAM is worse than one that fails, and one patched into ROM is worse
+    /// still: the debugger's writes read back, but the routine's own stores
+    /// to it are dropped. A trap cell and stack frame planted at `$040160`
+    /// instead of `$400160` on System 1 did exactly that, and the call spun
+    /// forever on a loop counter that could not change.
+    ///
+    /// The RAM check is only as good as the board's answer to
+    /// `BusDebug::region_access`. A board with no address space for `cpu`
+    /// cannot say, and its backed memory is accepted as before.
     ///
     /// Errors: no debug support, no such CPU, a run past the end of the
-    /// address space, or an address that is I/O or unmapped (the first one,
-    /// named in the message).
+    /// address space, or an address that is I/O, unmapped or read-only (the
+    /// first one, named in the message).
     pub fn write_bytes(&mut self, cpu: usize, addr: u32, bytes: &[u8]) -> Result<(), String> {
         let count = self.session.cpu_count();
         let bus = self
@@ -853,10 +860,15 @@ impl SessionMut<'_> {
                 .and_then(|i| addr.checked_add(i))
                 .ok_or_else(|| format!("{} runs past the end of the address space", what()))?;
             let problem = match bus.peek(cpu, a) {
-                DebugRead::Backed { .. } => {
-                    addrs.push(a);
-                    continue;
-                }
+                DebugRead::Backed { .. } => match bus.region_access(cpu, a) {
+                    Some(access) if !access.is_cpu_writable() => {
+                        "is read-only memory (ROM), which the CPU cannot write"
+                    }
+                    _ => {
+                        addrs.push(a);
+                        continue;
+                    }
+                },
                 DebugRead::Io => "is I/O",
                 // A board may decode registers in its bus code rather than
                 // declare them in its map, so its I/O lands here too.

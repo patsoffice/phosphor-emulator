@@ -23,7 +23,8 @@ use syn::{DeriveInput, Expr, Fields, Type, parse_macro_input};
 ///   with `read`/`write`.
 /// - `#[debug_map(cpu = N)]` — field is an `AddressSpace16` or `AddressSpace32`
 ///   linked to CPU index N. Generates watchpoint routing, `peek`
-///   (backed/I/O/unmapped semantics via `debug_peek`), and (when linked to a
+///   (backed/I/O/unmapped semantics via `debug_peek`), `region_access` (RAM
+///   vs ROM via `debug_access`), and (when linked to a
 ///   `#[debug_cpu]`) debug memory access. The address width is inferred from the
 ///   field type: `AddressSpace16` maps clamp debug addresses to 16 bits, while
 ///   `AddressSpace32` maps (24/32-bit M68000 buses) route them untruncated.
@@ -349,6 +350,7 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
         // Nested-bus fall-throughs for the address-space-shaped methods.
         let (
             peek_fallback,
+            access_fallback,
             take_hit_tail,
             set_fallback,
             set_cond_fallback,
@@ -358,6 +360,7 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
         ) = match &bus_field {
             Some(bus) => (
                 quote! { _ => phosphor_core::core::debug::BusDebug::peek(&self.#bus, cpu_index, addr) },
+                quote! { _ => phosphor_core::core::debug::BusDebug::region_access(&self.#bus, cpu_index, addr) },
                 quote! { .or_else(|| phosphor_core::core::debug::BusDebug::take_watchpoint_hit(&mut self.#bus)) },
                 quote! { _ => phosphor_core::core::debug::BusDebug::set_watchpoint(&mut self.#bus, cpu_index, addr, kind) },
                 quote! { _ => phosphor_core::core::debug::BusDebug::set_watchpoint_cond(&mut self.#bus, cpu_index, addr, kind, condition) },
@@ -377,6 +380,8 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                         None => phosphor_core::core::DebugRead::Unmapped,
                     }
                 },
+                // A CPU without a map: this bus cannot say.
+                quote! { _ => None },
                 quote! {},
                 quote! { _ => {} },
                 quote! { _ => {} },
@@ -465,11 +470,35 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
             }
         });
 
+        // region_access: the same routing as peek. A 16-bit map reports an
+        // address above its space as unmapped, as peek does.
+        let access_arms = map_entries.iter().map(|entry| {
+            let idx = entry.cpu_index;
+            let ident = &entry.field_ident;
+            if entry.is_32 {
+                quote! { #idx => Some(self.#ident.debug_access(addr)) }
+            } else {
+                quote! {
+                    #idx => Some(match u16::try_from(addr) {
+                        Ok(addr) => self.#ident.debug_access(addr),
+                        Err(_) => phosphor_core::core::AccessKind::Unmapped,
+                    })
+                }
+            }
+        });
+
         quote! {
             fn peek(&self, cpu_index: usize, addr: u32) -> phosphor_core::core::DebugRead {
                 match cpu_index {
                     #(#peek_arms,)*
                     #peek_fallback,
+                }
+            }
+
+            fn region_access(&self, cpu_index: usize, addr: u32) -> Option<phosphor_core::core::AccessKind> {
+                match cpu_index {
+                    #(#access_arms,)*
+                    #access_fallback,
                 }
             }
 

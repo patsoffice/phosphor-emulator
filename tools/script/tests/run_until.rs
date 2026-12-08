@@ -189,6 +189,28 @@ fn write_bytes_refuses_io_and_writes_nothing() {
     );
 }
 
+/// The mistake that cost an afternoon: a trap cell meant for work RAM at
+/// $400160, typed as $040160, which is program ROM. A debugger write would
+/// patch it and read back, while the routine's own stores to a stack there
+/// are dropped. `write_bytes` refuses it on the spot; `poke` still patches.
+#[test]
+fn write_bytes_refuses_rom_where_poke_patches_it() {
+    let mut s = bare_session();
+    let err = s
+        .mutate()
+        .unwrap()
+        .write_bytes(0, 0x04_0160, &[0x4A, 0xFC])
+        .unwrap_err();
+    assert!(
+        err.contains("$040160 is read-only memory (ROM), which the CPU cannot write"),
+        "{err}"
+    );
+    let before = s.read(0, 0x04_0160);
+    s.mutate().unwrap().poke(0, 0x04_0160, 0x4A).unwrap();
+    assert_eq!(s.read(0, 0x04_0160), Some(0x4A), "poke patches ROM");
+    assert_ne!(before, Some(0x4A), "and that was a change");
+}
+
 #[test]
 fn the_array_form_stops_at_the_first_address_reached() {
     let mut s = bare_session();

@@ -457,6 +457,16 @@ impl AddressSpace32 {
         }
     }
 
+    /// The access kind of the region `addr` lands in, following aliases (a
+    /// mirror reports what it mirrors), or `Unmapped`. What tells RAM from
+    /// ROM, which [`debug_peek`](Self::debug_peek) does not: a debugger
+    /// checks it before a write that must not patch ROM.
+    pub fn debug_access(&self, addr: u32) -> AccessKind {
+        self.map
+            .resolve(addr)
+            .map_or(AccessKind::Unmapped, |(region, _)| region.access)
+    }
+
     /// Side-effect-free write to backing memory.
     ///
     /// Debug pokes may modify ROM backing (useful for patching while
@@ -1368,6 +1378,19 @@ mod address_space32_tests {
         );
         assert_eq!(space.debug_peek(0x00A0_0000), DebugRead::Io);
         assert_eq!(space.debug_peek(0x0050_0000), DebugRead::Unmapped);
+    }
+
+    #[test]
+    fn debug_access_tells_ram_from_rom() {
+        let mut space = test_space();
+        space.alias("ROM Window", 0x00E0_0000, 0x0002_0000, 0x1_0000);
+
+        assert_eq!(space.debug_access(0x0000_0100), AccessKind::ReadOnly);
+        assert_eq!(space.debug_access(0x00FF_0042), AccessKind::ReadWrite);
+        assert_eq!(space.debug_access(0x00A0_0000), AccessKind::Io);
+        assert_eq!(space.debug_access(0x0050_0000), AccessKind::Unmapped);
+        // A mirror reports what it mirrors, not its own alias entry.
+        assert_eq!(space.debug_access(0x00E0_0042), AccessKind::ReadOnly);
     }
 
     #[test]

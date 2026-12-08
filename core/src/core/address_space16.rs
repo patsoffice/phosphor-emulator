@@ -505,6 +505,15 @@ impl AddressSpace16 {
         }
     }
 
+    /// The access kind of the region `addr` lands in now (through the current
+    /// bank selection), or `Unmapped`. What tells RAM from ROM, which
+    /// [`debug_peek`](Self::debug_peek) does not: a debugger checks it before
+    /// a write that must not patch ROM.
+    pub fn debug_access(&self, addr: u16) -> AccessKind {
+        self.region_at(addr)
+            .map_or(AccessKind::Unmapped, |region| region.access)
+    }
+
     /// Side-effect-free write to backing memory. No-op for I/O and unmapped regions.
     #[inline]
     pub fn debug_write(&mut self, addr: u16, data: u8) {
@@ -1944,6 +1953,21 @@ mod tests {
                 region_id: BANK_ROM
             }
         );
+    }
+
+    #[test]
+    fn debug_access_tells_ram_from_rom() {
+        let mut map = AddressSpace16::new();
+        map.region(RAM, "RAM", 0x0000, 0x8000, AccessKind::ReadWrite)
+            .region(IO, "I/O", 0xC000, 0x100, AccessKind::Io)
+            .region(ROM, "ROM", 0xF000, 0x1000, AccessKind::ReadOnly)
+            .mirror(0xB000, 0xF000, 0x1000);
+
+        assert_eq!(map.debug_access(0x1234), AccessKind::ReadWrite);
+        assert_eq!(map.debug_access(0xC042), AccessKind::Io);
+        assert_eq!(map.debug_access(0xF042), AccessKind::ReadOnly);
+        assert_eq!(map.debug_access(0xB042), AccessKind::ReadOnly, "a mirror");
+        assert_eq!(map.debug_access(0xA000), AccessKind::Unmapped);
     }
 
     #[test]

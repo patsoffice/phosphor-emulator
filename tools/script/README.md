@@ -107,7 +107,7 @@ accessor.
 | `m.regs(cpu)` | `regs` | `Map` — register name → value |
 | `m.disasm(cpu, addr)` | `disasm` | `String` — one instruction (empty if no debug support) |
 | `m.poke(cpu, addr, value)` | `poke` | `bool` — write a debug byte; `false` if the machine has no debug support |
-| `m.write_bytes(cpu, addr, bytes)` | `write_bytes` | `()`: poke an array of byte values (or a blob) to ascending addresses from `addr`. All or nothing: throws, writing nothing, if any address is not backed memory, or on a value outside 0 to 255 |
+| `m.write_bytes(cpu, addr, bytes)` | `write_bytes` | `()`: poke an array of byte values (or a blob) to ascending addresses from `addr`. All or nothing: throws, writing nothing, if any address is I/O, unmapped or ROM, or on a value outside 0 to 255 |
 | `m.set_reg(cpu, name, value)` | `set_reg` | `()`: write one register by the name `regs` reports (any case). Steps to the CPU's next instruction boundary first. Throws on an unknown name (listing the valid ones), a refused value, or a CPU without register writes (68000 only, for now) |
 | `m.run_until(cpu, addr, max_frames)` | `run_until` | `int`: frame boundaries crossed before the CPU was about to execute `addr`. Throws at the bound, on a fault or halt on that CPU, or on a watchdog reset |
 | `m.run_until(cpu, [addr, ...], max_frames)` | `run_until` | `int`: as above, stopping at the first address reached |
@@ -193,8 +193,9 @@ legitimate machine inputs `input` drives — and it records a
 `DebugAccessSource::Frontend` event, so with tracing on a poke shows up in
 `events()` tagged `frontend`, never masquerading as a hardware store.
 
-`write_bytes` is the same write for a run of bytes, with one difference: it
-checks every address before writing any, and throws instead of skipping. A
+`write_bytes` is the same write for a run of bytes, with two differences: it
+checks every address before writing any, and it throws on an address the CPU
+cannot write (I/O, unmapped or ROM) instead of skipping or patching it. A
 fixture that lands half in RAM is worse than one that fails. Bytes go to
 ascending addresses, so a 68000 word or long is its big-endian bytes in order:
 
@@ -203,10 +204,17 @@ let v = 0x00401234;
 m.write_bytes(0, SCRATCH_SP + 4, [(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]);
 ```
 
+**ROM is refused because a patched fixture looks fine and is not.** The
+debugger's writes to ROM read back, but the routine's own stores there are
+dropped. A trap cell and stack frame typed as `$040160` (System 1 program ROM)
+for `$400160` (work RAM) planted cleanly, and the call then spun forever on a
+loop counter that could not change. `write_bytes` names the address on the
+spot instead. Use `poke` when patching ROM is the point.
+
 The check is only as fine as the board's debug map. A register a board decodes
 in its bus code rather than its map (System 1's I/O is like this) is refused as
-"not backed memory" rather than as I/O. ROM counts as backed, as it does for
-`poke`: the debug bus does not tell RAM from ROM.
+"not backed memory" rather than as I/O. A board with no address space for the
+CPU cannot tell RAM from ROM, and there backed memory is accepted.
 
 ### Planted calls
 

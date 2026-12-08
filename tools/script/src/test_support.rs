@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use phosphor_core::core::address_space::DebugRead;
+use phosphor_core::core::address_space::{AccessKind, DebugRead};
 use phosphor_core::core::debug::{BusDebug, DebugCpu, DebugException, DebugRegister, Debuggable};
 use phosphor_core::core::debug_trace::{DebugEvent, DebugEventKind, DebugTrace};
 use phosphor_core::core::machine::{
@@ -32,6 +32,9 @@ use crate::session::DebugSession;
 pub const STUB_IO: u32 = 0xF000;
 /// The stub bus's one unmapped address, as `peek` reports it.
 pub const STUB_UNMAPPED: u32 = 0xF100;
+/// The stub bus's one read-only address: backed, but `region_access` says
+/// ROM.
+pub const STUB_ROM: u32 = 0xF200;
 
 /// The stub's single control, so tests can assert the resolved `InputId`.
 pub const COIN_ID: InputId = InputId(7);
@@ -152,6 +155,11 @@ impl BusDebug for StubBus {
                 region_id: 0,
             },
         }
+    }
+    /// [`STUB_ROM`] is read-only; every other address is unknown, as on a
+    /// board without an address space.
+    fn region_access(&self, _cpu_index: usize, addr: u32) -> Option<AccessKind> {
+        (addr == STUB_ROM).then_some(AccessKind::ReadOnly)
     }
     fn write(&mut self, cpu_index: usize, addr: u32, data: u8) {
         self.poked.insert(addr, data);

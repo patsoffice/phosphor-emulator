@@ -1005,8 +1005,8 @@ mod tests {
     }
 
     #[test]
-    fn write_bytes_refuses_io_and_unmapped_and_writes_nothing() {
-        use crate::test_support::{STUB_IO, STUB_UNMAPPED};
+    fn write_bytes_refuses_io_unmapped_and_rom_and_writes_nothing() {
+        use crate::test_support::{STUB_IO, STUB_ROM, STUB_UNMAPPED};
 
         let (engine, mut scope, _m) = engine_with_m(true);
         for (at, expected) in [
@@ -1017,6 +1017,13 @@ mod tests {
             (
                 STUB_UNMAPPED,
                 format!("${STUB_UNMAPPED:06X} is not backed memory"),
+            ),
+            (
+                STUB_ROM,
+                format!(
+                    "${STUB_ROM:06X} is read-only memory (ROM), which the CPU cannot write, \
+                     so nothing was written"
+                ),
             ),
         ] {
             // Two bytes of backed memory first, then the refused address.
@@ -1038,6 +1045,14 @@ mod tests {
                 "the backed bytes before ${at:X} were not written"
             );
         }
+        // poke still patches what write_bytes refuses.
+        let patched = engine
+            .eval_with_scope::<i64>(
+                &mut scope,
+                &format!("m.poke(0, {STUB_ROM}, 0x5A); m.read(0, {STUB_ROM})"),
+            )
+            .unwrap();
+        assert_eq!(patched, 0x5A);
     }
 
     #[test]

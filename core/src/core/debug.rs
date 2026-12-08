@@ -5,7 +5,7 @@
 //! - `DebugCpu` — CPU-specific capabilities (extends Debuggable)
 //! - `BusDebug` — bus-level discovery of all devices and CPUs
 
-use crate::core::address_space::DebugRead;
+use crate::core::address_space::{AccessKind, DebugRead};
 use crate::core::address_space16::AddressSpace16;
 use crate::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use crate::cpu::disasm::DisassembledInstruction;
@@ -241,6 +241,19 @@ pub trait BusDebug {
             },
             None => DebugRead::Unmapped,
         }
+    }
+
+    /// The access kind of the region `addr` lands in, in the address space of
+    /// `cpu_index`: what tells RAM from ROM, which [`peek`](Self::peek) does
+    /// not. A script's bulk write checks it so a fixture aimed at RAM cannot
+    /// patch ROM by a mistyped address.
+    ///
+    /// `None` when this bus cannot say (no address space for that CPU); a
+    /// caller treats that as unknown, not as writable or read-only.
+    /// `#[derive(BusDebug)]` answers from each `#[debug_map]`, and forwards
+    /// other CPUs to a `#[debug_bus]` field.
+    fn region_access(&self, _cpu_index: usize, _addr: u32) -> Option<AccessKind> {
+        None
     }
 
     /// Write to a device register by device index and register offset.
