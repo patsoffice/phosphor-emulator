@@ -24,4 +24,4 @@ pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
     open_machine_set_lenient,
 };
-pub use session::{DebugSession, SeenException, SessionMut, exception_line};
+pub use session::{DebugSession, RunUntilOptions, SeenException, SessionMut, exception_line};

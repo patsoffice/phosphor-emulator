@@ -113,6 +113,19 @@ pub const LOCKED_REASON: &str = "session is locked while recording or replaying"
 /// `fires` registers. The debugger engine reads the same device.
 const WATCHDOG_DEVICE: &str = "Watchdog";
 
+/// How [`SessionMut::run_until_with`] runs a planted call. The default is
+/// what [`SessionMut::run_until`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunUntilOptions {
+    /// Restart the board's watchdog countdown at the start of the call and at
+    /// every frame boundary inside it, as the game's own strobe would. A call
+    /// planted with interrupts masked never reaches the game's main loop, so
+    /// on System 1 anything longer than 8 VBLANKs is otherwise a reboot.
+    /// `max_frames` stays the bound on a hang. Refused on a board that
+    /// reports no `Watchdog` device.
+    pub feed_watchdog: bool,
+}
+
 /// `$017CB8`, or `any of $017CB8, $017D00` for several stop addresses.
 fn addr_list(addrs: &[u32]) -> String {
     let each: Vec<String> = addrs.iter().map(|a| format!("${a:06X}")).collect();
@@ -232,6 +245,27 @@ impl DebugSession {
             .into_iter()
             .find(|(name, _)| name == "fires")
             .map(|(_, v)| v)
+    }
+
+    /// Restart the board's watchdog countdown, as a strobe of its address
+    /// would. Returns false on a board without a `Watchdog` device.
+    ///
+    /// `reset_device` is the kick: a watchdog's `Device::reset` restarts the
+    /// countdown and leaves the fire count, which is a diagnostic. `poke` cannot
+    /// stand in for this, since it ignores I/O addresses.
+    fn feed_watchdog(&mut self) -> bool {
+        let Some(bus) = self.harness.machine_mut().debug_bus_mut() else {
+            return false;
+        };
+        let Some(index) = bus
+            .devices()
+            .iter()
+            .position(|(name, _)| *name == WATCHDOG_DEVICE)
+        else {
+            return false;
+        };
+        bus.reset_device(index);
+        true
     }
 
     /// The message for a `run_until` that used up its frames: where the CPU
@@ -862,7 +896,9 @@ impl SessionMut<'_> {
     ///   the exception list only explains the timeout afterwards.
     /// - A watchdog fire, on a board that reports a `Watchdog` device: a hung
     ///   call on System 1 becomes a reboot after 8 VBLANKs, and the PC then
-    ///   never comes back.
+    ///   never comes back. A call that is long rather than hung needs
+    ///   [`run_until_with`](Self::run_until_with) and
+    ///   [`RunUntilOptions::feed_watchdog`].
     ///
     /// Exceptions it notices stay in the session's queue for
     /// [`take_exceptions`](Self::take_exceptions); exceptions taken before the
@@ -874,6 +910,21 @@ impl SessionMut<'_> {
     /// inside its first frame, so the bound only costs anything on a hang, and
     /// a few frames is plenty.
     pub fn run_until(&mut self, cpu: usize, addrs: &[u32], max_frames: u64) -> Result<u64, String> {
+        self.run_until_with(cpu, addrs, max_frames, RunUntilOptions::default())
+    }
+
+    /// [`run_until`](Self::run_until) with options. With
+    /// [`feed_watchdog`](RunUntilOptions::feed_watchdog) a call may run past
+    /// the board's watchdog timeout; the watchdog error then cannot happen,
+    /// and a hang ends at `max_frames` instead, so size the bound as the
+    /// longest the call may honestly take.
+    pub fn run_until_with(
+        &mut self,
+        cpu: usize,
+        addrs: &[u32],
+        max_frames: u64,
+        options: RunUntilOptions,
+    ) -> Result<u64, String> {
         let session = &mut *self.session;
         if addrs.is_empty() {
             return Err("run_until needs at least one address to stop at".to_string());
@@ -895,6 +946,15 @@ impl SessionMut<'_> {
                 "this machine reports 0 cycles per frame, so it cannot be stepped by cycle"
                     .to_string(),
             );
+        }
+
+        // Fed once before the first cycle too: the countdown may already be
+        // most of the way down when the call is planted.
+        if options.feed_watchdog && !session.feed_watchdog() {
+            return Err(format!(
+                "{} reports no Watchdog device, so feed_watchdog has nothing to feed",
+                session.machine_id()
+            ));
         }
 
         session.drain_exceptions();
@@ -925,6 +985,12 @@ impl SessionMut<'_> {
                 continue;
             }
             frames += 1;
+            // The session's frame boundary and the board's VBLANK need not be
+            // the same cycle, so the countdown can reach 2 between feeds; the
+            // 8-frame timeout is far off either way.
+            if options.feed_watchdog {
+                session.feed_watchdog();
+            }
             if let (Some(before), Some(now)) = (fires_at_start, session.watchdog_fires())
                 && now > before
             {

@@ -7,7 +7,7 @@
 //! and watchdog, and work RAM takes pokes.
 
 use phosphor_machines::registry;
-use phosphor_script::{DebugSession, build_engine};
+use phosphor_script::{DebugSession, RunUntilOptions, build_engine};
 
 const MACHINE: &str = "skyhook";
 /// System 1 work RAM (400000-401FFF).
@@ -192,4 +192,92 @@ fn a_watchdog_reset_fails_with_its_own_message() {
         err.contains("the watchdog reset the machine"),
         "a spin longer than 8 VBLANKs is a reboot on System 1: {err}"
     );
+}
+
+/// A call that is long, not hung: count D1 down from `iterations`, then
+/// return. MOVE.L #n,D1 ; loop: SUBQ.L #1,D1 ; BNE.S loop ; RTS.
+fn long_call(iterations: u32) -> [u16; 6] {
+    [
+        0x223C,
+        (iterations >> 16) as u16,
+        iterations as u16,
+        0x5381,
+        0x66FC,
+        0x4E75,
+    ]
+}
+
+/// 14 frames of the loop above (measured): well past the 8-VBLANK watchdog.
+const LONG: u32 = 0x1_8000;
+
+const FEED: RunUntilOptions = RunUntilOptions {
+    feed_watchdog: true,
+};
+
+fn watchdog(session: &mut DebugSession, name: &str) -> u64 {
+    session
+        .device_registers("Watchdog")
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("no Watchdog register {name}"))
+        .1
+}
+
+#[test]
+fn a_long_call_without_a_feed_is_a_watchdog_reset() {
+    let mut s = bare_session();
+    plant_call(&mut s, &long_call(LONG), &[]);
+    let err = s.mutate().unwrap().run_until(0, &[TRAP], 60).unwrap_err();
+    assert!(err.contains("the watchdog reset the machine"), "{err}");
+}
+
+#[test]
+fn feed_watchdog_lets_a_long_call_return() {
+    let mut s = bare_session();
+    let fires = watchdog(&mut s, "fires");
+    plant_call(&mut s, &long_call(LONG), &[]);
+    let frames = s
+        .mutate()
+        .unwrap()
+        .run_until_with(0, &[TRAP], 60, FEED)
+        .unwrap();
+    assert!(
+        frames > 8,
+        "the call outlasted the watchdog timeout ({frames} frames)"
+    );
+    assert_eq!(s.pc(0), Some(TRAP), "it returned to the trap");
+    assert_eq!(reg(&mut s, "D1"), 0, "the loop ran to the end");
+    assert_eq!(reg(&mut s, "A7"), u64::from(STACK + 4));
+    assert_eq!(watchdog(&mut s, "fires"), fires, "the watchdog never fired");
+}
+
+#[test]
+fn feed_watchdog_still_stops_a_hang_at_the_bound() {
+    let mut s = bare_session();
+    plant_call(&mut s, &[0x60FE], &[]); // BRA.S *: spins forever
+    let err = s
+        .mutate()
+        .unwrap()
+        .run_until_with(0, &[TRAP], 12, FEED)
+        .unwrap_err();
+    assert!(
+        err.contains("did not reach $400100 within 12 frame(s)"),
+        "a fed hang ends at the bound, not in a reboot: {err}"
+    );
+}
+
+#[test]
+fn feed_watchdog_from_a_script() {
+    let mut s = bare_session();
+    plant_call(&mut s, &long_call(LONG), &[]);
+    let m = std::rc::Rc::new(std::cell::RefCell::new(s));
+    let mut scope = rhai::Scope::new();
+    scope.push("m", m);
+    let frames = build_engine()
+        .eval_with_scope::<i64>(
+            &mut scope,
+            &format!("m.run_until(0, {TRAP}, 60, #{{ feed_watchdog: true }})"),
+        )
+        .unwrap();
+    assert!(frames > 8, "{frames} frames");
 }

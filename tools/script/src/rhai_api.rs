@@ -23,7 +23,7 @@ use phosphor_core::core::watchpoint::{
     DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind,
 };
 
-use crate::session::{DebugSession, SeenException, exception_line};
+use crate::session::{DebugSession, RunUntilOptions, SeenException, exception_line};
 
 /// A script-visible machine handle.
 ///
@@ -179,7 +179,8 @@ fn register_machine(engine: &mut Engine) {
     // Run until the CPU is about to execute an address (or any of an array of
     // them), returning the frame boundaries crossed. Throws on the frame
     // bound, a fault on that CPU, or a watchdog reset: see
-    // `SessionMut::run_until`.
+    // `SessionMut::run_until`. The four-argument forms take an options map
+    // (`#{ feed_watchdog: true }`): see `run_until_options`.
     engine.register_fn(
         "run_until",
         |m: &mut Machine,
@@ -187,7 +188,13 @@ fn register_machine(engine: &mut Engine) {
          addr: i64,
          max_frames: i64|
          -> Result<i64, Box<EvalAltResult>> {
-            run_until(m, cpu, &[addr as u32], max_frames)
+            run_until(
+                m,
+                cpu,
+                &[addr as u32],
+                max_frames,
+                RunUntilOptions::default(),
+            )
         },
     );
     engine.register_fn(
@@ -197,15 +204,38 @@ fn register_machine(engine: &mut Engine) {
          addrs: Array,
          max_frames: i64|
          -> Result<i64, Box<EvalAltResult>> {
-            let addrs = addrs
-                .into_iter()
-                .map(|a| {
-                    a.as_int()
-                        .map(|a| a as u32)
-                        .map_err(|t| format!("run_until addresses must be integers, not {t}"))
-                })
-                .collect::<Result<Vec<u32>, String>>()?;
-            run_until(m, cpu, &addrs, max_frames)
+            run_until(
+                m,
+                cpu,
+                &run_until_addrs(addrs)?,
+                max_frames,
+                RunUntilOptions::default(),
+            )
+        },
+    );
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: i64,
+         max_frames: i64,
+         options: Map|
+         -> Result<i64, Box<EvalAltResult>> {
+            let options = run_until_options(options)?;
+            run_until(m, cpu, &[addr as u32], max_frames, options)
+        },
+    );
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
+         addrs: Array,
+         max_frames: i64,
+         options: Map|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addrs = run_until_addrs(addrs)?;
+            let options = run_until_options(options)?;
+            run_until(m, cpu, &addrs, max_frames, options)
         },
     );
     // A control name that names nothing is an error, not a quiet no-op: see
@@ -562,21 +592,57 @@ fn parse_kind(s: &str) -> Result<Vec<WatchpointKind>, Box<EvalAltResult>> {
     }
 }
 
-/// Shared body for the two `run_until` overloads.
+/// Shared body for the `run_until` overloads.
 fn run_until(
     m: &mut Machine,
     cpu: i64,
     addrs: &[u32],
     max_frames: i64,
+    options: RunUntilOptions,
 ) -> Result<i64, Box<EvalAltResult>> {
     if cpu < 0 {
         return Err(format!("no cpu {cpu}").into());
     }
     m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
-        s.run_until(cpu as usize, addrs, max_frames.max(0) as u64)
+        s.run_until_with(cpu as usize, addrs, max_frames.max(0) as u64, options)
             .map(|frames| frames as i64)
             .map_err(lock_err)
     })
+}
+
+/// The stop addresses of the array forms of `run_until`.
+fn run_until_addrs(addrs: Array) -> Result<Vec<u32>, String> {
+    addrs
+        .into_iter()
+        .map(|a| {
+            a.as_int()
+                .map(|a| a as u32)
+                .map_err(|t| format!("run_until addresses must be integers, not {t}"))
+        })
+        .collect()
+}
+
+/// The options map of the four-argument `run_until` forms. An unknown key or a
+/// value of the wrong type is an error rather than ignored: a misspelled
+/// `feed_watchdog` would otherwise surface as a watchdog reset that the
+/// script believes it asked to prevent.
+fn run_until_options(map: Map) -> Result<RunUntilOptions, String> {
+    let mut options = RunUntilOptions::default();
+    for (key, value) in map {
+        match key.as_str() {
+            "feed_watchdog" => {
+                options.feed_watchdog = value.as_bool().map_err(|t| {
+                    format!("run_until option feed_watchdog must be a bool, not {t}")
+                })?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown run_until option {other:?}; the options are: feed_watchdog"
+                ));
+            }
+        }
+    }
+    Ok(options)
 }
 
 /// A locked session reports the refusal as a script error, naming the reason.
@@ -1401,6 +1467,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("locked"), "{err}");
+    }
+
+    #[test]
+    fn run_until_takes_an_options_map() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for script in [
+            "m.run_until(0, 0x1234, 1, #{})",
+            "m.run_until(0, 0x1234, 1, #{ feed_watchdog: false })",
+            "m.run_until(0, [0x9999, 0x1234], 1, #{ feed_watchdog: false })",
+        ] {
+            let frames = engine
+                .eval_with_scope::<i64>(&mut scope, script)
+                .unwrap_or_else(|e| panic!("{script}: {e}"));
+            assert_eq!(frames, 0, "{script}");
+        }
+    }
+
+    #[test]
+    fn run_until_refuses_a_bad_option() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for (script, expected) in [
+            (
+                "m.run_until(0, 0x1234, 1, #{ feed_watchdg: true });",
+                r#"unknown run_until option "feed_watchdg"; the options are: feed_watchdog"#,
+            ),
+            (
+                "m.run_until(0, [0x1234], 1, #{ feed_watchdog: 1 });",
+                "feed_watchdog must be a bool",
+            ),
+        ] {
+            let err = engine
+                .run_with_scope(&mut scope, script)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{script}: {err}");
+        }
+    }
+
+    #[test]
+    fn feed_watchdog_is_refused_on_a_board_without_one() {
+        // The stub's only device is "Sound".
+        let (engine, mut scope, m) = engine_with_m(true);
+        let err = engine
+            .run_with_scope(
+                &mut scope,
+                "m.run_until(0, 0x1234, 1, #{ feed_watchdog: true });",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reports no Watchdog device, so feed_watchdog has nothing to feed"),
+            "{err}"
+        );
+        assert_eq!(m.borrow().frame_count(), 0, "refused before running");
     }
 
     #[test]

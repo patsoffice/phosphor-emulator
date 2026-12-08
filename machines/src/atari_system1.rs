@@ -555,6 +555,10 @@ impl Device for Watchdog {
     }
 
     /// Restart the countdown. The fire count is a diagnostic and survives.
+    ///
+    /// This is also a kick, and the script session relies on that:
+    /// `run_until`'s `feed_watchdog` restarts the countdown through
+    /// `BusDebug::reset_device`. Keep it doing no more than a strobe does.
     fn reset(&mut self) {
         self.count = 0;
     }

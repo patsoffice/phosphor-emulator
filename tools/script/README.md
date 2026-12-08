@@ -110,6 +110,7 @@ accessor.
 | `m.set_reg(cpu, name, value)` | `set_reg` | `()`: write one register by the name `regs` reports (any case). Steps to the CPU's next instruction boundary first. Throws on an unknown name (listing the valid ones), a refused value, or a CPU without register writes (68000 only, for now) |
 | `m.run_until(cpu, addr, max_frames)` | `run_until` | `int`: frame boundaries crossed before the CPU was about to execute `addr`. Throws at the bound, on a fault or halt on that CPU, or on a watchdog reset |
 | `m.run_until(cpu, [addr, ...], max_frames)` | `run_until` | `int`: as above, stopping at the first address reached |
+| `m.run_until(cpu, addr or [addr, ...], max_frames, #{ feed_watchdog: true })` | `run_until_with` | `int`: as above, holding the board's watchdog off for a long call (see [Planted calls](#planted-calls)). Throws on an unknown option, and on a board with no `Watchdog` device |
 | `m.input(name, on)` | `input` | `()` — immediate button edge, by stable control name |
 | `m.input_axis(name, v)` | `input_axis` | `()` — immediate analog value (`-1.0..=1.0`) |
 | `m.input_relative(name, d)` | `input_relative` | `()` — immediate relative motion delta (trackball / spinner) |
@@ -218,6 +219,16 @@ if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
 - A fault inside the call throws at once, naming the exception, and stays in
   `exceptions()`. On a board with a watchdog (System 1 reboots after 8 VBLANKs)
   a hang that outlasts it throws as a watchdog reset rather than a timeout.
+- A call that is long rather than hung needs the watchdog held off. With SR
+  `$2700` the game's main loop never runs, so nothing strobes it, and `poke`
+  cannot either (it ignores I/O addresses). Pass `#{ feed_watchdog: true }`:
+  the countdown restarts when the call starts and at every frame boundary in
+  it, as the game's own strobe would. A hang then ends at `max_frames` instead
+  of in a reboot, so size the bound as the longest the call may honestly take.
+
+  ```rhai
+  m.run_until(0, TRAP, 120, #{ feed_watchdog: true });   // about 2 s if it hangs
+  ```
 - The machine is left mid-game after a planted call. Start each case from a
   fresh `open`, or from a `load_state` snapshot taken once, rather than running
   on from the stop.
