@@ -78,6 +78,13 @@ run -e 'print(1);' --rompath ~/roms     # same, spelled out
 Errors name the source: a script file by path, inline source as `<inline>`,
 stdin as `<stdin>` — e.g. `phosphor-script: <inline>: Syntax error: …`.
 
+### Imports
+
+A script file resolves `import` statements relative to its own directory, so
+library code can live in sibling `.rhai` files next to the script that uses
+it. Inline (`-e`) and stdin (`-`) sources have no file to be relative to, so
+their imports resolve from the process working directory.
+
 ## API
 
 The surface observes and drives a machine: memory read/poke, CPU pc/regs and
@@ -531,7 +538,8 @@ let mut scope = rhai::Scope::new();
 if let (Some(name), Some(path)) = (machine, rompath) {
     scope.push("m", phosphor_script::open_machine(name, path)?);
 }
-engine.run_with_scope(&mut scope, &std::fs::read_to_string(script)?)?;
+let ast = engine.compile_file_with_scope(&scope, script.into())?;
+engine.run_ast_with_scope(&mut scope, &ast)?;
 ```
 
 The standalone binary can stay or be retired at that point.

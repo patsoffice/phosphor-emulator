@@ -8,7 +8,7 @@
 //! and exit non-zero.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -104,15 +104,37 @@ fn run_command(cmd: Command) -> Result<String, String> {
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
-            let (label, source) = read_source(&run.source)?;
-            run_script(
-                &label,
-                &source,
-                machine.as_deref(),
-                run.rompath.as_deref(),
-                rom_set.as_deref(),
-                no_verify,
-            )
+            match &run.source {
+                Source::File(path) => run_script_file(
+                    path,
+                    machine.as_deref(),
+                    run.rompath.as_deref(),
+                    rom_set.as_deref(),
+                    no_verify,
+                ),
+                Source::Inline(text) => {
+                    let text = text.clone();
+                    run_script(
+                        "<inline>",
+                        &text,
+                        machine.as_deref(),
+                        run.rompath.as_deref(),
+                        rom_set.as_deref(),
+                        no_verify,
+                    )
+                }
+                Source::Stdin => {
+                    let (label, source) = read_stdin()?;
+                    run_script(
+                        &label,
+                        &source,
+                        machine.as_deref(),
+                        run.rompath.as_deref(),
+                        rom_set.as_deref(),
+                        no_verify,
+                    )
+                }
+            }
         }
         Command::Machines { name } => match name.as_deref() {
             Some(n) => list_revisions(n),
@@ -303,28 +325,47 @@ fn resolve_run(
     Ok(RunArgs { source, rompath })
 }
 
-/// Load a [`Source`], returning the label errors should name it by and the Rhai
-/// text itself.
-fn read_source(source: &Source) -> Result<(String, String), String> {
-    match source {
-        Source::File(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("reading script {}: {e}", path.display()))?;
-            Ok((path.display().to_string(), text))
+/// Load stdin, returning the label errors should name it by and the Rhai text
+/// itself.
+fn read_stdin() -> Result<(String, String), String> {
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| format!("reading script from stdin: {e}"))?;
+    Ok(("<stdin>".to_string(), text))
+}
+
+/// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
+/// supplied.
+fn bind_machine(
+    scope: &mut Scope,
+    machine: Option<&str>,
+    rompath: Option<&str>,
+    rom_set: Option<&str>,
+    no_verify: bool,
+) -> Result<(), String> {
+    match (machine, rompath) {
+        (Some(name), Some(path)) => {
+            let m = match (rom_set, no_verify) {
+                (Some(set), true) => open_machine_set_lenient(name, path, set)?,
+                (Some(set), false) => open_machine_set(name, path, set)?,
+                (None, true) => open_machine_lenient(name, path)?,
+                (None, false) => open_machine(name, path)?,
+            };
+            scope.push("m", m);
+            Ok(())
         }
-        Source::Inline(text) => Ok(("<inline>".to_string(), text.clone())),
-        Source::Stdin => {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| format!("reading script from stdin: {e}"))?;
-            Ok(("<stdin>".to_string(), text))
-        }
+        (None, None) => Ok(()),
+        _ => Err(
+            "both --machine <name> and <rompath> are required to pre-bind `m` \
+             (or pass neither and let the script call open())"
+                .to_string(),
+        ),
     }
 }
 
 /// Evaluate `source`, pre-binding `m` when both `machine` and `rompath` are
-/// supplied. `label` names the source in error messages (a path, `<inline>`, or
+/// supplied. `label` names the source in error messages (`<inline>` or
 /// `<stdin>`). Returns whatever should be written to stdout (empty here — the
 /// script drives its own `print` output).
 fn run_script(
@@ -337,29 +378,39 @@ fn run_script(
 ) -> Result<String, String> {
     let engine = build_engine();
     let mut scope = Scope::new();
-
-    match (machine, rompath) {
-        (Some(name), Some(path)) => {
-            let m = match (rom_set, no_verify) {
-                (Some(set), true) => open_machine_set_lenient(name, path, set)?,
-                (Some(set), false) => open_machine_set(name, path, set)?,
-                (None, true) => open_machine_lenient(name, path)?,
-                (None, false) => open_machine(name, path)?,
-            };
-            scope.push("m", m);
-        }
-        (None, None) => {}
-        _ => {
-            return Err(
-                "both --machine <name> and <rompath> are required to pre-bind `m` \
-                 (or pass neither and let the script call open())"
-                    .to_string(),
-            );
-        }
-    }
+    bind_machine(&mut scope, machine, rompath, rom_set, no_verify)?;
 
     engine
         .run_with_scope(&mut scope, source)
+        .map_err(|e| format!("{label}: {e}"))?;
+    Ok(String::new())
+}
+
+/// Evaluate the script file at `path`, pre-binding `m` the same way
+/// [`run_script`] does.
+///
+/// The file is compiled with its path set as the AST source, so `import`
+/// statements resolve relative to the script's directory rather than the
+/// process working directory. That is what lets a script pull in library code
+/// from sibling `.rhai` files. Inline and stdin sources have no file to be
+/// relative to, so their imports keep resolving from the working directory.
+fn run_script_file(
+    path: &Path,
+    machine: Option<&str>,
+    rompath: Option<&str>,
+    rom_set: Option<&str>,
+    no_verify: bool,
+) -> Result<String, String> {
+    let engine = build_engine();
+    let mut scope = Scope::new();
+    bind_machine(&mut scope, machine, rompath, rom_set, no_verify)?;
+
+    let label = path.display().to_string();
+    let ast = engine
+        .compile_file_with_scope(&scope, path.to_path_buf())
+        .map_err(|e| format!("{label}: {e}"))?;
+    engine
+        .run_ast_with_scope(&mut scope, &ast)
         .map_err(|e| format!("{label}: {e}"))?;
     Ok(String::new())
 }
@@ -513,5 +564,30 @@ mod tests {
             json.starts_with('[') && json.contains("exceptions("),
             "{json}"
         );
+    }
+
+    #[test]
+    fn file_imports_resolve_relative_to_script() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "phosphor-script-import-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("lib.rhai");
+        let main = dir.join("main.rhai");
+        std::fs::write(&lib, "fn answer() { 42 }\n").unwrap();
+        std::fs::write(
+            &main,
+            "import \"lib\" as lib;\nif lib::answer() != 42 { throw \"bad import\"; }\n",
+        )
+        .unwrap();
+
+        let result = run_script_file(&main, None, None, None, false);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(result.is_ok(), "{result:?}");
     }
 }
