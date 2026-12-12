@@ -54,6 +54,11 @@ enum Command {
         /// itself; without it every open verifies.
         #[arg(long)]
         no_verify: bool,
+        /// An ELF file of the pre-bound machine's program, so its address
+        /// arguments may be symbols (`"main"`, `"vblank_count+1"`) and
+        /// `"file:line"`s. Repeatable. Same as `m.load_elf(...)`.
+        #[arg(long, value_name = "PATH")]
+        elf: Vec<PathBuf>,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -101,38 +106,23 @@ fn run_command(cmd: Command) -> Result<String, String> {
             rompath_flag,
             rom_set,
             no_verify,
+            elf,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
-            match &run.source {
-                Source::File(path) => run_script_file(
-                    path,
-                    machine.as_deref(),
-                    run.rompath.as_deref(),
-                    rom_set.as_deref(),
-                    no_verify,
-                ),
-                Source::Inline(text) => {
-                    let text = text.clone();
-                    run_script(
-                        "<inline>",
-                        &text,
-                        machine.as_deref(),
-                        run.rompath.as_deref(),
-                        rom_set.as_deref(),
-                        no_verify,
-                    )
-                }
+            let bind = Prebind {
+                machine,
+                rompath: run.rompath,
+                rom_set,
+                no_verify,
+                elf,
+            };
+            match run.source {
+                Source::File(path) => run_script_file(&path, &bind),
+                Source::Inline(text) => run_script("<inline>", &text, &bind),
                 Source::Stdin => {
                     let (label, source) = read_stdin()?;
-                    run_script(
-                        &label,
-                        &source,
-                        machine.as_deref(),
-                        run.rompath.as_deref(),
-                        rom_set.as_deref(),
-                        no_verify,
-                    )
+                    run_script(&label, &source, &bind)
                 }
             }
         }
@@ -335,26 +325,39 @@ fn read_stdin() -> Result<(String, String), String> {
     Ok(("<stdin>".to_string(), text))
 }
 
-/// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
-/// supplied.
-fn bind_machine(
-    scope: &mut Scope,
-    machine: Option<&str>,
-    rompath: Option<&str>,
-    rom_set: Option<&str>,
+/// What `run` was told about the scope it evaluates in: the pre-bound
+/// machine `m` and how to open it.
+#[derive(Default)]
+struct Prebind {
+    machine: Option<String>,
+    rompath: Option<String>,
+    rom_set: Option<String>,
     no_verify: bool,
-) -> Result<(), String> {
-    match (machine, rompath) {
+    elf: Vec<PathBuf>,
+}
+
+/// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
+/// supplied, with its ELF files loaded.
+fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
+    match (bind.machine.as_deref(), bind.rompath.as_deref()) {
         (Some(name), Some(path)) => {
-            let m = match (rom_set, no_verify) {
+            let m = match (bind.rom_set.as_deref(), bind.no_verify) {
                 (Some(set), true) => open_machine_set_lenient(name, path, set)?,
                 (Some(set), false) => open_machine_set(name, path, set)?,
                 (None, true) => open_machine_lenient(name, path)?,
                 (None, false) => open_machine(name, path)?,
             };
+            if !bind.elf.is_empty() {
+                m.borrow_mut().load_elf(&bind.elf)?;
+            }
             scope.push("m", m);
             Ok(())
         }
+        (None, None) if !bind.elf.is_empty() => Err(
+            "--elf loads symbols for the pre-bound `m`, which needs --machine <name> and \
+             <rompath>; a script that opens its own machine calls m.load_elf(path)"
+                .to_string(),
+        ),
         (None, None) => Ok(()),
         _ => Err(
             "both --machine <name> and <rompath> are required to pre-bind `m` \
@@ -364,21 +367,13 @@ fn bind_machine(
     }
 }
 
-/// Evaluate `source`, pre-binding `m` when both `machine` and `rompath` are
-/// supplied. `label` names the source in error messages (`<inline>` or
-/// `<stdin>`). Returns whatever should be written to stdout (empty here — the
-/// script drives its own `print` output).
-fn run_script(
-    label: &str,
-    source: &str,
-    machine: Option<&str>,
-    rompath: Option<&str>,
-    rom_set: Option<&str>,
-    no_verify: bool,
-) -> Result<String, String> {
+/// Evaluate `source` in the scope `bind` describes. `label` names the source
+/// in error messages (`<inline>` or `<stdin>`). Returns whatever should be
+/// written to stdout (empty here: the script drives its own `print` output).
+fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, String> {
     let engine = build_engine();
     let mut scope = Scope::new();
-    bind_machine(&mut scope, machine, rompath, rom_set, no_verify)?;
+    bind_machine(&mut scope, bind)?;
 
     engine
         .run_with_scope(&mut scope, source)
@@ -394,16 +389,10 @@ fn run_script(
 /// process working directory. That is what lets a script pull in library code
 /// from sibling `.rhai` files. Inline and stdin sources have no file to be
 /// relative to, so their imports keep resolving from the working directory.
-fn run_script_file(
-    path: &Path,
-    machine: Option<&str>,
-    rompath: Option<&str>,
-    rom_set: Option<&str>,
-    no_verify: bool,
-) -> Result<String, String> {
+fn run_script_file(path: &Path, bind: &Prebind) -> Result<String, String> {
     let engine = build_engine();
     let mut scope = Scope::new();
-    bind_machine(&mut scope, machine, rompath, rom_set, no_verify)?;
+    bind_machine(&mut scope, bind)?;
 
     let label = path.display().to_string();
     let ast = engine
@@ -555,6 +544,8 @@ mod tests {
             "open_lenient(_: string, _: string) -> Machine throws",
             "open_lenient(_: string, _: string, _: string) -> Machine throws",
             "exceptions(_: &mut Machine, _: i64, _: bool, _: i64) -> Array throws",
+            "read(_: &mut Machine, _: i64, _: string) -> i64 throws",
+            "load_elf(_: &mut Machine, _: string) -> () throws",
         ] {
             assert!(sigs.iter().any(|s| s == want), "{sigs:?}");
         }
@@ -586,8 +577,21 @@ mod tests {
         )
         .unwrap();
 
-        let result = run_script_file(&main, None, None, None, false);
+        let result = run_script_file(&main, &Prebind::default());
         std::fs::remove_dir_all(&dir).ok();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// `--elf` with nothing to load it into is an error, not ignored: a
+    /// script that opens its own machine would otherwise find every name
+    /// unresolved and blame the ELF.
+    #[test]
+    fn elf_without_a_prebound_machine_errors() {
+        let bind = Prebind {
+            elf: vec![PathBuf::from("game.elf")],
+            ..Prebind::default()
+        };
+        let err = run_script("<inline>", "1", &bind).unwrap_err();
+        assert!(err.contains("m.load_elf"), "{err}");
     }
 }

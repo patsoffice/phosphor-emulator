@@ -1,10 +1,8 @@
 //! Tool argument types and the one rule for numbers.
 //!
-//! A JSON number is decimal. A string must carry `0x` or `$` and is hex. A
-//! bare digit string is refused, because the tool cannot know which base the
-//! caller meant: `disasm --watch 0:880001:w` once read `880001` as decimal,
-//! armed a watchpoint at `$D6D81`, and reported zero hits without complaint.
-//! Refusing costs the caller one retry; guessing cost a whole hunt.
+//! A JSON number is decimal. A string must carry `0x` or `$` and is hex,
+//! and a bare digit string is refused: the rule and its reason live in
+//! [`phosphor_symbols::number`], which the script runner shares.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,7 +39,7 @@ impl Num {
     pub fn value(&self, what: &str) -> Result<u64, String> {
         match self {
             Num::Int(v) => Ok(*v),
-            Num::Str(s) => parse_hex_string(s, what),
+            Num::Str(s) => phosphor_symbols::number::hex_string(s, what),
         }
     }
 
@@ -55,30 +53,6 @@ impl Num {
     pub fn byte(&self, what: &str) -> Result<u8, String> {
         let v = self.value(what)?;
         u8::try_from(v).map_err(|_| format!("{what} {v:#X} is not a byte (0 to 255)"))
-    }
-}
-
-fn parse_hex_string(s: &str, what: &str) -> Result<u64, String> {
-    let t = s.trim();
-    let digits = t
-        .strip_prefix("0x")
-        .or_else(|| t.strip_prefix("0X"))
-        .or_else(|| t.strip_prefix('$'));
-    match digits {
-        Some(d) if !d.is_empty() => {
-            let d = d.replace('_', "");
-            u64::from_str_radix(&d, 16)
-                .map_err(|_| format!("{what} {s:?} is not a hex number after its prefix"))
-        }
-        Some(_) => Err(format!("{what} {s:?} has a hex prefix but no digits")),
-        None if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) => Err(format!(
-            "{what} {s:?} is ambiguous: write \"0x{t}\" (or \"${t}\") for hex, or the JSON \
-             number {t} (no quotes) for decimal"
-        )),
-        None => Err(format!(
-            "{what} {s:?} is not a number: use a JSON number for decimal, or a string \
-             starting with 0x or $ for hex"
-        )),
     }
 }
 

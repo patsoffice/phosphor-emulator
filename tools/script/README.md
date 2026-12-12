@@ -29,7 +29,9 @@ which also lets one script open several machines for in-repo A/B comparisons.
 `--rom-set <name>` boots one revision of the pre-bound machine instead of the
 default, matching the three-argument `open`. `--no-verify` boots it without
 CRC32 verification, for modified or development-build ROMs (sizes are still
-enforced), matching `open_lenient`.
+enforced), matching `open_lenient`. `--elf <path>` (repeatable) loads the
+program's ELF files into `m`, so its address arguments can be symbols; see
+[Symbols](#symbols).
 
 ```bash
 # Snapshot galaga after 3100 frames (writes out.png in the current directory)
@@ -131,6 +133,14 @@ accessor.
 | `m.cpu_count()` | `cpu_count` | `int` — number of CPUs on the debug bus |
 | `m.devices()` | `devices` | `[String]`: every device on the bus, in declaration order |
 | `m.device_registers(name)` | `device_registers` | `Map`: that device's registers; empty map for an unknown name |
+| `m.load_elf(path)` / `m.load_elf([path, ...])` | `load_elf` | `()`: read the program's ELF files for symbol addresses, replacing any loaded before. Throws on a file that is missing or not ELF |
+| `m.address(cpu, text)` | `address` | `int`: resolve a string address once, by the rule below. Throws if it does not resolve |
+| `m.symbols()` | `symbols` | `[Map]`: every loaded symbol, by address: `name`, `addr`, `size`, `kind` (`func`, `object`, `label`, `abs`), `global`, `source` (a local's C file, or `()`), `elf` |
+
+Every argument named `addr` above, and the address arguments of the
+[watchpoint](#watchpoints) bindings, also take a **string**; so does
+`set_reg`'s value, for aiming PC or a pointer register at a name. See
+[Symbols](#symbols).
 
 `input`/`input_axis`/`input_relative` take a machine's **stable control name**
 (e.g. galaga's `coin1`, `p1_start`); see a machine's `input_controls()` for the
@@ -271,6 +281,46 @@ if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
 - The machine is left mid-game after a planted call. Start each case from a
   fresh `open`, or from a `load_state` snapshot taken once, rather than running
   on from the stop.
+
+### Symbols
+
+With the program's ELF files loaded (`--elf game.elf` for the pre-bound `m`,
+or `m.load_elf(path)` on a machine the script opened), an address can be
+written as a string instead of an `int`. One script can then run against two
+builds whose routines sit at different addresses:
+
+```rhai
+m.load_elf("build/game.elf");
+m.set_reg(0, "pc", "sis_26bee");
+m.run_until(0, "trap_cell", 10);
+let lo = m.read(0, "tab_lo");
+let entry = m.address(0, "main");     // resolve once, keep the int
+```
+
+A string address is read by the same rule the MCP debugger applies:
+
+- **`file:line`** (`main.c:42`): the lowest address that line's code starts
+  at. Needs an ELF built with `-g`.
+- **A name**, with an optional offset: `vblank_count`, `table+$10`,
+  `main+0x1A`, `buf-2`. The offset is hex with `0x` or `$`; a single digit
+  reads the same in both bases and is allowed bare.
+- **A hex number** with `0x` or `$` (`"0x26BEE"`), so an address that arrives
+  as text, from a generated `import` file say, needs no parsing in the script.
+  Bare digits (`"26BEE"`, `"400010"`) are refused as ambiguous.
+
+A symbol names addresses only on the CPUs that run its file's architecture: an
+M68k ELF names 68000 addresses, never a sound CPU's. The `watch` family acts on
+every CPU, so its string forms resolve on the first CPU the name applies to.
+
+Every failure throws, naming why: no ELF loaded, an unknown name (with
+suggestions), a name defined in more than one file, a CPU the file does not
+apply to. That includes `read` and `disasm`, whose `int` forms return `-1` or
+an empty string for an unmapped address: a misspelled name is a bug in the
+script, not a hole in the memory map.
+
+The table describes the program, not the machine, so it survives `reset` and
+`load_state` and is not saved in a state. Load it again after rebuilding the
+ELF; nothing checks that it matches the ROM.
 
 ### Devices
 

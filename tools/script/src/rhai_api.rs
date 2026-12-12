@@ -12,8 +12,10 @@
 //! honesty depends on keeping it that way.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use phosphor_symbols::{Symbol, Symbols};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, Map};
 
 use phosphor_core::core::debug_hang::HangReport;
@@ -152,13 +154,20 @@ fn register_machine(engine: &mut Engine) {
                 .and_then(|mut s| s.step().map(i64::from).map_err(lock_err))
         },
     );
+    // Every binding that takes an address as an `int` also takes it as a
+    // string: a symbol or `file:line` from the ELF files `load_elf` read, or
+    // a `0x`/`$` hex number. See `DebugSession::address`.
     engine.register_fn(
         "poke",
         |m: &mut Machine, cpu: i64, addr: i64, data: i64| -> Result<bool, Box<EvalAltResult>> {
-            m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
-                s.poke(cpu as usize, addr as u32, data as u8)
-                    .map_err(lock_err)
-            })
+            poke(m, cpu, addr as u32, data)
+        },
+    );
+    engine.register_fn(
+        "poke",
+        |m: &mut Machine, cpu: i64, addr: &str, data: i64| -> Result<bool, Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            poke(m, cpu, addr, data)
         },
     );
     // Bytes to ascending addresses, all or nothing: see
@@ -167,28 +176,45 @@ fn register_machine(engine: &mut Engine) {
         "write_bytes",
         |m: &mut Machine, cpu: i64, addr: i64, bytes: Array| -> Result<(), Box<EvalAltResult>> {
             let bytes = write_bytes_values(bytes)?;
-            write_bytes(m, cpu, addr, &bytes)
+            write_bytes(m, cpu, write_bytes_addr(addr)?, &bytes)
         },
     );
     engine.register_fn(
         "write_bytes",
         |m: &mut Machine, cpu: i64, addr: i64, bytes: Blob| -> Result<(), Box<EvalAltResult>> {
+            write_bytes(m, cpu, write_bytes_addr(addr)?, &bytes)
+        },
+    );
+    engine.register_fn(
+        "write_bytes",
+        |m: &mut Machine, cpu: i64, addr: &str, bytes: Array| -> Result<(), Box<EvalAltResult>> {
+            let bytes = write_bytes_values(bytes)?;
+            let addr = address(m, cpu, addr)?;
+            write_bytes(m, cpu, addr, &bytes)
+        },
+    );
+    engine.register_fn(
+        "write_bytes",
+        |m: &mut Machine, cpu: i64, addr: &str, bytes: Blob| -> Result<(), Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
             write_bytes(m, cpu, addr, &bytes)
         },
     );
     // Register write by the name `regs()` reports it under. May step the
     // machine to the CPU's next instruction boundary first: see
-    // `SessionMut::set_reg`.
+    // `SessionMut::set_reg`. The string form takes an address, for aiming
+    // PC or a pointer register at a symbol.
     engine.register_fn(
         "set_reg",
         |m: &mut Machine, cpu: i64, name: &str, value: i64| -> Result<(), Box<EvalAltResult>> {
-            if cpu < 0 {
-                return Err(format!("no cpu {cpu}").into());
-            }
-            m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
-                s.set_reg(cpu as usize, name, value as u64)
-                    .map_err(lock_err)
-            })
+            set_reg(m, cpu, name, value as u64)
+        },
+    );
+    engine.register_fn(
+        "set_reg",
+        |m: &mut Machine, cpu: i64, name: &str, value: &str| -> Result<(), Box<EvalAltResult>> {
+            let value = address(m, cpu, value)?;
+            set_reg(m, cpu, name, u64::from(value))
         },
     );
     // Run until the CPU is about to execute an address (or any of an array of
@@ -216,16 +242,22 @@ fn register_machine(engine: &mut Engine) {
         "run_until",
         |m: &mut Machine,
          cpu: i64,
+         addr: &str,
+         max_frames: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            run_until(m, cpu, &[addr], max_frames, RunUntilOptions::default())
+        },
+    );
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
          addrs: Array,
          max_frames: i64|
          -> Result<i64, Box<EvalAltResult>> {
-            run_until(
-                m,
-                cpu,
-                &run_until_addrs(addrs)?,
-                max_frames,
-                RunUntilOptions::default(),
-            )
+            let addrs = run_until_addrs(m, cpu, addrs)?;
+            run_until(m, cpu, &addrs, max_frames, RunUntilOptions::default())
         },
     );
     engine.register_fn(
@@ -244,11 +276,24 @@ fn register_machine(engine: &mut Engine) {
         "run_until",
         |m: &mut Machine,
          cpu: i64,
+         addr: &str,
+         max_frames: i64,
+         options: Map|
+         -> Result<i64, Box<EvalAltResult>> {
+            let options = run_until_options(options)?;
+            let addr = address(m, cpu, addr)?;
+            run_until(m, cpu, &[addr], max_frames, options)
+        },
+    );
+    engine.register_fn(
+        "run_until",
+        |m: &mut Machine,
+         cpu: i64,
          addrs: Array,
          max_frames: i64,
          options: Map|
          -> Result<i64, Box<EvalAltResult>> {
-            let addrs = run_until_addrs(addrs)?;
+            let addrs = run_until_addrs(m, cpu, addrs)?;
             let options = run_until_options(options)?;
             run_until(m, cpu, &addrs, max_frames, options)
         },
@@ -304,6 +349,69 @@ fn register_machine(engine: &mut Engine) {
             .disasm(cpu as usize, addr as u32)
             .unwrap_or_default()
     });
+    // The string forms throw on a name that does not resolve rather than
+    // returning the unmapped value: a misspelled symbol is a script bug,
+    // not a hole in the memory map.
+    engine.register_fn(
+        "read",
+        |m: &mut Machine, cpu: i64, addr: &str| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            Ok(m.borrow_mut()
+                .read(cpu as usize, addr)
+                .map_or(-1, i64::from))
+        },
+    );
+    engine.register_fn(
+        "disasm",
+        |m: &mut Machine, cpu: i64, addr: &str| -> Result<String, Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            Ok(m.borrow_mut()
+                .disasm(cpu as usize, addr)
+                .unwrap_or_default())
+        },
+    );
+
+    // --- Symbols ---
+    // The game's ELF files, so the string address forms can name symbols
+    // and `file:line`s. `--elf` loads them for the pre-bound `m`.
+    engine.register_fn(
+        "load_elf",
+        |m: &mut Machine, path: &str| -> Result<(), Box<EvalAltResult>> {
+            m.borrow_mut()
+                .load_elf(&[PathBuf::from(path)])
+                .map_err(|e| e.into())
+        },
+    );
+    engine.register_fn(
+        "load_elf",
+        |m: &mut Machine, paths: Array| -> Result<(), Box<EvalAltResult>> {
+            let paths = paths
+                .into_iter()
+                .map(|p| {
+                    p.into_immutable_string()
+                        .map(|s| PathBuf::from(s.as_str()))
+                        .map_err(|t| format!("load_elf paths must be strings, not {t}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            m.borrow_mut().load_elf(&paths).map_err(|e| e.into())
+        },
+    );
+    // Resolve once, keep the int: the same rule as every string address.
+    engine.register_fn(
+        "address",
+        |m: &mut Machine, cpu: i64, text: &str| -> Result<i64, Box<EvalAltResult>> {
+            address(m, cpu, text).map(i64::from)
+        },
+    );
+    engine.register_fn("symbols", |m: &mut Machine| -> Array {
+        let s = m.borrow();
+        let symbols = s.symbols();
+        symbols
+            .all()
+            .iter()
+            .map(|sym| symbol_to_map(symbols, sym))
+            .collect()
+    });
 
     // --- Devices ---
     // Every `Debuggable` on the board, which is the only way a script reaches
@@ -356,21 +464,49 @@ fn register_machine(engine: &mut Engine) {
     engine.register_fn("cpu_count", |m: &mut Machine| -> i64 {
         m.borrow_mut().cpu_count() as i64
     });
+    // The string forms of the every-CPU watches resolve a symbol on the
+    // first CPU it names something on: see `DebugSession::address_any_cpu`.
     engine.register_fn(
         "watch",
         |m: &mut Machine, addr: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            watch_all(m, addr as u32, kind, WatchpointCondition::Always)
+        },
+    );
+    engine.register_fn(
+        "watch",
+        |m: &mut Machine, addr: &str, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
             watch_all(m, addr, kind, WatchpointCondition::Always)
         },
     );
     engine.register_fn(
         "watch_value",
         |m: &mut Machine, addr: i64, kind: &str, value: i64| -> Result<i64, Box<EvalAltResult>> {
+            watch_all(
+                m,
+                addr as u32,
+                kind,
+                WatchpointCondition::Equals(value as u32),
+            )
+        },
+    );
+    engine.register_fn(
+        "watch_value",
+        |m: &mut Machine, addr: &str, kind: &str, value: i64| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
             watch_all(m, addr, kind, WatchpointCondition::Equals(value as u32))
         },
     );
     engine.register_fn(
         "watch_changed",
         |m: &mut Machine, addr: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            watch_all(m, addr as u32, kind, WatchpointCondition::Changed)
+        },
+    );
+    engine.register_fn(
+        "watch_changed",
+        |m: &mut Machine, addr: &str, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
             watch_all(m, addr, kind, WatchpointCondition::Changed)
         },
     );
@@ -382,28 +518,32 @@ fn register_machine(engine: &mut Engine) {
          mask: i64,
          expected: i64|
          -> Result<i64, Box<EvalAltResult>> {
-            watch_all(
-                m,
-                addr,
-                kind,
-                WatchpointCondition::Bits {
-                    mask: mask as u32,
-                    expected: expected as u32,
-                },
-            )
+            watch_all(m, addr as u32, kind, bits(mask, expected))
+        },
+    );
+    engine.register_fn(
+        "watch_bits",
+        |m: &mut Machine,
+         addr: &str,
+         kind: &str,
+         mask: i64,
+         expected: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
+            watch_all(m, addr, kind, bits(mask, expected))
         },
     );
     engine.register_fn(
         "watch_cpu",
         |m: &mut Machine, cpu: i64, addr: i64, kind: &str| -> Result<(), Box<EvalAltResult>> {
-            let k = parse_kind(kind)?;
-            m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
-                for kind in k {
-                    s.watch_cpu(cpu as usize, addr as u32, kind, WatchpointCondition::Always)
-                        .map_err(lock_err)?;
-                }
-                Ok(())
-            })
+            watch_cpu(m, cpu, addr as u32, kind)
+        },
+    );
+    engine.register_fn(
+        "watch_cpu",
+        |m: &mut Machine, cpu: i64, addr: &str, kind: &str| -> Result<(), Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            watch_cpu(m, cpu, addr, kind)
         },
     );
     engine.register_fn(
@@ -625,24 +765,61 @@ fn run_until(
     })
 }
 
-/// Shared body for the two `write_bytes` overloads. Stricter than `poke`
-/// about its arguments, which truncates them: a negative or too-large address
-/// is an error here, not a wrapped one.
-fn write_bytes(
-    m: &mut Machine,
-    cpu: i64,
-    addr: i64,
-    bytes: &[u8],
-) -> Result<(), Box<EvalAltResult>> {
-    if cpu < 0 {
-        return Err(format!("no cpu {cpu}").into());
-    }
-    let addr = u32::try_from(addr)
-        .map_err(|_| format!("write_bytes address {addr} is outside 0 to $FFFFFFFF"))?;
+/// The CPU index of an address argument written as text.
+fn cpu_index(cpu: i64) -> Result<usize, Box<EvalAltResult>> {
+    usize::try_from(cpu).map_err(|_| format!("no cpu {cpu}").into())
+}
+
+/// Resolve an address argument written as text on `cpu`: a symbol, a
+/// `file:line` or a `0x`/`$` hex number. See [`DebugSession::address`].
+fn address(m: &Machine, cpu: i64, text: &str) -> Result<u32, Box<EvalAltResult>> {
+    let cpu = cpu_index(cpu)?;
+    m.borrow_mut().address(cpu, text).map_err(|e| e.into())
+}
+
+/// [`address`] for the bindings that act on every CPU. See
+/// [`DebugSession::address_any_cpu`].
+fn address_any_cpu(m: &Machine, text: &str) -> Result<u32, Box<EvalAltResult>> {
+    m.borrow_mut().address_any_cpu(text).map_err(|e| e.into())
+}
+
+/// Shared body for the `poke` overloads.
+fn poke(m: &mut Machine, cpu: i64, addr: u32, data: i64) -> Result<bool, Box<EvalAltResult>> {
     m.borrow_mut()
         .mutate()
         .map_err(lock_err)
-        .and_then(|mut s| s.write_bytes(cpu as usize, addr, bytes).map_err(lock_err))
+        .and_then(|mut s| s.poke(cpu as usize, addr, data as u8).map_err(lock_err))
+}
+
+/// Shared body for the `set_reg` overloads.
+fn set_reg(m: &mut Machine, cpu: i64, name: &str, value: u64) -> Result<(), Box<EvalAltResult>> {
+    let cpu = cpu_index(cpu)?;
+    m.borrow_mut()
+        .mutate()
+        .map_err(lock_err)
+        .and_then(|mut s| s.set_reg(cpu, name, value).map_err(lock_err))
+}
+
+/// The address of an `int` form of `write_bytes`. Stricter than `poke`
+/// about its arguments, which truncates them: a negative or too-large
+/// address is an error here, not a wrapped one.
+fn write_bytes_addr(addr: i64) -> Result<u32, Box<EvalAltResult>> {
+    u32::try_from(addr)
+        .map_err(|_| format!("write_bytes address {addr} is outside 0 to $FFFFFFFF").into())
+}
+
+/// Shared body for the `write_bytes` overloads.
+fn write_bytes(
+    m: &mut Machine,
+    cpu: i64,
+    addr: u32,
+    bytes: &[u8],
+) -> Result<(), Box<EvalAltResult>> {
+    let cpu = cpu_index(cpu)?;
+    m.borrow_mut()
+        .mutate()
+        .map_err(lock_err)
+        .and_then(|mut s| s.write_bytes(cpu, addr, bytes).map_err(lock_err))
 }
 
 /// The byte values of the array form of `write_bytes`. Each must be an int
@@ -663,14 +840,19 @@ fn write_bytes_values(bytes: Array) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// The stop addresses of the array forms of `run_until`.
-fn run_until_addrs(addrs: Array) -> Result<Vec<u32>, String> {
+/// The stop addresses of the array forms of `run_until`: ints, or strings
+/// resolved on `cpu` as [`address`] does.
+fn run_until_addrs(m: &Machine, cpu: i64, addrs: Array) -> Result<Vec<u32>, Box<EvalAltResult>> {
     addrs
         .into_iter()
         .map(|a| {
-            a.as_int()
-                .map(|a| a as u32)
-                .map_err(|t| format!("run_until addresses must be integers, not {t}"))
+            if a.is_string() {
+                let text = a.into_immutable_string()?;
+                return address(m, cpu, &text);
+            }
+            a.as_int().map(|a| a as u32).map_err(|t| {
+                format!("run_until addresses must be integers or strings, not {t}").into()
+            })
         })
         .collect()
 }
@@ -707,7 +889,7 @@ fn lock_err(e: String) -> Box<EvalAltResult> {
 /// each requested kind, returning the CPU count.
 fn watch_all(
     m: &mut Machine,
-    addr: i64,
+    addr: u32,
     kind: &str,
     cond: WatchpointCondition,
 ) -> Result<i64, Box<EvalAltResult>> {
@@ -715,10 +897,53 @@ fn watch_all(
     m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
         let mut count = 0;
         for k in kinds {
-            count = s.watch(addr as u32, k, cond).map_err(lock_err)?;
+            count = s.watch(addr, k, cond).map_err(lock_err)?;
         }
         Ok(count as i64)
     })
+}
+
+/// The condition of the `watch_bits` overloads.
+fn bits(mask: i64, expected: i64) -> WatchpointCondition {
+    WatchpointCondition::Bits {
+        mask: mask as u32,
+        expected: expected as u32,
+    }
+}
+
+/// Shared body for the `watch_cpu` overloads.
+fn watch_cpu(m: &mut Machine, cpu: i64, addr: u32, kind: &str) -> Result<(), Box<EvalAltResult>> {
+    let k = parse_kind(kind)?;
+    m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
+        for kind in k {
+            s.watch_cpu(cpu as usize, addr, kind, WatchpointCondition::Always)
+                .map_err(lock_err)?;
+        }
+        Ok(())
+    })
+}
+
+/// One symbol as `symbols()` returns it: `name`, `addr`, `size`, `kind`
+/// (`func`, `object`, `label` or `abs`), `global`, `source` (the C file a
+/// local symbol belongs to, or `()`), and `elf` (the file's path).
+fn symbol_to_map(symbols: &Symbols, sym: &Symbol) -> Dynamic {
+    let mut map = Map::new();
+    map.insert("name".into(), Dynamic::from(sym.name.clone()));
+    map.insert("addr".into(), Dynamic::from(i64::from(sym.addr)));
+    map.insert("size".into(), Dynamic::from(i64::from(sym.size)));
+    map.insert("kind".into(), Dynamic::from(sym.kind.label().to_string()));
+    map.insert("global".into(), Dynamic::from(sym.global));
+    map.insert(
+        "source".into(),
+        sym.source.clone().map_or(Dynamic::UNIT, Dynamic::from),
+    );
+    let elf = symbols
+        .files()
+        .get(sym.file)
+        .map(|f| f.path.display().to_string())
+        .unwrap_or_default();
+    map.insert("elf".into(), Dynamic::from(elf));
+    Dynamic::from(map)
 }
 
 /// Human-readable form of a hit's access source.
@@ -1590,11 +1815,18 @@ mod tests {
             .eval_with_scope::<i64>(&mut scope, "m.run_until(0, [0x9999, 0x1234], 1)")
             .unwrap();
         assert_eq!(frames, 0);
+        // A string element is an address to resolve, so with no ELF loaded
+        // a name is refused for that reason; anything else is the wrong type.
         let err = engine
             .run_with_scope(&mut scope, r#"m.run_until(0, [0x9999, "x"], 1);"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("must be integers"), "{err}");
+        assert!(err.contains("no ELF files"), "{err}");
+        let err = engine
+            .run_with_scope(&mut scope, "m.run_until(0, [0x9999, 1.5], 1);")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be integers or strings"), "{err}");
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! `None`/empty, so scripts can check.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use phosphor_core::core::address_space::DebugRead;
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
@@ -29,6 +29,7 @@ use phosphor_core::core::machine::{
 use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use phosphor_harness::Harness;
 use phosphor_harness::movie::Movie;
+use phosphor_symbols::{Symbols, number};
 
 /// A booted machine plus the read-first inspection state layered on top of it.
 pub struct DebugSession {
@@ -65,6 +66,9 @@ pub struct DebugSession {
     /// a frame boundary. Counted here because a machine has no generic way
     /// to say where in a frame its clock is.
     frame_tick: u64,
+    /// Symbols from the game's ELF files, for address arguments written as
+    /// names; empty until [`load_elf`](Self::load_elf).
+    symbols: Symbols,
 }
 
 /// One exception noticed since boot, with the frame it was noticed in.
@@ -81,8 +85,8 @@ pub struct SeenException {
 /// Render one exception as a single line, mirroring the debugger engine's
 /// `exception_line`: frame, CPU, sequence, kind and label, the faulting PC,
 /// the access for a bus or address error, the saved PC and SR, and the
-/// handler. Plain hex here (the script session has no symbol table, so
-/// addresses cannot resolve to `file:line` the way the engine's do).
+/// handler. Plain hex here: unlike the engine's, these lines are not
+/// labeled from the ELF files, even when a script has loaded them.
 pub fn exception_line(frame: u64, cpu: usize, e: &DebugException) -> String {
     let kind = match e.kind {
         ExceptionKind::Fault => "fault",
@@ -205,6 +209,7 @@ impl DebugSession {
             hang_reports: Vec::new(),
             locked: false,
             frame_tick: 0,
+            symbols: Symbols::default(),
         }
     }
 
@@ -354,6 +359,67 @@ impl DebugSession {
     /// Whether the mutating surface is currently locked.
     pub fn is_locked(&self) -> bool {
         self.locked
+    }
+
+    /// Load the game's ELF files, so address arguments may name symbols and
+    /// `file:line`s; replaces any loaded before. The table describes the
+    /// program rather than the machine, so this is allowed while locked and
+    /// a save state neither carries nor restores it.
+    pub fn load_elf(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        self.symbols = Symbols::load(paths)?;
+        Ok(())
+    }
+
+    /// The symbols from the loaded ELF files; empty until
+    /// [`load_elf`](Self::load_elf).
+    pub fn symbols(&self) -> &Symbols {
+        &self.symbols
+    }
+
+    /// The debug-bus name of `cpu`, which decides the ELF files that name
+    /// its addresses.
+    fn cpu_name(&mut self, cpu: usize) -> Result<String, String> {
+        let bus = self
+            .harness
+            .machine_mut()
+            .debug_bus()
+            .ok_or("this machine has no debug support")?;
+        let cpus = bus.cpus();
+        let count = cpus.len();
+        cpus.get(cpu)
+            .map(|(name, _)| name.to_string())
+            .ok_or_else(|| format!("no cpu {cpu}: this machine has {count}"))
+    }
+
+    /// Resolve an address written as text on `cpu`: a `file:line` (the
+    /// lowest address the line starts at), a symbol expression (`main`,
+    /// `vblank_count+1`, `table-$10`), or a `0x`/`$` hex number. A bare
+    /// digit string is refused as ambiguous, by the same rule the debugger
+    /// engine applies.
+    pub fn address(&mut self, cpu: usize, text: &str) -> Result<u32, String> {
+        let name = self.cpu_name(cpu)?;
+        if let Some(addr) = self.symbols.address(cpu, &name, text)? {
+            return Ok(addr);
+        }
+        let v = number::hex_string(text, "address")?;
+        u32::try_from(v).map_err(|_| format!("address {text:?} does not fit in 32 bits"))
+    }
+
+    /// [`address`](Self::address) for the verbs that act on every CPU (the
+    /// `watch` family): resolved on the first CPU the text names something
+    /// on, so an ELF for the main CPU and one for a sound CPU both work.
+    /// When none resolves it, the error is CPU 0's.
+    pub fn address_any_cpu(&mut self, text: &str) -> Result<u32, String> {
+        let mut first_err = None;
+        for cpu in 0..self.cpu_count().max(1) {
+            match self.address(cpu, text) {
+                Ok(addr) => return Ok(addr),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_err.unwrap_or_default())
     }
 
     /// Wrap an already-booted machine (the in-frontend console binds its *live*

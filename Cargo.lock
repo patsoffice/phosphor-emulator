@@ -1379,6 +1379,7 @@ dependencies = [
  "phosphor-core",
  "phosphor-harness",
  "phosphor-machines",
+ "phosphor-symbols",
  "png",
  "rhai",
  "serde_json",

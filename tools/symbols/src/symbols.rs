@@ -45,7 +45,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    /// The kind as the listings write it: `func`, `object`, `label`, `abs`.
+    pub fn label(self) -> &'static str {
         match self {
             Kind::Func => "func",
             Kind::Object => "object",
@@ -264,6 +265,11 @@ impl Symbols {
         &self.files
     }
 
+    /// Every symbol from every file, sorted by address.
+    pub fn all(&self) -> &[Symbol] {
+        &self.syms
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -331,7 +337,8 @@ impl Symbols {
     /// `file:line` is the lowest address the line starts at, and text that
     /// starts like a name (a letter, `_` or `.`) is a symbol expression for
     /// [`Symbols::resolve`]. `Ok(None)` when it is neither, so the caller
-    /// applies its own rule for numbers.
+    /// applies the rule for numbers ([`crate::number::hex_string`] for
+    /// text).
     pub fn address(&self, cpu: usize, cpu_name: &str, text: &str) -> Result<Option<u32>, String> {
         let t = text.trim();
         if let Some(target) = self.line_target(cpu, cpu_name, t)? {
@@ -356,8 +363,9 @@ impl Symbols {
     pub fn find(&self, cpu: usize, cpu_name: &str, name: &str) -> Result<&Symbol, String> {
         if self.files.is_empty() {
             return Err(format!(
-                "{name:?} looks like a symbol, but no ELF files are loaded: open with elf \
-                 [...], or give the address as a number"
+                "{name:?} looks like a symbol, but no ELF files are loaded: load the game's \
+                 ELF (elf [...] on open, or --elf / m.load_elf in a script), or give the \
+                 address as a number"
             ));
         }
         let all: Vec<&Symbol> = self
@@ -374,7 +382,7 @@ impl Symbols {
             if all.is_empty() {
                 let near = self.suggest(name);
                 return Err(if near.is_empty() {
-                    format!("no symbol {name:?}; the symbols tool lists them")
+                    format!("no symbol {name:?}; symbols lists them")
                 } else {
                     format!("no symbol {name:?}; did you mean {}?", near.join(", "))
                 });
