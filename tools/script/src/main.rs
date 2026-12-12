@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use rhai::Scope;
+use rhai::{Dynamic, Map, Scope};
 
 use phosphor_script::{
     build_engine, open_machine, open_machine_lenient, open_machine_set, open_machine_set_lenient,
@@ -59,6 +59,11 @@ enum Command {
         /// `"file:line"`s. Repeatable. Same as `m.load_elf(...)`.
         #[arg(long, value_name = "PATH")]
         elf: Vec<PathBuf>,
+        /// Set `params.KEY` to the string VALUE in the script. Repeatable;
+        /// an undefined key reads as `()`. For one script that covers
+        /// several targets, since `import` takes only a literal path.
+        #[arg(long, value_name = "KEY=VALUE")]
+        define: Vec<String>,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -107,6 +112,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             rom_set,
             no_verify,
             elf,
+            define,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
@@ -116,6 +122,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 rom_set,
                 no_verify,
                 elf,
+                params: parse_defines(&define)?,
             };
             match run.source {
                 Source::File(path) => run_script_file(&path, &bind),
@@ -326,7 +333,7 @@ fn read_stdin() -> Result<(String, String), String> {
 }
 
 /// What `run` was told about the scope it evaluates in: the pre-bound
-/// machine `m` and how to open it.
+/// machine `m` and how to open it, and the `params` map.
 #[derive(Default)]
 struct Prebind {
     machine: Option<String>,
@@ -334,6 +341,40 @@ struct Prebind {
     rom_set: Option<String>,
     no_verify: bool,
     elf: Vec<PathBuf>,
+    params: Map,
+}
+
+/// The `params` map from `--define KEY=VALUE` arguments. Values stay
+/// strings: the script converts what it needs (`parse_int`, or a string
+/// address, which the address bindings take as is). A key given twice is
+/// an error rather than a silent winner, as with the rompath.
+fn parse_defines(defines: &[String]) -> Result<Map, String> {
+    let mut params = Map::new();
+    for d in defines {
+        let (key, value) = d
+            .split_once('=')
+            .ok_or_else(|| format!("--define {d:?} needs the form KEY=VALUE"))?;
+        if key.is_empty() {
+            return Err(format!("--define {d:?} has an empty key"));
+        }
+        if params
+            .insert(key.into(), Dynamic::from(value.to_string()))
+            .is_some()
+        {
+            return Err(format!("--define {key} given twice"));
+        }
+    }
+    Ok(params)
+}
+
+/// The scope a `run` evaluates in: `params` always (empty without
+/// `--define`, so `params.x` reads `()` rather than failing on an unknown
+/// variable), and `m` when a machine is pre-bound.
+fn scope_for(bind: &Prebind) -> Result<Scope<'static>, String> {
+    let mut scope = Scope::new();
+    scope.push_constant("params", bind.params.clone());
+    bind_machine(&mut scope, bind)?;
+    Ok(scope)
 }
 
 /// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
@@ -372,8 +413,7 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
 /// written to stdout (empty here: the script drives its own `print` output).
 fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, String> {
     let engine = build_engine();
-    let mut scope = Scope::new();
-    bind_machine(&mut scope, bind)?;
+    let mut scope = scope_for(bind)?;
 
     engine
         .run_with_scope(&mut scope, source)
@@ -381,8 +421,8 @@ fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, Strin
     Ok(String::new())
 }
 
-/// Evaluate the script file at `path`, pre-binding `m` the same way
-/// [`run_script`] does.
+/// Evaluate the script file at `path` in the same scope [`run_script`]
+/// builds.
 ///
 /// The file is compiled with its path set as the AST source, so `import`
 /// statements resolve relative to the script's directory rather than the
@@ -391,8 +431,7 @@ fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, Strin
 /// relative to, so their imports keep resolving from the working directory.
 fn run_script_file(path: &Path, bind: &Prebind) -> Result<String, String> {
     let engine = build_engine();
-    let mut scope = Scope::new();
-    bind_machine(&mut scope, bind)?;
+    let mut scope = scope_for(bind)?;
 
     let label = path.display().to_string();
     let ast = engine
@@ -580,6 +619,55 @@ mod tests {
         let result = run_script_file(&main, &Prebind::default());
         std::fs::remove_dir_all(&dir).ok();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn defines_become_string_params() {
+        let params = parse_defines(&args(&["target=ours", "entry=0x26BEE", "expr=a=b"])).unwrap();
+        let get = |k: &str| params[k].clone().into_string().unwrap();
+        assert_eq!(get("target"), "ours");
+        assert_eq!(get("entry"), "0x26BEE", "values stay strings");
+        assert_eq!(get("expr"), "a=b", "only the first = splits");
+    }
+
+    #[test]
+    fn malformed_and_repeated_defines_error() {
+        let err = parse_defines(&args(&["target"])).unwrap_err();
+        assert!(err.contains("KEY=VALUE"), "{err}");
+        let err = parse_defines(&args(&["=ours"])).unwrap_err();
+        assert!(err.contains("empty key"), "{err}");
+        let err = parse_defines(&args(&["t=a", "t=b"])).unwrap_err();
+        assert!(err.contains("given twice"), "{err}");
+    }
+
+    /// `params` is in scope for every source form, with or without
+    /// `--define`, and an undefined key reads as `()` so a script can
+    /// default it.
+    #[test]
+    fn scripts_see_params() {
+        let bind = Prebind {
+            params: parse_defines(&args(&["target=ours"])).unwrap(),
+            ..Prebind::default()
+        };
+        let script = r#"
+            if params.target != "ours" { throw "target"; }
+            if params.missing != () { throw "missing"; }
+            let t = params.other ?? "rom";
+            if t != "rom" { throw "default"; }
+        "#;
+        assert_eq!(run_script("<inline>", script, &bind), Ok(String::new()));
+
+        let dir =
+            std::env::temp_dir().join(format!("phosphor-script-params-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("params.rhai");
+        std::fs::write(&file, script).unwrap();
+        let result = run_script_file(&file, &bind);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(result, Ok(String::new()));
+
+        let none = run_script("<inline>", "params.len()", &Prebind::default());
+        assert_eq!(none, Ok(String::new()), "an empty map without --define");
     }
 
     /// `--elf` with nothing to load it into is an error, not ignored: a

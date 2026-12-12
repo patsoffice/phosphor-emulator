@@ -87,6 +87,32 @@ library code can live in sibling `.rhai` files next to the script that uses
 it. Inline (`-e`) and stdin (`-`) sources have no file to be relative to, so
 their imports resolve from the process working directory.
 
+### Parameters
+
+`--define KEY=VALUE` (repeatable) sets `params.KEY` to the string `VALUE`.
+`import` takes only a literal path, so this is how one script covers several
+targets:
+
+```bash
+phosphor-script run diff.rhai --machine marblemadness ~/roms --define target=ours
+```
+
+```rhai
+let entry = if params.target == "ours" { "sis_26bee" } else { 0x26BEE };
+let frames = params.frames ?? "10";     // an undefined key reads as ()
+m.run_until(0, entry, parse_int(frames));
+```
+
+- Values are strings. Convert with `parse_int`, or pass a `0x`/`$` hex string
+  straight to an address binding, which reads it as an address (see
+  [Symbols](#symbols)).
+- `params` is always defined, as an empty map without `--define`, and is a
+  constant. The script's own `fn`s and the top level of an imported module
+  see it; a function defined *in* an imported module does not, so pass it
+  what it needs as an argument.
+- A malformed `--define` or a key given twice is an error, not a silent
+  winner.
+
 ## API
 
 The surface observes and drives a machine: memory read/poke, CPU pc/regs and
