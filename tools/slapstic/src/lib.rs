@@ -1,30 +1,46 @@
-//! Slapstic homebrew encoder: bank layouts plus validated switch sequences.
+//! Slapstic homebrew encoder: bank layouts plus proven switch trampolines.
 //!
-//! The Slapstic only watches address lines, so switching banks is a matter of
-//! *reading* the right addresses in the right order: a direct select is one
-//! read, the alternate sequence is four, the bitwise sequence is a load plus
+//! Every Slapstic presents one of four 8 KB banks in its window, and it only
+//! watches address lines, so switching banks is a matter of *accessing* the
+//! right addresses in the right order: a direct select is a re-arm plus one
+//! access, the alternate sequence is four, the bitwise sequence is a load plus
 //! one access per bit plus a commit. This crate derives those addresses from
-//! the same [`SlapsticConfig`] matchers the emulator's FSM matches, then
-//! proves each sequence against the real [`Slapstic`] state machine before
-//! emitting anything, so a plan the model rejects never reaches an image.
+//! the same [`SlapsticConfig`] matchers the emulator's FSM matches and checks
+//! them against the real [`Slapstic`] state machine ([`plan_switch`]).
 //!
-//! The cost menu, per switch: direct is two bus accesses (arm + select) and
-//! always works; alternate is five; bitwise is six to eight depending on how
-//! many bits need setting. [`SwitchMode::Auto`] picks direct. Alternate and
-//! bitwise exist because the game may already drive those sequences (the
-//! Marble attract loop leaves the chip mid-sequence more often than the
-//! disassembly suggests), and because the round-trip test exercises every
-//! mode on real hardware semantics.
+//! That check is necessary and not sufficient, because the chip sees *every*
+//! bus cycle, prefetches and dummy cycles included, not just the reads a
+//! trampoline means to make. So [`encode`] turns each plan into machine code at
+//! its final address outside the window and runs it on the emulator's own
+//! CPU core, feeding every cycle to the chip, from every state a game can
+//! leave the chip in ([`place`]). It pads with NOPs where a prefetch would land
+//! on a matcher, and refuses what no padding fixes. Nothing is emitted unless
+//! every trampoline passes, so the output banks as laid out wherever the model
+//! is correct.
 //!
-//! A trampoline runs its reads and returns; the caller jumps into the new
-//! bank. Trampolines must execute from fixed (unbanked) program ROM: the
-//! reads re-map the window as they run, so code fetched from the window
-//! would change meaning mid-trampoline. The emitted assembly says so in its
-//! header comment, and the round-trip test runs its trampolines from fixed
-//! ROM for exactly this reason.
+//! The cost menu, per switch: direct is two accesses and always works;
+//! bitwise is six to eight depending on how many bits need setting; alternate
+//! needs three consecutive bus cycles, which the 68010 can do with `cmpm` and
+//! a prefetch on the right address, and this encoder has no 6809 shape for
+//! (see [`PlanError::Unsupported`]). [`SwitchMode::Auto`] picks
+//! direct. The others exist because a game may already drive those sequences,
+//! and because the round-trip test exercises every mode.
+//!
+//! A trampoline runs its accesses and returns; the caller jumps into the new
+//! bank. Trampolines must execute from program ROM outside the window that
+//! stays mapped while they run (on System 1 the fixed program ROM; on Empire
+//! Strikes Back, whose `$A000-$FFFF` is itself banked, a bank the caller is
+//! not switching): the accesses re-map the window as they run, so code
+//! fetched from it would change meaning mid-trampoline. [`encode`] refuses a
+//! block that overlaps the window.
 //!
 //! [`Slapstic`]: phosphor_core::device::slapstic::Slapstic
 //! [`SlapsticConfig`]: phosphor_core::device::slapstic::SlapsticConfig
+
+pub mod place;
+pub mod sim;
+
+pub use place::{Block, Placed, source};
 
 use phosphor_core::device::slapstic::{Matcher, Slapstic, SlapsticConfig};
 
@@ -59,6 +75,62 @@ impl Chip {
             Chip::C108 => &phosphor_core::device::slapstic::SLAPSTIC_108,
         }
     }
+
+    /// The CPU on the board this chip's window geometry describes: the 101
+    /// as wired on Empire Strikes Back, the others on System 1.
+    pub fn cpu(self) -> Cpu {
+        match self {
+            Chip::C101 => Cpu::M6809,
+            Chip::C103 | Chip::C108 => Cpu::M68010,
+        }
+    }
+
+    /// The chip for a part number, if it is one this crate supports.
+    pub fn from_number(n: u16) -> Option<Chip> {
+        match n {
+            101 => Some(Chip::C101),
+            103 => Some(Chip::C103),
+            108 => Some(Chip::C108),
+            _ => None,
+        }
+    }
+}
+
+/// The CPU a trampoline is generated for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cpu {
+    /// System 1's MC68010.
+    M68010,
+    /// Empire Strikes Back's MC6809.
+    M6809,
+}
+
+impl Cpu {
+    pub fn name(self) -> &'static str {
+        match self {
+            Cpu::M68010 => "MC68010",
+            Cpu::M6809 => "MC6809",
+        }
+    }
+
+    /// One past the highest address the CPU drives.
+    pub(crate) fn address_limit(self) -> u32 {
+        match self {
+            Cpu::M68010 => 0x0100_0000,
+            Cpu::M6809 => 0x1_0000,
+        }
+    }
+
+    /// Top of the stack the simulation runs on: the board's work RAM, so the
+    /// stack cycles the chip sees are the ones it will see on the board.
+    pub(crate) fn stack(self) -> u32 {
+        match self {
+            // System 1 work RAM, 0x400000-0x401FFF.
+            Cpu::M68010 => 0x0040_2000,
+            // Empire Strikes Back work RAM, 0x0000-0x2FFF.
+            Cpu::M6809 => 0x3000,
+        }
+    }
 }
 
 /// Which switch mechanism a trampoline uses.
@@ -79,6 +151,7 @@ pub enum SwitchMode {
 
 /// One requested bank switch: the trampoline this request produces ends on
 /// `to_bank` no matter which state the FSM is in when it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchRequest {
     /// Trampoline label stem, e.g. `"boss_intro"`.
     pub name: String,
@@ -88,21 +161,19 @@ pub struct SwitchRequest {
     pub mode: SwitchMode,
 }
 
-/// A validated switch: the addresses to read, in order, plus 68k source.
+/// A switch whose addresses pass the state machine: the plan [`encode`] turns
+/// into code and proves on the bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trampoline {
-    /// Trampoline label stem, as requested.
+    /// Trampoline label, the request's stem plus the mode.
     pub name: String,
     /// Mechanism synthesized.
     pub mode: SwitchMode,
-    /// Bank the window presents after the last read.
+    /// Bank the window presents after the last access.
     pub to_bank: u8,
-    /// Bus addresses to read in order, starting from any FSM state, each
-    /// paired with the sequence step it performs (for the asm comments).
+    /// Bus addresses to access in order, starting from any FSM state, each
+    /// paired with the sequence step it performs.
     pub addrs: Vec<(u32, &'static str)>,
-    /// 68k gas-syntax source: one `move.b` per address, then `rts`.
-    /// Assemble and link it into fixed (unbanked) program ROM.
-    pub asm: String,
 }
 
 /// Four 8 KB banks; bank `i` decodes at flat offsets
@@ -115,8 +186,9 @@ pub struct BankImage {
 pub struct EncodedImage {
     /// The flat 32 KB slapstic ROM image: bank `i` at `i * 0x2000`.
     pub flat: Vec<u8>,
-    /// One validated trampoline per requested switch, in request order.
-    pub trampolines: Vec<Trampoline>,
+    /// The trampoline block, one proven trampoline per requested switch in
+    /// request order, to load at its `org` outside the window.
+    pub block: Block,
 }
 
 /// A plan the encoder refused to emit.
@@ -144,6 +216,34 @@ pub enum PlanError {
         /// FSM state the simulation actually holds.
         state: &'static str,
     },
+    /// The chip cannot be driven through this mode from straight-line code on
+    /// its CPU.
+    Unsupported {
+        /// The chip's part number.
+        chip: u16,
+        /// The mode asked for.
+        mode: &'static str,
+        /// Why not.
+        why: &'static str,
+    },
+    /// The trampoline block would overlap the banked window or run past the
+    /// top of the address space.
+    BadOrigin {
+        /// First byte of the offending trampoline.
+        start: u32,
+        /// One past its last byte.
+        end: u32,
+        /// The window, `[lo, hi)`.
+        window: (u32, u32),
+    },
+    /// No padding up to the limit made the trampoline work on the bus from
+    /// every entry state.
+    NoPlacement {
+        /// The trampoline's label.
+        name: String,
+        /// Where it was being placed.
+        entry: u32,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -163,30 +263,46 @@ impl std::fmt::Display for PlanError {
                 "switch to bank {to_bank} rejected after access {at_step}: \
                  holding bank {bank} in state '{state}'"
             ),
+            PlanError::Unsupported { chip, mode, why } => {
+                write!(f, "chip 137412-{chip} has no {mode} trampoline: {why}")
+            }
+            PlanError::BadOrigin { start, end, window } => write!(
+                f,
+                "a trampoline at 0x{start:X}-0x{:X} would overlap the banked window \
+                 0x{:X}-0x{:X} or run off the address space; put the block in fixed \
+                 program ROM",
+                end - 1,
+                window.0,
+                window.1 - 1
+            ),
+            PlanError::NoPlacement { name, entry } => write!(
+                f,
+                "{name} at 0x{entry:X}: no padding made it switch from every entry \
+                 state on the bus; try another origin"
+            ),
         }
     }
 }
 
 impl std::error::Error for PlanError {}
 
-/// Encode a cartridge: validate every requested switch against the modeled
-/// FSM, then lay the banks flat. Nothing is emitted unless every plan
-/// passes, so a returned image banks exactly as requested wherever the
-/// model is correct.
+/// Encode a cartridge: lay the banks flat, and place every requested switch
+/// as a trampoline from `org` outside the window, each proven on the CPU
+/// core from every entry state. Nothing is emitted unless every trampoline
+/// passes, so a returned image banks exactly as requested wherever the model
+/// is correct.
 pub fn encode(
     chip: Chip,
     banks: &BankImage,
     switches: &[SwitchRequest],
+    org: u32,
 ) -> Result<EncodedImage, PlanError> {
-    let trampolines = switches
-        .iter()
-        .map(|s| plan_switch(chip, s))
-        .collect::<Result<Vec<_>, _>>()?;
+    let block = place::place(chip, org, switches)?;
     let mut flat = vec![0u8; 0x8000];
     for (i, bank) in banks.banks.iter().enumerate() {
         flat[i * 0x2000..(i + 1) * 0x2000].copy_from_slice(bank);
     }
-    Ok(EncodedImage { flat, trampolines })
+    Ok(EncodedImage { flat, block })
 }
 
 /// Synthesize and validate one bank switch.
@@ -206,11 +322,8 @@ pub fn plan_switch(chip: Chip, req: &SwitchRequest) -> Result<Trampoline, PlanEr
     };
     let raw: Vec<u32> = addrs.iter().map(|(a, _)| *a).collect();
     validate(chip, req.to_bank, &raw)?;
-    let name = format!("{}_{}", req.name, mode_label(mode));
-    let asm = render_asm(chip, mode, req.to_bank, &addrs, &name);
     Ok(Trampoline {
-        name,
-        asm,
+        name: format!("{}_{}", req.name, mode_label(mode)),
         mode,
         to_bank: req.to_bank,
         addrs,
@@ -253,7 +366,7 @@ fn pick(
 
 /// The banked window, derived from the bare in-window matcher: its value is
 /// the window base, and the mask's complement is the span.
-fn window(cfg: &'static SlapsticConfig) -> (u32, u32) {
+pub(crate) fn window(cfg: &'static SlapsticConfig) -> (u32, u32) {
     let start = cfg.inside.value;
     let end = start + !cfg.inside.mask + 1;
     (start, end)
@@ -474,40 +587,6 @@ fn mode_label(mode: SwitchMode) -> &'static str {
     }
 }
 
-fn mode_noun(mode: SwitchMode) -> &'static str {
-    match mode {
-        SwitchMode::Auto | SwitchMode::Direct => "direct",
-        SwitchMode::Alternate => "alternate",
-        SwitchMode::Bitwise => "bitwise",
-    }
-}
-
-/// Render the trampoline as 68k gas-syntax source: one absolute read per
-/// address, then `rts`. MIT syntax (no register prefixes), matching the
-/// sisyphus crt0 style.
-fn render_asm(
-    chip: Chip,
-    mode: SwitchMode,
-    to_bank: u8,
-    addrs: &[(u32, &'static str)],
-    name: &str,
-) -> String {
-    let mut out = format!(
-        "| Slapstic bank switch: bank {to_bank} via {} (chip 137412-{}).\n\
-         | Enter with jsr from fixed (unbanked) program ROM. Clobbers d0.\n\
-         | The reads below are the whole switch; the caller jumps into the\n\
-         | new bank on return. Do not execute this from the banked window.\n\
-         {name}:\n",
-        mode_noun(mode),
-        chip.number(),
-    );
-    for (addr, what) in addrs {
-        out.push_str(&format!("    move.b 0x{addr:08X},d0 | {what}\n"));
-    }
-    out.push_str("    rts\n");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,26 +771,59 @@ mod tests {
                 mode: SwitchMode::Bitwise,
             },
         ];
-        let img = encode(Chip::C103, &banks, &switches).unwrap();
+        let img = encode(Chip::C103, &banks, &switches, 0x1_0000).unwrap();
         assert_eq!(img.flat.len(), 0x8000);
         for (i, bank) in banks.banks.iter().enumerate() {
             assert_eq!(&img.flat[i * 0x2000..(i + 1) * 0x2000], bank);
         }
-        assert_eq!(img.trampolines.len(), 2);
-        assert_eq!(img.trampolines[0].name, "to_zero_direct");
-        assert!(img.trampolines[1].asm.contains("rts"));
-        assert!(img.trampolines[1].asm.contains("137412-103"));
+        let t = &img.block.trampolines;
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].name, "to_zero_direct");
+        assert_eq!(t[0].entry, 0x1_0000);
+        assert_eq!(t[1].entry, 0x1_0000 + t[0].code.len() as u32, "contiguous");
+        assert_eq!(
+            img.block.bytes,
+            [t[0].code.as_slice(), t[1].code.as_slice()].concat()
+        );
+        let src = source(Chip::C103, &img.block);
+        assert!(src.contains("to_three_bit:") && src.contains("137412-103"));
     }
 
-    /// The asm names every address the trampoline reads, so eyeballing the
-    /// emitted source against the validated list is a diff, not a reading.
+    /// What the bus check accepts, for every chip, mode and bank: everything
+    /// but the 101's alternate sequence, which straight-line 6809 code
+    /// cannot drive.
     #[test]
-    fn asm_covers_every_planned_access() {
-        let t = plan_switch(Chip::C103, &req(1, SwitchMode::Alternate)).unwrap();
-        for (addr, _) in &t.addrs {
-            let hex = format!("{addr:08X}");
-            assert!(t.asm.contains(&hex), "trampoline asm is missing {hex}");
+    fn every_supported_switch_places_and_proves_on_the_bus() {
+        for chip in CHIPS {
+            let org = match chip.cpu() {
+                Cpu::M68010 => 0x1_0000,
+                Cpu::M6809 => 0xC000,
+            };
+            for mode in MODES {
+                for bank in 0..4u8 {
+                    let r = place::place(chip, org, &[req(bank, mode)]);
+                    if chip == Chip::C101 && mode == SwitchMode::Alternate {
+                        assert!(matches!(r, Err(PlanError::Unsupported { .. })), "{r:?}");
+                        continue;
+                    }
+                    let b = r.unwrap_or_else(|e| panic!("{chip:?} {mode:?} bank {bank}: {e}"));
+                    let t = &b.trampolines[0];
+                    eprintln!(
+                        "{chip:?} {mode:?} bank {bank}: {} bytes, pad {}",
+                        t.code.len(),
+                        t.pad
+                    );
+                }
+            }
         }
-        assert!(t.asm.contains("Do not execute this from the banked window"));
+    }
+
+    /// The block has to sit outside the window it switches.
+    #[test]
+    fn a_block_in_the_window_is_refused() {
+        let r = place::place(Chip::C103, 0x8_0000, &[req(0, SwitchMode::Direct)]);
+        assert!(matches!(r, Err(PlanError::BadOrigin { .. })), "{r:?}");
+        let r = place::place(Chip::C101, 0x9F00, &[req(0, SwitchMode::Direct)]);
+        assert!(matches!(r, Err(PlanError::BadOrigin { .. })), "{r:?}");
     }
 }
