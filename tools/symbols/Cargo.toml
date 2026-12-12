@@ -1,0 +1,20 @@
+[package]
+name = "phosphor-symbols"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "phosphor_symbols"
+path = "src/lib.rs"
+
+[features]
+# `test_elf`: builds small M68k ELF files with a chosen symbol table, for
+# tests in this crate and its dependents that need symbols without a cross
+# compiler. Enable it from a dev-dependency only.
+test-elf = []
+
+[dependencies]
+object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
+# DWARF line tables and call frame information from the game's ELF files,
+# for source lines, file:line breakpoints and `where`. Pure Rust.
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }

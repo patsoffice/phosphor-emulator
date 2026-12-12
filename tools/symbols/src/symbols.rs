@@ -327,6 +327,29 @@ impl Symbols {
         u32::try_from(addr).map_err(|_| format!("{expr} is outside the 32-bit address space"))
     }
 
+    /// Resolve an address written as text, the rule every tool shares: a
+    /// `file:line` is the lowest address the line starts at, and text that
+    /// starts like a name (a letter, `_` or `.`) is a symbol expression for
+    /// [`Symbols::resolve`]. `Ok(None)` when it is neither, so the caller
+    /// applies its own rule for numbers.
+    pub fn address(&self, cpu: usize, cpu_name: &str, text: &str) -> Result<Option<u32>, String> {
+        let t = text.trim();
+        if let Some(target) = self.line_target(cpu, cpu_name, t)? {
+            return Ok(Some(target.addrs[0]));
+        }
+        if !t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') {
+            return Ok(None);
+        }
+        self.resolve(cpu, cpu_name, t).map(Some).map_err(|e| {
+            // "FF" reads as a name; say how to write it as a number.
+            if t.chars().all(|c| c.is_ascii_hexdigit()) {
+                format!("{e}; for the hex number write \"0x{t}\"")
+            } else {
+                e
+            }
+        })
+    }
+
     /// The symbol called `name` on a CPU. A name defined more than once is
     /// resolved to its one global definition, or refused with the
     /// candidates listed.
@@ -472,13 +495,9 @@ fn parse_offset(s: &str, expr: &str) -> Result<i64, String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/common/elf.rs"]
-mod test_elf;
-
-#[cfg(test)]
 mod tests {
-    use super::test_elf::{Sym, build};
     use super::*;
+    use crate::test_elf::{Sym, build};
 
     const M68K: &str = "M68010";
 

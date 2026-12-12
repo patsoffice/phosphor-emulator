@@ -19,8 +19,7 @@ use phosphor_debugger::args::Num;
 use phosphor_debugger::engine::{Until, WatchKind};
 use phosphor_debugger::{Boot, Engine, Out};
 
-#[path = "common/elf.rs"]
-mod elf;
+use phosphor_symbols::test_elf as elf;
 
 const IMAGE_LEN: usize = 0x88000;
 

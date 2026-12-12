@@ -485,7 +485,7 @@ Each has its own beads child with the details.
   `PHOSPHOR_SKYHOOK_ZIP` if set, screenshots, and checks `run_to_frame`
   reproduces the same PC as a straight run.
 - **`.3`:** symbol lookup against an ELF fixture the tests assemble byte by
-  byte (`tools/mcp/tests/common/elf.rs`), so neither a cross compiler nor a
+  byte (`tools/symbols/src/test_elf.rs`), so neither a cross compiler nor a
   checked-in binary is needed. The ROM-gated Skyhook test also opens the
   build's own `game.elf` and `bios.elf` when they sit beside the zip.
 - **Gates:** `cargo fmt`, the exact CI clippy line, `cargo test -p

@@ -14,8 +14,7 @@ use phosphor_debugger::args::Num;
 use phosphor_debugger::engine::{MAX_HITS, MAX_READ, MAX_TRACE, Stop, Until, WatchKind};
 use phosphor_debugger::{Boot, Engine, Out};
 
-#[path = "common/elf.rs"]
-mod elf;
+use phosphor_symbols::test_elf as elf;
 
 use elf::Sym;
 

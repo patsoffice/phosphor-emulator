@@ -1259,12 +1259,12 @@ name = "phosphor-debugger"
 version = "0.1.0"
 dependencies = [
  "base64",
- "gimli",
  "log",
  "object",
  "phosphor-core",
  "phosphor-machines",
  "phosphor-script",
+ "phosphor-symbols",
  "schemars",
  "serde",
  "serde_json",
@@ -1401,6 +1401,14 @@ dependencies = [
  "phosphor-machines",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "phosphor-symbols"
+version = "0.1.0"
+dependencies = [
+ "gimli",
+ "object",
 ]
 
 [[package]]

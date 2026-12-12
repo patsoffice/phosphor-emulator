@@ -14,8 +14,7 @@ use phosphor_core::core::watchpoint::WatchpointCondition;
 use phosphor_debugger::engine::WatchKind;
 use phosphor_debugger::{Boot, Engine, Out};
 
-#[path = "common/elf.rs"]
-mod elf;
+use phosphor_symbols::test_elf as elf;
 
 use elf::Sym;
 

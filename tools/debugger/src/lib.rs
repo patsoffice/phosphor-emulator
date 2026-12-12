@@ -9,10 +9,9 @@
 //! - [`args`]: the number rule (decimal JSON numbers, `0x`/`$` hex strings,
 //!   bare digit strings refused).
 //! - [`engine`]: every tool as a synchronous method on one booted machine.
-//! - [`symbols`]: names from the game's ELF files, for labels and address
-//!   arguments.
-//! - [`lines`]: DWARF line tables and call frame information from the same
-//!   files, for source lines, `file:line` breakpoints and `where`.
+//! - [`symbols`] and [`lines`]: names and source lines from the game's ELF
+//!   files, re-exported from `phosphor-symbols`, which the script runner
+//!   shares.
 //! - [`tools`]: every tool by name, its argument type, and [`tools::dispatch`],
 //!   which runs a call that arrives as a name and JSON arguments.
 //! - [`remote`]: the debug socket that carries those calls between
@@ -20,9 +19,9 @@
 
 pub mod args;
 pub mod engine;
-pub mod lines;
 pub mod remote;
-pub mod symbols;
 pub mod tools;
+
+pub use phosphor_symbols::{lines, symbols};
 
 pub use engine::{Boot, Engine, FrameHook, HostBuild, HostEvent, Out, ToolResult};

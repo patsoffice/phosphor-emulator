@@ -1269,27 +1269,14 @@ impl Engine {
         let Num::Str(s) = n else {
             return n.addr(what);
         };
-        let t = s.trim();
-        if let Some(target) = self
+        match self
             .symbols
-            .line_target(cpu, self.cpu_name(cpu), t)
+            .address(cpu, self.cpu_name(cpu), s)
             .map_err(|e| format!("{what}: {e}"))?
         {
-            return Ok(target.addrs[0]);
+            Some(addr) => Ok(addr),
+            None => n.addr(what),
         }
-        if !t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') {
-            return n.addr(what);
-        }
-        self.symbols
-            .resolve(cpu, self.cpu_name(cpu), t)
-            .map_err(|e| {
-                // "FF" reads as a name; say how to write it as a number.
-                if t.chars().all(|c| c.is_ascii_hexdigit()) {
-                    format!("{what}: {e}; for the hex number write \"0x{t}\"")
-                } else {
-                    format!("{what}: {e}")
-                }
-            })
     }
 
     // ----- tools -------------------------------------------------------------
