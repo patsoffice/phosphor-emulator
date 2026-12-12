@@ -334,6 +334,74 @@ machine no longer holds. And the log is only as complete as the window is
 quiet: coin-ups and input change which sequences the game drives, so a
 reference trace names its inputs (this one uses none — a bare boot).
 
+## Slapstic encode: `slapstic-encode`
+
+The other direction, for homebrew. Every Slapstic presents one of four 8 KB
+banks in its window, and the chip switches when the CPU touches a sequence of
+addresses. `slapstic-encode` lays your four banks into the flat 32 KB image
+and generates one bank-switch subroutine (a trampoline) per `--switch`:
+
+```sh
+disasm slapstic-encode --chip 103 \
+    --banks b0.bin b1.bin b2.bin b3.bin \
+    --switch intro=0 --switch level=1:alt --switch boss=3:bit \
+    --org 0x10000 --out-image slap.bin --out-code tramp.bin --out-source tramp.s
+```
+
+```text
+137412-103 (MC68010): 3 trampoline(s), 148 bytes at 0x10000-0x10093 -> tramp.bin
+  0x010000  intro_direct             bank 0   14 bytes
+  0x01000E  level_alt                bank 1   84 bytes, 28 NOP(s) to keep prefetches off the matchers
+  0x010062  boss_bit                 bank 3   50 bytes
+flat image: 32768 bytes -> slap.bin
+source: tramp.s
+```
+
+- **--chip** is the part number: 101 (Empire Strikes Back's MC6809 board),
+  103 (Marble Madness) or 108 (Road Runner), both on System 1's MC68010.
+- **--switch NAME=BANK[:MODE]** names the subroutine and the bank it leaves
+  the window on, from any state the game left the chip in. The mode is
+  `direct` (the default and the cheapest), `bit` or `alt`.
+- **--org** is where the trampoline block goes: program ROM outside the
+  slapstic window, which stays mapped while a trampoline runs.
+- **--banks** is optional; without it only the trampolines are generated.
+  Short bank files are padded with `0xFF`.
+
+Load `tramp.bin` at `--org` and `jsr` to an entry; when it returns, the
+window holds the new bank. `tramp.s` is the same block as assembler source.
+It is written as data directives (`.byte` for the 68010, `fcb` for the
+6809) with each instruction's mnemonic in a comment. That way an assembler
+cannot change any instruction's size or address.
+
+The exact addresses matter because the chip decodes every bus cycle, not
+only the reads a trampoline means to make: instruction fetches, stack
+accesses and the 6809's dummy cycles at `$FFFF` all reach it. Checking the
+address sequence alone is not enough. The 68010's alternate sequence needs
+start, valid and select as three consecutive cycles, and five plain reads
+always have prefetches between them. A prefetch that happens to match the
+103's anywhere-matcher just before a select read swallows the select. So
+every trampoline is run on the emulator's own CPU core at its final
+address, with each bus cycle fed to the chip. That run starts from every
+state a game can leave the chip in (idle, active, each alternate and
+bitwise step), in each bank. It must return on the requested bank, switched
+by the mode it names: an alternate switch that landed through a direct
+select does not count. Where a prefetch lands on a matcher, NOPs move it
+off. Nothing is written unless every trampoline passes.
+
+The alternate trampoline is `cmpm.b (a0)+,(a1)+`, whose two reads are
+consecutive. Its alt-start step is not an instruction at all: it is the
+prefetch just before those reads, and the NOPs align it with the
+matcher. The source names it:
+
+```text
+    .byte 0xB3,0x08     | 010058: cmpm.b (a0)+,(a1)+  alt valid, then alt select; alt start is the prefetch of 0x01005A just before them
+```
+
+Chip 101 has no alternate trampoline. Its alt-valid step has to be a cycle
+outside the window between two reads, and the only 6809 forms found that
+do that read their pointer from the window itself. The command refuses and
+says why. Direct and bitwise work on all three chips.
+
 ## Adding a machine to `machine` mode
 
 `machine` mode is backed by the disasm registry in

@@ -39,6 +39,7 @@ use phosphor_harness::{
 mod audiodiff;
 mod dumpsave;
 mod gfxsheet;
+mod slapstic_encode;
 mod slapstic_trace;
 mod trace;
 use gfxsheet::SheetConfig;
@@ -332,6 +333,40 @@ enum Command {
         out: Option<PathBuf>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         path: String,
+    },
+    /// Lay four 8 KB banks into a flat slapstic image and generate a
+    /// bank-switch trampoline per --switch, placed from --org outside the
+    /// window and proven on the emulator's own CPU core (every bus cycle,
+    /// instruction fetches included, fed to the chip) before anything is
+    /// written. See `docs/disassembler.md`.
+    SlapsticEncode {
+        /// Slapstic part number: 101 (Empire Strikes Back, MC6809), 103
+        /// (Marble Madness, MC68010) or 108 (Road Runner, MC68010).
+        #[arg(long)]
+        chip: u16,
+        /// The four bank files, bank 0 first, each at most 8 KB (padded with
+        /// 0xFF). Omit to generate trampolines only.
+        #[arg(long, num_args = 4, value_name = "FILE", requires = "out_image")]
+        banks: Vec<PathBuf>,
+        /// A switch to generate: `NAME=BANK[:MODE]`, MODE one of direct
+        /// (default), alt or bit. Repeat for each switch.
+        #[arg(long = "switch", value_name = "NAME=BANK[:MODE]", required = true)]
+        switches: Vec<String>,
+        /// Address of the trampoline block: program ROM outside the slapstic
+        /// window that stays mapped while it runs. The trampolines only work
+        /// at the address they were proven at.
+        #[arg(long, value_parser = parse_u32_auto)]
+        org: u32,
+        /// Where to write the flat 32 KB image (bank i at i * 0x2000).
+        #[arg(long, requires = "banks")]
+        out_image: Option<PathBuf>,
+        /// Where to write the trampoline block, to load at --org.
+        #[arg(long)]
+        out_code: PathBuf,
+        /// Where to write the block as assembler source: data directives that
+        /// reproduce the proven bytes, mnemonics in the comments.
+        #[arg(long)]
+        out_source: Option<PathBuf>,
     },
     /// Replay a recorded input movie and capture the resulting frame — the
     /// gameplay counterpart of `frameshot`, which can only reach attract mode.
@@ -742,6 +777,23 @@ fn run_command(cmd: Command) -> Result<String, String> {
             from_frame,
             out: out.as_deref(),
             path: &path,
+        }),
+        Command::SlapsticEncode {
+            chip,
+            banks,
+            switches,
+            org,
+            out_image,
+            out_code,
+            out_source,
+        } => slapstic_encode::run_slapstic_encode(slapstic_encode::SlapsticEncodeOptions {
+            chip,
+            banks: &banks,
+            switches: &switches,
+            org,
+            out_image: out_image.as_deref(),
+            out_code: &out_code,
+            out_source: out_source.as_deref(),
         }),
         Command::Replay {
             movie,
