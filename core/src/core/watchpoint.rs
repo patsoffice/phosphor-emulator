@@ -36,7 +36,9 @@ pub enum WatchpointKind {
 /// value, a bit pattern, or a change — so a headless hunt can say "break when
 /// `0x4E5F` is written" or "break when this variable changes" without
 /// wading through every access. The comparison uses the low `width * 8` bits
-/// of the accessed value (see [`Watchpoint::evaluate`]).
+/// of the part of the access the watchpoint sees: all of it when the access
+/// starts at the watched address, the bytes from there on when it starts below
+/// (see [`seen_by`] and [`Watchpoint::evaluate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchpointCondition {
     /// Fire on every access (the default; matches unconditional watchpoints).
@@ -62,6 +64,48 @@ fn width_mask(width: u8) -> u32 {
         3 => 0x00FF_FFFF,
         _ => 0xFFFF_FFFF,
     }
+}
+
+/// Where the bytes of a multi-byte access sit in its value.
+///
+/// Only matters for an access wider than a byte, so an 8-bit address space
+/// never has to choose. It decides what a watchpoint above the start of a wide
+/// access sees: on a big-endian bus the byte at `addr + 1` of a word is the low
+/// byte of the value, on a little-endian bus the high one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ByteOrder {
+    /// The lowest address holds the least significant byte.
+    #[default]
+    Little,
+    /// The lowest address holds the most significant byte (the 68000).
+    Big,
+}
+
+/// The part of an access that a watchpoint at `watch` sees, as `(value,
+/// width)`, or `None` when the access does not cover `watch`.
+///
+/// An access covers the bytes `[addr, addr + width)`, and one of width 0 (no
+/// value) covers `addr` alone. A watchpoint at the start of the access sees all
+/// of it. One above the start sees the access as if it began at the watched
+/// address: the bytes from there to the end. So a byte watchpoint on the low
+/// byte of a 68000 word sees that byte, and a word write that only covers a
+/// watched byte is never missed for not starting on it.
+#[inline]
+fn seen_by(order: ByteOrder, watch: u32, addr: u32, value: u32, width: u8) -> Option<(u32, u8)> {
+    let offset = watch.wrapping_sub(addr);
+    if offset == 0 {
+        return Some((value, width));
+    }
+    // The value is a u32, so no access carries more than four bytes of it.
+    if offset >= u32::from(width.min(4)) {
+        return None;
+    }
+    let rest = width.min(4) - offset as u8;
+    let value = match order {
+        ByteOrder::Big => value,
+        ByteOrder::Little => value >> (offset * 8),
+    };
+    Some((value & width_mask(rest), rest))
 }
 
 /// Whether a hit was recorded before or after the access took effect.
@@ -105,13 +149,14 @@ impl From<BusMaster> for DebugAccessSource {
     }
 }
 
-/// A single watchpoint: an exact address in one CPU's address space,
-/// optionally gated by a value [`condition`](WatchpointCondition).
+/// A single watchpoint: one byte address in one CPU's address space,
+/// optionally gated by a value [`condition`](WatchpointCondition). Any access
+/// that covers the byte fires it, not only one that starts there.
 #[derive(Clone, Copy, Debug)]
 pub struct Watchpoint {
     /// Index of the CPU whose address space is watched.
     pub cpu_index: usize,
-    /// Exact address to watch.
+    /// Address of the watched byte.
     pub addr: u32,
     /// Trigger on reads or writes.
     pub kind: WatchpointKind,
@@ -170,7 +215,13 @@ pub struct WatchpointHit {
     pub cycle: u64,
     /// Program counter at the access, when known.
     pub pc: Option<u32>,
-    /// Address that fired.
+    /// Start address of the access that fired.
+    ///
+    /// This is the access, not the watchpoint: a word write at `$400012` that
+    /// fires a watchpoint on `$400013` reports `$400012`, with `value` and
+    /// `width` describing the whole word. One access is one hit however many
+    /// watched bytes it covers. [`covers`](Self::covers) says whether it
+    /// covered a given address.
     pub addr: u32,
     /// Read or write.
     pub kind: WatchpointKind,
@@ -197,6 +248,16 @@ pub struct WatchpointHit {
     pub dropped_after: u32,
 }
 
+impl WatchpointHit {
+    /// True if the access covered `addr`: the bytes `[addr, addr + width)`
+    /// of the hit, or its start alone for a width-0 access. This is the
+    /// coverage test the watchpoints themselves fire on, for a caller matching
+    /// hits back to the addresses it watched.
+    pub fn covers(&self, addr: u32) -> bool {
+        addr.wrapping_sub(self.addr) < u32::from(self.width.clamp(1, 4))
+    }
+}
+
 /// Maximum queued hits before further hits are dropped.
 ///
 /// Bounds memory if the debugger stops polling while a hot address is watched.
@@ -221,7 +282,7 @@ pub struct WatchpointHit {
 /// survives a correct prefix.
 const MAX_PENDING_HITS: usize = 4096;
 
-/// A set of exact-address watchpoints plus a FIFO queue of hits.
+/// A set of byte-address watchpoints plus a FIFO queue of hits.
 ///
 /// Hits are queued rather than overwritten, so multiple maps (or multiple
 /// accesses between debugger polls) cannot lose each other's hits.
@@ -229,16 +290,33 @@ const MAX_PENDING_HITS: usize = 4096;
 /// This struct does address-level matching only. Page-table address spaces
 /// keep their own per-page fast filter and consult this set only on
 /// flagged pages.
+///
+/// A watchpoint fires on any access that covers its byte. It used to fire
+/// only on an access that started there, so on the 68000, whose bus is a word
+/// wide, a watchpoint on an odd address never saw a word or long write to the
+/// variable it was in, and said nothing (phosphor-emulator-tcia).
 #[derive(Debug, Default)]
 pub struct Watchpoints {
     watched: Vec<Watchpoint>,
     pending_hits: VecDeque<WatchpointHit>,
+    /// Byte order of the space's multi-byte accesses; see [`ByteOrder`].
+    order: ByteOrder,
 }
 
 impl Watchpoints {
-    /// Create an empty watchpoint set.
+    /// Create an empty watchpoint set for a space whose accesses are a byte
+    /// wide or little-endian.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty watchpoint set for a space whose multi-byte accesses
+    /// are in `order`.
+    pub fn with_byte_order(order: ByteOrder) -> Self {
+        Self {
+            order,
+            ..Self::default()
+        }
     }
 
     /// True if no watchpoints are set.
@@ -252,7 +330,7 @@ impl Watchpoints {
         &self.watched
     }
 
-    /// Set an unconditional watchpoint on the exact address `addr` in
+    /// Set an unconditional watchpoint on the byte at `addr` in
     /// `cpu_index`'s address space. Duplicates are ignored.
     ///
     /// Shim for [`set_cond`](Self::set_cond) with
@@ -261,7 +339,7 @@ impl Watchpoints {
         self.set_cond(cpu_index, addr, kind, WatchpointCondition::Always);
     }
 
-    /// Set a watchpoint gated by `condition` on the exact address `addr` in
+    /// Set a watchpoint gated by `condition` on the byte at `addr` in
     /// `cpu_index`'s address space. Duplicates (same cpu/addr/kind/condition)
     /// are ignored.
     pub fn set_cond(
@@ -297,7 +375,8 @@ impl Watchpoints {
     }
 
     /// Check a read access against the set. Queues a hit and returns true
-    /// if `addr` is read-watched in `cpu_index`'s address space.
+    /// if the access covers a read-watched byte in `cpu_index`'s address
+    /// space.
     ///
     /// Call after the value is read; the hit records [`WatchpointPhase::After`].
     /// `cycle` is the machine clock at the access and `pc` the address of
@@ -327,7 +406,8 @@ impl Watchpoints {
     }
 
     /// Check a write access against the set. Queues a hit and returns true
-    /// if `addr` is write-watched in `cpu_index`'s address space.
+    /// if the access covers a write-watched byte in `cpu_index`'s address
+    /// space.
     ///
     /// Call before applying the side effect; the hit records
     /// [`WatchpointPhase::Before`]. `cycle` is the machine clock at the
@@ -357,20 +437,24 @@ impl Watchpoints {
         )
     }
 
-    /// True if the exact address is watched for `kind` in `cpu_index`'s
-    /// address space, ignoring any value condition. A pure existence
-    /// predicate; use [`fires`](Self::fires) to also evaluate conditions.
+    /// True if an access of `width` bytes at `addr` covers a byte watched for
+    /// `kind` in `cpu_index`'s address space, ignoring any value condition. A
+    /// pure existence predicate; use [`fires`](Self::fires) to also evaluate
+    /// conditions.
     #[inline]
-    pub fn matches(&self, cpu_index: usize, addr: u32, kind: WatchpointKind) -> bool {
-        self.watched
-            .iter()
-            .any(|w| w.cpu_index == cpu_index && w.addr == addr && w.kind == kind)
+    pub fn matches(&self, cpu_index: usize, addr: u32, width: u8, kind: WatchpointKind) -> bool {
+        self.watched.iter().any(|w| {
+            w.cpu_index == cpu_index
+                && w.kind == kind
+                && seen_by(self.order, w.addr, addr, 0, width).is_some()
+        })
     }
 
-    /// True if any watchpoint on `(cpu_index, addr, kind)` fires for this
-    /// access, evaluating each one's [`WatchpointCondition`]. Does not queue a
-    /// hit — callers that populate richer metadata (e.g. region names) call
-    /// this, then build the hit and [`push_hit`] it.
+    /// True if any watchpoint for `(cpu_index, kind)` on a byte the access
+    /// covers fires for it, evaluating each one's [`WatchpointCondition`]
+    /// against the part of the access it sees (see [`seen_by`]). Does not
+    /// queue a hit: callers that populate richer metadata (e.g. region names)
+    /// call this, then build the hit and [`push_hit`] it.
     ///
     /// Takes `&mut self` because [`WatchpointCondition::Changed`] tracks the
     /// last observed value. Every matching watchpoint is evaluated (not
@@ -386,11 +470,13 @@ impl Watchpoints {
         value: u32,
         width: u8,
     ) -> bool {
+        let order = self.order;
         let mut any = false;
         for w in self.watched.iter_mut() {
-            if w.cpu_index == cpu_index
-                && w.addr == addr
-                && w.kind == kind
+            if w.cpu_index != cpu_index || w.kind != kind {
+                continue;
+            }
+            if let Some((value, width)) = seen_by(order, w.addr, addr, value, width)
                 && w.evaluate(value, width)
             {
                 any = true;
@@ -495,6 +581,133 @@ mod tests {
         assert_eq!(hit.value, 0x55);
         assert_eq!(hit.kind, WatchpointKind::Write);
         assert_eq!(hit.phase, WatchpointPhase::Before);
+    }
+
+    // ---- Accesses wider than a byte (phosphor-emulator-tcia) ---------------
+
+    /// The repro from the issue: `MOVE.L D0,($400010).L` with D0 = 42 puts two
+    /// word writes on the 68000's bus, and the 42 lands in the low byte of the
+    /// second. A watchpoint on that byte must see it although no access starts
+    /// there.
+    #[test]
+    fn a_word_write_fires_a_watchpoint_on_its_second_byte() {
+        let mut wp = Watchpoints::with_byte_order(ByteOrder::Big);
+        wp.set_cond(
+            0,
+            0x40_0013,
+            WatchpointKind::Write,
+            WatchpointCondition::Equals(42),
+        );
+        assert!(!wp.check_write(0, DebugAccessSource::Unknown, 0, None, 0x40_0010, 0, 2));
+        assert!(wp.check_write(0, DebugAccessSource::Unknown, 0, None, 0x40_0012, 42, 2));
+
+        // The hit describes the access, not the watchpoint.
+        let hit = wp.take_hit().unwrap();
+        assert_eq!((hit.addr, hit.value, hit.width), (0x40_0012, 42, 2));
+        assert!(hit.covers(0x40_0013) && hit.covers(0x40_0012));
+        assert!(!hit.covers(0x40_0011) && !hit.covers(0x40_0014));
+    }
+
+    /// An access covers `[addr, addr + width)` and nothing else.
+    #[test]
+    fn a_wide_access_covers_its_own_bytes_only() {
+        let mut wp = Watchpoints::with_byte_order(ByteOrder::Big);
+        wp.set(0, 0x1001, WatchpointKind::Write);
+        wp.set(0, 0x1006, WatchpointKind::Write);
+
+        for (addr, width, fires) in [
+            (0x1000, 2, true),  // covers 1000-1001
+            (0x1002, 2, false), // starts after 1001, ends before 1006
+            (0x1002, 4, false), // 1002-1005 stops one short of 1006
+            (0x1003, 4, true),  // 1003-1006
+            (0x1001, 0, true),  // a width-0 access covers its start
+            (0x1000, 0, false), // and nothing past it
+        ] {
+            assert_eq!(
+                wp.check_write(0, DebugAccessSource::Unknown, 0, None, addr, 0, width),
+                fires,
+                "{width}-byte access at {addr:#X}"
+            );
+        }
+        assert!(wp.matches(0, 0x1000, 2, WatchpointKind::Write));
+        assert!(!wp.matches(0, 0x1002, 2, WatchpointKind::Write));
+    }
+
+    /// One access is one hit, however many watched bytes it covers.
+    #[test]
+    fn an_access_covering_two_watchpoints_is_one_hit() {
+        let mut wp = Watchpoints::with_byte_order(ByteOrder::Big);
+        wp.set(0, 0x2000, WatchpointKind::Write);
+        wp.set(0, 0x2001, WatchpointKind::Write);
+        assert!(wp.check_write(0, DebugAccessSource::Unknown, 0, None, 0x2000, 0xBEEF, 2));
+        assert_eq!(wp.pending_hits(), 1);
+    }
+
+    /// A watchpoint at the start of an access still compares the whole
+    /// access, as it always has; one above the start compares only the bytes
+    /// from its own address on, which on a big-endian bus are the low ones.
+    #[test]
+    fn conditions_see_the_access_from_the_watched_byte_on_big_endian() {
+        // One watchpoint per set, so each assertion is about one of them.
+        let equals_at = |addr: u32, v: u32| {
+            let mut wp = Watchpoints::with_byte_order(ByteOrder::Big);
+            wp.set_cond(
+                0,
+                addr,
+                WatchpointKind::Write,
+                WatchpointCondition::Equals(v),
+            );
+            wp
+        };
+
+        // A word: the start compares the whole word, the byte above it the low byte.
+        assert!(!equals_at(0x10, 0x2A).fires(0, 0x10, WatchpointKind::Write, 0x012A, 2));
+        assert!(equals_at(0x10, 0x2A).fires(0, 0x10, WatchpointKind::Write, 0x002A, 2));
+        assert!(equals_at(0x11, 0x2A).fires(0, 0x10, WatchpointKind::Write, 0x012A, 2));
+        assert!(!equals_at(0x11, 0x01).fires(0, 0x10, WatchpointKind::Write, 0x012A, 2));
+
+        // A long: +1 sees the low three bytes, +3 the low one.
+        assert!(equals_at(0x21, 0x34_5678).fires(0, 0x20, WatchpointKind::Write, 0x1234_5678, 4));
+        assert!(equals_at(0x23, 0x78).fires(0, 0x20, WatchpointKind::Write, 0x1234_5678, 4));
+        assert!(!equals_at(0x23, 0x78).fires(0, 0x20, WatchpointKind::Write, 0x1234_5600, 4));
+    }
+
+    /// On a little-endian bus the byte above the start is the high one.
+    #[test]
+    fn conditions_see_the_access_from_the_watched_byte_on_little_endian() {
+        let mut wp = Watchpoints::new();
+        wp.set_cond(
+            0,
+            0x11,
+            WatchpointKind::Write,
+            WatchpointCondition::Equals(0x2A),
+        );
+        assert!(wp.fires(0, 0x10, WatchpointKind::Write, 0x2A01, 2));
+        assert!(!wp.fires(0, 0x10, WatchpointKind::Write, 0x012A, 2));
+    }
+
+    /// `Changed` on a covered byte tracks that byte, so a write that changes
+    /// only the other half of the word is not a change to it.
+    #[test]
+    fn changed_on_a_covered_byte_tracks_that_byte() {
+        let mut wp = Watchpoints::with_byte_order(ByteOrder::Big);
+        wp.set_cond(0, 0x11, WatchpointKind::Write, WatchpointCondition::Changed);
+        assert!(
+            wp.fires(0, 0x10, WatchpointKind::Write, 0x0105, 2),
+            "first sight"
+        );
+        assert!(
+            !wp.fires(0, 0x10, WatchpointKind::Write, 0x0205, 2),
+            "high byte only"
+        );
+        assert!(
+            !wp.fires(0, 0x11, WatchpointKind::Write, 0x05, 1),
+            "same byte, byte write"
+        );
+        assert!(
+            wp.fires(0, 0x10, WatchpointKind::Write, 0x0206, 2),
+            "low byte moved"
+        );
     }
 
     #[test]

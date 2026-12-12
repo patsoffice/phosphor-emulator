@@ -190,10 +190,14 @@ impl WatchTally {
 
     /// Attribute one hit to every spec that asked for it, and count any hits
     /// the queue dropped behind it.
+    ///
+    /// A hit carries the access, which on a word-wide bus can start below the
+    /// watched byte, so the test is whether the access covered the spec's
+    /// address rather than whether it started there.
     fn note(&mut self, specs: &[ResolvedWatch], hit: &WatchpointHit) {
         self.dropped += u64::from(hit.dropped_after);
         for (i, s) in specs.iter().enumerate() {
-            if s.cpu != hit.cpu_index || s.addr != hit.addr {
+            if s.cpu != hit.cpu_index || !hit.covers(s.addr) {
                 continue;
             }
             match hit.kind {
@@ -1848,6 +1852,26 @@ mod tests {
             "a watch that fired reports its count and no roster: {}",
             lines[1]
         );
+    }
+
+    /// A word access is counted for every watched byte it covers, though the
+    /// hit carries the address it started at (phosphor-emulator-tcia).
+    #[test]
+    fn a_word_hit_counts_for_the_odd_byte_it_covers() {
+        let names = names2();
+        let watches: Vec<ResolvedWatch> = [0x40_0011, 0x40_0012, 0x40_0013]
+            .iter()
+            .map(|&a| resolve_watch(&spec("0", a, "w"), &names).unwrap())
+            .collect();
+        let mut tally = WatchTally::new(&watches);
+        tally.note(
+            &watches,
+            &WatchpointHit {
+                width: 2,
+                ..hit(0, 0x40_0012, WatchpointKind::Write)
+            },
+        );
+        assert_eq!(tally.writes, [0, 1, 1]);
     }
 
     /// Hits the queue dropped are counted from `dropped_after`, and the summary

@@ -23,8 +23,8 @@ use crate::core::bus::BusMaster;
 use crate::core::debug_trace::{DebugEvent, DebugEventKind, DebugTraceBuffer};
 use crate::core::save_state::{SaveError, Saveable, StateReader, StateWriter};
 use crate::core::watchpoint::{
-    DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind, WatchpointPhase,
-    Watchpoints,
+    ByteOrder, DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind,
+    WatchpointPhase, Watchpoints,
 };
 
 /// Where accesses to an [`AddressRegion32`] land.
@@ -311,9 +311,10 @@ pub struct AddressSpace32 {
     /// pointing at the wrong bank.
     remapped: bool,
 
-    /// Exact-address watchpoint set and hit queue. There is no page table
-    /// to carry per-page flags, so the hot-path zero-cost check is
-    /// `watchpoints.is_empty()`.
+    /// Watchpoint set and hit queue, big-endian like the bus helpers below,
+    /// so a byte watchpoint fires on any word or long access that covers it.
+    /// There is no page table to carry per-page flags, so the hot-path
+    /// zero-cost check is `watchpoints.is_empty()`.
     watchpoints: Watchpoints,
 
     /// Machine cycle latched by the board before CPU execution, used for
@@ -337,7 +338,7 @@ impl AddressSpace32 {
             map: AddressMap32::new(),
             backing: MemoryBacking::new(),
             remapped: false,
-            watchpoints: Watchpoints::new(),
+            watchpoints: Watchpoints::with_byte_order(ByteOrder::Big),
             debug_cycle: 0,
             debug_pc: None,
             // Large ring: the trace tool drains per frame, but a busy frame can
@@ -689,10 +690,10 @@ impl AddressSpace32 {
     }
 
     /// Check a read access against this space's watchpoints. Returns true
-    /// if the exact address is read-watched, queueing a hit.
+    /// if the access covers a read-watched byte, queueing a hit.
     ///
     /// `value` carries the low `width * 8` bits of a byte/word/long
-    /// access. Call after the value is read; the hit records
+    /// access, most significant byte at `addr`. Call after the value is read; the hit records
     /// [`WatchpointPhase::After`]. Zero cost while no watchpoints are set.
     #[inline(always)]
     pub fn watch_read(
@@ -741,7 +742,7 @@ impl AddressSpace32 {
     }
 
     /// Check a write access against this space's watchpoints. Returns true
-    /// if the exact address is write-watched, queueing a hit.
+    /// if the access covers a write-watched byte, queueing a hit.
     ///
     /// Call before applying the write's side effect; the hit records
     /// [`WatchpointPhase::Before`]. Zero cost while no watchpoints are set.
@@ -908,13 +909,13 @@ impl AddressSpace32 {
         });
     }
 
-    /// Set an unconditional watchpoint on the exact address `addr` for the CPU
+    /// Set an unconditional watchpoint on the byte at `addr` for the CPU
     /// that owns this address space.
     pub fn set_watchpoint(&mut self, cpu_index: usize, addr: u32, kind: WatchpointKind) {
         self.watchpoints.set(cpu_index, addr, kind);
     }
 
-    /// Set a watchpoint gated by `condition` on the exact address `addr`.
+    /// Set a watchpoint gated by `condition` on the byte at `addr`.
     pub fn set_watchpoint_cond(
         &mut self,
         cpu_index: usize,
@@ -1573,6 +1574,23 @@ mod address_space32_tests {
         assert_eq!(hit.phase, WatchpointPhase::Before);
         assert_eq!(hit.value, 0xBEEF);
         assert_eq!(hit.width, 2);
+    }
+
+    /// The space is big-endian: a word write at an even address covers the
+    /// odd byte above it, and a watchpoint there sees that byte's value.
+    #[test]
+    fn a_word_write_fires_a_watchpoint_on_its_odd_byte() {
+        let mut space = test_space();
+        space.set_watchpoint_cond(
+            0,
+            0x00FF_2001,
+            WatchpointKind::Write,
+            WatchpointCondition::Equals(0xEF),
+        );
+        assert!(!space.watch_write(0, BusMaster::Cpu(0), 0x00FF_2000, 0xEFBE, 2));
+        assert!(space.watch_write(0, BusMaster::Cpu(0), 0x00FF_2000, 0xBEEF, 2));
+        let hit = space.take_hit().unwrap();
+        assert_eq!((hit.addr, hit.value, hit.width), (0x00FF_2000, 0xBEEF, 2));
     }
 
     #[test]

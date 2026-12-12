@@ -424,6 +424,18 @@ Each hit is a map: `cpu`, `addr`, `kind`, `value`, `width`, `pc` (`-1` if
 unknown), `cycle`, `source`, `region`, and `dropped` (how many hits were lost
 right after this one because the machine's queue was full; see below).
 
+**A watchpoint is on one byte, and any access that covers the byte fires it.**
+The 68000's bus is a word wide, so a long write is two word writes and a byte
+at an odd address is usually written as half of a word that starts below it. A
+watch on `counter+3`, the low byte of a long, fires on the second of those word
+writes. The hit describes the *access*: its `addr` is where the word started,
+and `value` and `width` are the whole word, so one access is one hit however
+many watched bytes it covers. A condition is compared against the access as
+seen from the watched byte: all of it when the access starts there, the bytes
+from the watched address on when it starts below. So `watch_value("counter+3",
+"write", 42)` matches a word write whose low byte is 42, and a watch on the
+word's own address still compares the whole word.
+
 **Watch all CPUs by default.** `watch*` set on *every* CPU, because watchpoints
 are scoped per CPU and on multi-CPU boards a video/scroll register is often
 written by a *sub*-CPU, not the main one — a single-CPU watch would silently

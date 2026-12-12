@@ -139,8 +139,10 @@ fn watchpoints_take_names() {
         m.load_elf(elf);
         // MOVEQ #42,D0 ; MOVE.L D0,(result).L ; NOP
         m.write_bytes(0, "entry", [0x70, 0x2A, 0x23, 0xC0, 0x00, 0x40, 0x00, 0x10, 0x4E, 0x71]);
-        // The long goes out as two word writes; the low one carries 42.
-        m.watch_value("result+2", "write", 42);
+        // The long goes out as two word writes, and the 42 is in the low byte
+        // of the second. A watch on that byte sees it, though no access starts
+        // there; the hit reports the word write that covered it.
+        m.watch_value("result+3", "write", 42);
         m.watch_cpu(0, "result", "write");
         m.set_reg(0, "sr", 0x2700);
         m.set_reg(0, "pc", "entry");

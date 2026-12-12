@@ -39,6 +39,6 @@ pub use save_state::{
     load_machine, load_machine_traced, save_machine,
 };
 pub use watchpoint::{
-    DebugAccessSource, Watchpoint, WatchpointCondition, WatchpointHit, WatchpointKind,
+    ByteOrder, DebugAccessSource, Watchpoint, WatchpointCondition, WatchpointHit, WatchpointKind,
     WatchpointPhase, Watchpoints,
 };
