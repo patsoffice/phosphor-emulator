@@ -40,6 +40,7 @@ mod audiodiff;
 mod dumpsave;
 mod gfxsheet;
 mod slapstic_encode;
+mod slapstic_roundtrip;
 mod slapstic_trace;
 mod trace;
 use gfxsheet::SheetConfig;
@@ -331,8 +332,26 @@ enum Command {
         /// Output file (default: stdout).
         #[arg(short = 'o', long)]
         out: Option<PathBuf>,
+        /// Boot a flat homebrew image instead of a ROM set: the 68010 program
+        /// at $000000-$07FFFF, then the 32 KB slapstic ROM ($88000 bytes).
+        #[arg(long, conflicts_with_all = ["rom_set", "path"])]
+        image: Option<PathBuf>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
-        path: String,
+        #[arg(required_unless_present = "image")]
+        path: Option<String>,
+    },
+    /// Build a homebrew image that switches through every mode and bank,
+    /// boot it on Marble's board with no ROMs, trace it, replay the trace,
+    /// and check every windowed read saw the bank the program intended. See
+    /// `docs/disassembler.md`.
+    SlapsticRoundtrip {
+        /// Where to write the trace (JSONL).
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Also write the homebrew image, for `slapstic-trace --image` or the
+        /// debugger's `load_image`.
+        #[arg(long)]
+        out_image: Option<PathBuf>,
     },
     /// Lay four 8 KB banks into a flat slapstic image and generate a
     /// bank-switch trampoline per --switch, placed from --org outside the
@@ -769,6 +788,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             from_frame,
             out,
+            image,
             path,
         } => slapstic_trace::run_slapstic_trace(slapstic_trace::SlapsticTraceOptions {
             machine: &machine,
@@ -776,8 +796,12 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             from_frame,
             out: out.as_deref(),
-            path: &path,
+            path: path.as_deref(),
+            image: image.as_deref(),
         }),
+        Command::SlapsticRoundtrip { out, out_image } => {
+            slapstic_roundtrip::run_slapstic_roundtrip(out.as_deref(), out_image.as_deref())
+        }
         Command::SlapsticEncode {
             chip,
             banks,

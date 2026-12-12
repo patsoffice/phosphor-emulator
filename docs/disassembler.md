@@ -277,7 +277,13 @@ nothing.
 
 ```sh
 disasm slapstic-trace --machine marblemadness --frames 60 ~/ws/mame-runtime/roms --out marble-slap.jsonl
+disasm slapstic-trace --image homebrew.bin --frames 2 --out homebrew-slap.jsonl
 ```
+
+The second form boots Marble's board from a flat homebrew image instead
+of a ROM set, with no ROMs at all: the 68010 program at `$000000-$07FFFF`
+followed by the 32 KB slapstic ROM, `$88000` bytes. That is the same
+layout the debugger's `load_image` takes.
 
 One object per line (no trailing blank line):
 
@@ -326,6 +332,17 @@ replays with no unmapped gaps:
 slapstic-trace: 32352 event(s), 32344 windowed read(s), banks [3, 0, 1, 2] over frames 0..60 -> marble-slap.jsonl
 replay: every read resolved; first switch at cycle 3303464 (bank 3->0 via active->idle)
 ```
+
+The switch falls in frame 27, and the whole of that frame is committed as
+the reference trace
+[`docs/slapstic/marble-first-switch.jsonl`](slapstic/marble-first-switch.jsonl)
+(567 events, the three above first):
+
+```sh
+disasm slapstic-trace --from-frame 27 --frames 1 -o docs/slapstic/marble-first-switch.jsonl ~/ws/mame-runtime/roms
+```
+
+A ROM-gated test in `tools/disasm` holds the live trace to it.
 
 Two lifecycle notes. The tap arms per window (`--from-frame` seeks with
 it off) and a machine reset disarms it: a reset puts the chip back on its
@@ -401,6 +418,67 @@ Chip 101 has no alternate trampoline. Its alt-valid step has to be a cycle
 outside the window between two reads, and the only 6809 forms found that
 do that read their pointer from the window itself. The command refuses and
 says why. Direct and bitwise work on all three chips.
+
+## Slapstic round trip: `slapstic-roundtrip`
+
+`slapstic-roundtrip` is the proof that the encoder and the trace agree, run
+on Marble's board rather than on the encoder's own simulation. It builds a
+homebrew image with the encoder from three parts:
+
+- four banks, bank `i` filled with `0x11 * (i + 1)`;
+- twelve trampolines at `$10000`, one for every (mode, bank) pair, ordered
+  so every switch changes the bank;
+- a 68010 program at `$400` that calls each trampoline and then reads a tag
+  at its own window address (`$80100 + 2k`).
+
+It boots the image with no ROMs, traces two frames and replays the trace.
+Then it checks three things, and fails if any of them does not hold:
+
+- every windowed read resolved;
+- each tag read saw the bank its trampoline switched to;
+- that switch committed from its mode's own state.
+
+```sh
+disasm slapstic-roundtrip -o homebrew-slap.jsonl --out-image homebrew.bin
+```
+
+```text
+slapstic-roundtrip: 12 switch(es) through every mode and bank, 120 event(s), 64 windowed read(s) over 2 frame(s)
+replay: every read resolved; every tag read saw its bank, by its mode
+  s01_direct   bank 3->0 via active->idle at cycle 52; tag read at $80100 saw bank 0
+  s02_alt      bank 0->2 via alt-commit->idle at cycle 284; tag read at $80102 saw bank 2
+  s03_bit      bank 2->1 via bit-set-even->idle at cycle 448; tag read at $80104 saw bank 1
+  ...
+  s12_direct   bank 2->3 via active->idle at cycle 2628; tag read at $80116 saw bank 3
+trace -> homebrew-slap.jsonl
+```
+
+The trace shows the alternate trampoline's alignment working on the board.
+Here are `s02_alt`'s transitions from re-arm to commit (the windowed-read
+line after each in-window access is left out):
+
+```text
+{"cycle":120,"pc":"1000E","addr":"80000","bank_before":0,"bank_after":0,"state_before":"idle","state_after":"active"}
+{"cycle":260,"pc":"10056","addr":"1005A","bank_before":0,"bank_after":0,"state_before":"active","state_after":"alt-valid"}
+{"cycle":264,"pc":"10058","addr":"87A28","bank_before":0,"bank_after":0,"state_before":"alt-valid","state_after":"alt-select"}
+{"cycle":268,"pc":"10058","addr":"87A4C","bank_before":0,"bank_after":0,"state_before":"alt-select","state_after":"alt-commit"}
+{"cycle":284,"pc":"1005A","addr":"80080","bank_before":0,"bank_after":2,"state_before":"alt-commit","state_after":"idle"}
+```
+
+Alt start fires on `$1005A`, a prefetch in fixed ROM, while the PC is still
+two words behind at `$10056`. The `cmpm` at `$10058` then reads valid and
+select on the next two bus cycles, at cycles 264 and 268, with nothing in
+between. The commit read 16 cycles later lands on bank 2: the select
+address `$87A4C` carries the bank in its low bits.
+
+The trace is committed as
+[`docs/slapstic/homebrew-roundtrip.jsonl`](slapstic/homebrew-roundtrip.jsonl).
+A test in `tools/disasm` reruns the round trip and compares against it, and
+because it needs no ROMs, it runs in CI. A change to CPU timing moves the
+cycle numbers. If the round trip still passes, regenerate the reference
+with `PHOSPHOR_GOLDEN_UPDATE=1` and say in the commit why the cycles moved.
+`homebrew.bin` boots in the debugger too (`load_image`), for stepping
+through the switches one instruction at a time.
 
 ## Adding a machine to `machine` mode
 
