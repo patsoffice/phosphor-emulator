@@ -43,6 +43,12 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     rom_set: Option<String>,
 
+    /// Boot without CRC32 verification, for modified or development-build
+    /// ROMs (sizes are still enforced). Same effect as the script
+    /// runner's `--no-verify`.
+    #[arg(long)]
+    no_verify: bool,
+
     /// Window scale factor
     #[arg(long)]
     scale: Option<u32>,
@@ -160,6 +166,23 @@ fn list_revisions(entry: &phosphor_machines::registry::MachineEntry) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Boot `entry` from `rom_path`, skipping CRC32 verification when `no_verify`
+/// holds (sizes are still enforced). Both the initial boot and the debug
+/// socket's cold-boot rebuild go through here so the flag covers the whole
+/// session.
+fn boot_resolve(
+    entry: &'static phosphor_machines::registry::MachineEntry,
+    rom_path: &str,
+    rom_set: Option<&str>,
+    no_verify: bool,
+) -> Result<phosphor_harness::Resolved, String> {
+    if no_verify {
+        phosphor_harness::resolve_lenient(entry, rom_path, rom_set)
+    } else {
+        phosphor_harness::resolve(entry, rom_path, rom_set)
+    }
 }
 
 fn main() {
@@ -300,7 +323,7 @@ fn main() {
     };
     let rom_set_choice = cli.rom_set.clone().or(movie_boot_set);
 
-    let resolved = match phosphor_harness::resolve(entry, &rom_path, rom_set_choice.as_deref()) {
+    let resolved = match boot_resolve(entry, &rom_path, rom_set_choice.as_deref(), cli.no_verify) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Could not load {machine_name} from {rom_path}: {e}");
@@ -507,13 +530,14 @@ fn main() {
         // Owned and thread-safe, so the debug socket's engine can keep it as
         // its cold boot.
         {
-            let (rom_path, rom_set, name) = (
+            let (rom_path, rom_set, name, no_verify) = (
                 rom_path.clone(),
                 rom_set_choice.clone(),
                 machine_name.clone(),
+                cli.no_verify,
             );
             std::sync::Arc::new(move || {
-                phosphor_harness::resolve(entry, &rom_path, rom_set.as_deref())
+                boot_resolve(entry, &rom_path, rom_set.as_deref(), no_verify)
                     .map(|r| r.machine)
                     .unwrap_or_else(|e| {
                         eprintln!("Could not rebuild {name} from {rom_path}: {e}");
@@ -756,5 +780,54 @@ mod tests {
             "mhavocp.nvram must not adopt another revision's file"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The `--no-verify` wiring: a set with right names and sizes but wrong
+    /// bytes must fail the strict boot with a checksum error and boot
+    /// through `boot_resolve(..., no_verify = true)`.
+    #[test]
+    fn no_verify_boots_modified_roms_strict_rejects_them() {
+        use phosphor_machines::marblemadness::{
+            MARBLE_ALPHA_ROM, MARBLE_PROGRAM_ROM, MARBLE_PROM, MARBLE_SOUND_ROM, MARBLE_TILE_ROM,
+        };
+
+        let entry = phosphor_machines::registry::find("marblemadness")
+            .expect("marblemadness is registered");
+        let dir = scratch();
+        // Same names and sizes as the dumps, wrong bytes throughout: what a
+        // development-build ROM set looks like to the loader.
+        for region in [
+            &MARBLE_PROGRAM_ROM,
+            &MARBLE_ALPHA_ROM,
+            &MARBLE_TILE_ROM,
+            &MARBLE_PROM,
+            &MARBLE_SOUND_ROM,
+        ] {
+            for e in region.entries {
+                std::fs::write(dir.join(e.name), vec![0xA5u8; e.size]).unwrap();
+            }
+        }
+
+        let err = match boot_resolve(entry, dir.to_str().unwrap(), None, false) {
+            Ok(_) => panic!("strict boot rejects modified bytes"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("CRC32"),
+            "the strict error names the checksum: {err}"
+        );
+
+        boot_resolve(entry, dir.to_str().unwrap(), None, true)
+            .expect("lenient boot accepts modified bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_verify_flag_parses_off_by_default() {
+        let cli = Cli::try_parse_from(["phosphor", "marblemadness", "--no-verify"])
+            .expect("--no-verify parses");
+        assert!(cli.no_verify);
+        let cli = Cli::try_parse_from(["phosphor", "marblemadness"]).expect("defaults parse");
+        assert!(!cli.no_verify, "strict stays the default");
     }
 }
