@@ -84,6 +84,7 @@ ROMs are matched by CRC32 checksum, so any MAME ROM naming convention works.
 | Mouse            | Trackball (Crystal Castles, Missile Command)  |
 | F1               | Toggle Debug Panel                            |
 | Shift + F1       | Toggle Input Bindings Panel                   |
+| Shift + F2       | Service Mode (latch service switch + reset)   |
 | F3               | Reset Machine (reset button)                  |
 | Shift + F3       | Hard Reset (power cycle, rebuild from ROM)    |
 | F5               | Pause / Resume                                |

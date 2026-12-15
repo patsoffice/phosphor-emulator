@@ -199,6 +199,11 @@ impl DebugAttach {
         for cmd in applied {
             match cmd {
                 SessionCommand::ResetSoft => self.observed.push(HostEvent::Reset),
+                SessionCommand::ToggleServiceMode => {
+                    // The toggle resets on both edges; the latched switch
+                    // itself travels the input stream like a held key.
+                    self.observed.push(HostEvent::Reset);
+                }
                 SessionCommand::SetDipOption { bank, .. } => self.observed.push(HostEvent::Dip {
                     bank: *bank,
                     value: dip_value(*bank),

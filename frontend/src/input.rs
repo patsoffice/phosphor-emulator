@@ -817,6 +817,29 @@ pub fn resync<M: InputConfigurable + ?Sized>(
     }
 }
 
+/// The machine's service switch, if it has one: the control the service-mode
+/// latch holds down.
+pub fn service_control_id(controls: &[InputControl]) -> Option<InputId> {
+    controls
+        .iter()
+        .find(|c| c.kind == InputKind::Service)
+        .map(|c| c.id)
+}
+
+/// Hold the service switch down while service mode is latched. Runs wherever
+/// [`resync`] runs (reset, state load, focus regain), which is what keeps a
+/// physical key held across those; the latch is the software equivalent.
+/// Dispatches one press edge on the way in, so a machine that counts service
+/// presses sees exactly one, like tapping the key once.
+pub fn assert_service_latch(machine: &mut dyn InputConfigurable, latched: bool) {
+    if !latched {
+        return;
+    }
+    if let Some(id) = service_control_id(machine.input_controls()) {
+        machine.handle_input(InputEvent::Button { id, pressed: true });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core descriptor → SDL translation
 // ---------------------------------------------------------------------------
@@ -961,6 +984,65 @@ mod tests {
                 InputEvent::Absolute { id, value } => self.absolute.push((id.0, value)),
             }
         }
+    }
+
+    /// `InputConfigurable` with a service switch, for the latch tests.
+    struct ServiceStub {
+        seen: Vec<(u16, bool)>,
+    }
+
+    static SERVICE_STUB_CONTROLS: [InputControl; 2] = [
+        InputControl {
+            id: InputId(3),
+            stable_name: "coin",
+            label: "Coin",
+            kind: InputKind::Button,
+            player: None,
+            default_bindings: &[],
+        },
+        InputControl {
+            id: InputId(7),
+            stable_name: "service",
+            label: "Service",
+            kind: InputKind::Service,
+            player: None,
+            default_bindings: &[],
+        },
+    ];
+
+    impl InputConfigurable for ServiceStub {
+        fn input_controls(&self) -> &'static [InputControl] {
+            &SERVICE_STUB_CONTROLS
+        }
+        fn handle_input(&mut self, event: InputEvent) {
+            if let InputEvent::Button { id, pressed } = event {
+                self.seen.push((id.0, pressed));
+            }
+        }
+    }
+
+    #[test]
+    fn service_control_id_finds_the_service_switch() {
+        assert_eq!(service_control_id(&SERVICE_STUB_CONTROLS), Some(InputId(7)));
+        // A table with no service switch — coin alone — finds nothing.
+        assert_eq!(service_control_id(&SERVICE_STUB_CONTROLS[..1]), None);
+        assert_eq!(service_control_id(&[]), None);
+    }
+
+    #[test]
+    fn assert_service_latch_presses_only_while_latched() {
+        let mut m = ServiceStub { seen: Vec::new() };
+        assert_service_latch(&mut m, false);
+        assert!(m.seen.is_empty(), "an unlatched machine hears nothing");
+        assert_service_latch(&mut m, true);
+        assert_eq!(m.seen, [(7, true)]);
+    }
+
+    #[test]
+    fn assert_service_latch_without_a_service_switch_is_a_noop() {
+        let mut m = Recorder::default();
+        assert_service_latch(&mut m, true);
+        assert!(m.seen.is_empty());
     }
 
     /// Device state driven entirely by the test.

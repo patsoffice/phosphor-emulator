@@ -1102,6 +1102,16 @@ pub fn run(
                     commands.submit(crate::session::SessionCommand::ResetSoft);
                 }
 
+                // Service mode: latch the machine's service switch and
+                // reset, like MAME's Service Mode DIP. Queued; the drain
+                // flips the latch and resets, and the resync below asserts
+                // it on the way back up.
+                Event::KeyDown { repeat: false, .. }
+                    if hot == Some(HostAction::ToggleServiceMode) =>
+                {
+                    commands.submit(crate::session::SessionCommand::ToggleServiceMode);
+                }
+
                 // Hard reset: the power switch. Queued for the same reason;
                 // the drain returns a rebuild the loop top services.
                 Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::HardReset) => {
@@ -1477,7 +1487,13 @@ pub fn run(
                 machine,
                 &mut movie_capture,
                 debug_attach.as_mut().map(|a| a.observed()),
-                |m| input::resync(bindings, m, &devices),
+                |m| {
+                    input::resync(bindings, m, &devices);
+                    // The latch rides the resync, which is the only input
+                    // the loop asserts itself: physical state cannot hold
+                    // a released key for it, so it re-asserts here.
+                    input::assert_service_latch(m, commands.service_latched());
+                },
             );
         }
 

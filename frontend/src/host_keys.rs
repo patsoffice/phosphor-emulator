@@ -37,6 +37,7 @@ pub enum HostAction {
     ToggleFps,
     ToggleMouseGrab,
     ToggleKeyLegend,
+    ToggleServiceMode,
     StepInstruction,
     StepCycle,
     StepFrame,
@@ -65,6 +66,7 @@ impl HostAction {
             HostAction::ToggleFps => "FPS overlay",
             HostAction::ToggleMouseGrab => "Grab mouse",
             HostAction::ToggleKeyLegend => "Key legend",
+            HostAction::ToggleServiceMode => "Service mode",
             HostAction::StepInstruction => "Debugger: step instruction",
             HostAction::MovieRecord => "Record input movie",
             HostAction::StepCycle => "Debugger: step cycle",
@@ -223,6 +225,13 @@ pub const DEFAULTS: &[(HostAction, HostChord)] = &[
     (HostAction::StepFrame, HostChord::shift(Scancode::F10)),
     (HostAction::ToggleDebugPause, HostChord::bare(Scancode::F8)),
     (HostAction::MovieRecord, HostChord::shift(Scancode::F12)),
+    // Service-mode latch: holds the machine's service switch and resets on
+    // enable, the way MAME's fake Service Mode DIP did. Bare F2 stays free
+    // for boards (see above); the shifted chord cannot shadow one.
+    (
+        HostAction::ToggleServiceMode,
+        HostChord::shift(Scancode::F2),
+    ),
 ];
 
 /// Human label for a chord in the legend and the rebinding panel.
@@ -517,6 +526,18 @@ mod tests {
                 chord_label(chord)
             );
         }
+    }
+
+    /// The service-mode latch sits on Shift+F2: bare F2 stays free for
+    /// boards to claim (see the reserved test above), and the shifted chord
+    /// keeps the MAME-adjacent mnemonic without shadowing one.
+    #[test]
+    fn service_mode_latch_defaults_to_shift_f2() {
+        let b = HostBindings::default();
+        assert_eq!(
+            b.key_for(HostAction::ToggleServiceMode),
+            Some(HostChord::shift(Scancode::F2))
+        );
     }
 
     /// The keys the old layout used, which now belong to the machine.

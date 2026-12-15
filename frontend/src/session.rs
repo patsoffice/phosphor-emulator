@@ -41,6 +41,7 @@ pub enum SessionCommand {
     ResetHard,
     TogglePause,
     AdvanceFrame,
+    ToggleServiceMode,
     StepInstruction,
     StepCycle,
     StepFrame,
@@ -137,6 +138,11 @@ pub fn meta(cmd: &SessionCommand) -> CommandMeta {
         SessionCommand::AdvanceFrame => CommandMeta {
             id: "session.advance_frame",
             label: HostAction::FrameAdvance.label(),
+            category: CommandCategory::Session,
+        },
+        SessionCommand::ToggleServiceMode => CommandMeta {
+            id: "session.service_mode",
+            label: HostAction::ToggleServiceMode.label(),
             category: CommandCategory::Session,
         },
         SessionCommand::StepInstruction => CommandMeta {
@@ -240,6 +246,7 @@ pub fn all() -> Vec<SessionCommand> {
         SessionCommand::ResetHard,
         SessionCommand::TogglePause,
         SessionCommand::AdvanceFrame,
+        SessionCommand::ToggleServiceMode,
         SessionCommand::StepInstruction,
         SessionCommand::StepCycle,
         SessionCommand::StepFrame,
@@ -305,6 +312,7 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
         MovieMode::Recording => match cmd {
             SessionCommand::ResetSoft
             | SessionCommand::ResetHard
+            | SessionCommand::ToggleServiceMode
             | SessionCommand::LoadState
             | SessionCommand::PokeMemory { .. }
             | SessionCommand::DeviceControl(..)
@@ -329,6 +337,7 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
             }
             SessionCommand::ResetSoft
             | SessionCommand::ResetHard
+            | SessionCommand::ToggleServiceMode
             | SessionCommand::LoadState
             | SessionCommand::PokeMemory { .. }
             | SessionCommand::DeviceControl(..)
@@ -413,6 +422,10 @@ pub struct SessionState {
     /// drained while the panel was open: any of those is the user's own
     /// choice, and the close leaves it alone.
     auto_paused: bool,
+    /// Whether the service-mode latch holds the machine's service switch
+    /// down. Set by `ToggleServiceMode`; the emulator loop re-asserts it
+    /// wherever it resyncs inputs.
+    service_latched: bool,
 }
 
 impl SessionState {
@@ -426,6 +439,11 @@ impl SessionState {
     #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Whether the service-mode latch is holding the service switch down.
+    pub fn service_latched(&self) -> bool {
+        self.service_latched
     }
 
     /// Record the debugger panel opening or closing against `debug`.
@@ -519,6 +537,26 @@ impl SessionState {
                     // user's own choice: see `TogglePause` above.
                     self.auto_paused = false;
                     ctx.debug.run_mode = crate::debug_ui::RunMode::StepFrame;
+                }
+                SessionCommand::ToggleServiceMode => {
+                    // Resolved here, at the drain, like `TogglePause`: two
+                    // toggles in one batch toggle twice. Enter with the
+                    // switch held from power-on, the way the cabinet's
+                    // self-test expects, and leave the same way: the reset
+                    // below clears the port bits and the resync re-asserts
+                    // the latch on the way back up.
+                    self.service_latched = !self.service_latched;
+                    if self.service_latched {
+                        log::info!("Service mode on");
+                        ctx.notices.info("Service mode on");
+                    } else {
+                        log::info!("Service mode off");
+                        ctx.notices.info("Service mode off");
+                    }
+                    ctx.machine.reset();
+                    ctx.debug.frame_count = 0;
+                    effects.resync_input = true;
+                    effects.applied.push(cmd);
                 }
                 SessionCommand::SaveState => match ctx.machine.save_state() {
                     Some(data) => match std::fs::write(ctx.save_path, &data) {
@@ -793,6 +831,10 @@ mod tests {
             (SessionCommand::ResetHard, HostAction::HardReset),
             (SessionCommand::TogglePause, HostAction::TogglePause),
             (SessionCommand::AdvanceFrame, HostAction::FrameAdvance),
+            (
+                SessionCommand::ToggleServiceMode,
+                HostAction::ToggleServiceMode,
+            ),
             (SessionCommand::StepInstruction, HostAction::StepInstruction),
             (SessionCommand::StepCycle, HostAction::StepCycle),
             (SessionCommand::StepFrame, HostAction::StepFrame),
@@ -977,6 +1019,84 @@ mod tests {
         s.submit(SessionCommand::ResetSoft);
         s.submit(SessionCommand::TogglePause);
         assert_eq!(s.pending(), 2);
+    }
+
+    /// Toggling service mode flips the latch and reboots through the
+    /// reset+resync path, so the switch is held from power-on. Two toggles
+    /// in one batch toggle twice.
+    #[test]
+    fn toggle_service_mode_latches_and_reboots() {
+        use crate::debug_ui::DebugState;
+        use crate::movie::MovieCapture;
+        use crate::overlay::Notices;
+
+        let mut machine = (phosphor_machines::registry::all()
+            .first()
+            .expect("the registry is not empty")
+            .create_bare)();
+        let mut debug = DebugState::new();
+        let mut notices = Notices::default();
+        let movie_dir =
+            std::env::temp_dir().join(format!("phosphor_drain_service_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&movie_dir);
+        let mut movies = MovieCapture::new(&movie_dir, "test", "test", [0u8; 32]);
+        let save_path = std::path::Path::new("/nonexistent-dir/quick.save");
+
+        let run = |s: &mut SessionState,
+                   debug: &mut DebugState,
+                   machine: &mut dyn FrontendMachine,
+                   notices: &mut Notices,
+                   movies: &mut MovieCapture,
+                   replaying: bool| {
+            let mut ctx = LoopCtx {
+                machine,
+                debug,
+                save_path,
+                screenshot_dir: std::path::Path::new("/nonexistent-dir"),
+                machine_name: "test",
+                movies,
+                overlay: None,
+                notices,
+                debug_socket: false,
+            };
+            s.drain(&mut ctx, replaying)
+        };
+
+        assert!(!SessionState::default().service_latched());
+        let mut s = SessionState::default();
+        s.submit(SessionCommand::ToggleServiceMode);
+        let (effects, rejections) = run(
+            &mut s,
+            &mut debug,
+            machine.as_mut(),
+            &mut notices,
+            &mut movies,
+            false,
+        );
+        assert!(rejections.is_empty(), "{rejections:?}");
+        assert!(s.service_latched(), "the toggle latched on");
+        assert!(effects.resync_input, "the reboot re-asserts inputs");
+        assert_eq!(debug.frame_count, 0, "the toggle resets");
+        let applied: Vec<&str> = effects.applied.iter().map(|c| meta(c).id).collect();
+        assert_eq!(applied, ["session.service_mode"]);
+
+        s.submit(SessionCommand::ToggleServiceMode);
+        s.submit(SessionCommand::ToggleServiceMode);
+        let (effects, rejections) = run(
+            &mut s,
+            &mut debug,
+            machine.as_mut(),
+            &mut notices,
+            &mut movies,
+            false,
+        );
+        assert!(rejections.is_empty(), "{rejections:?}");
+        assert!(
+            s.service_latched(),
+            "two toggles in one batch toggle twice, ending latched on again"
+        );
+        assert!(effects.resync_input);
+        let _ = std::fs::remove_dir_all(&movie_dir);
     }
 
     /// End to end across frames on a ROM-less machine: pause, step, and a
