@@ -283,6 +283,7 @@ pub fn run(
     no_mouse_grab: bool,
     record_wav: Option<&str>,
     movie_path: Option<&Path>,
+    no_verify: bool,
     // `--record PATH`: arm an input-movie recording before the first frame and
     // write it there on exit.
     record_movie_path: Option<&Path>,
@@ -613,11 +614,15 @@ pub fn run(
     // rather than a warning — the session was launched to watch it, and silently
     // running live input instead would look like the replay diverged.
     let mut movie_playback = movie_path.map(|p| {
-        let movie =
-            crate::movie::load_for_playback(p, machine_name, rom_digest).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
+        let movie = if no_verify {
+            crate::movie::load_for_playback_lenient(p, machine_name)
+        } else {
+            crate::movie::load_for_playback(p, machine_name, rom_digest)
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
         let (frames, records) = (movie.header.frames, movie.records.len());
         let mut sess = session.borrow_mut();
         let playback =

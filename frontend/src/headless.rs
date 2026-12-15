@@ -43,6 +43,7 @@ pub fn run(
     movie_path: Option<&Path>,
     machine_name: &str,
     rom_digest: [u8; 32],
+    no_verify: bool,
 ) {
     // Playback binds before the first frame and resets to power-on, the same as
     // the windowed path does. A bad movie is fatal rather than a warning, for a
@@ -51,11 +52,15 @@ pub fn run(
     // contents, which reads as a successful capture and was mistaken for an
     // audio bug once already.
     let mut playback = movie_path.map(|p| {
-        let movie =
-            crate::movie::load_for_playback(p, machine_name, rom_digest).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
+        let movie = if no_verify {
+            crate::movie::load_for_playback_lenient(p, machine_name)
+        } else {
+            crate::movie::load_for_playback(p, machine_name, rom_digest)
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
         let (movie_frames, records) = (movie.header.frames, movie.records.len());
         let playback = crate::movie::MoviePlayback::bind(movie, machine).unwrap_or_else(|e| {
             eprintln!("binding movie {}: {e}", p.display());

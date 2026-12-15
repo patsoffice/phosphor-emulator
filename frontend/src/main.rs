@@ -44,7 +44,8 @@ struct Cli {
     rom_set: Option<String>,
 
     /// Boot without CRC32 verification, for modified or development-build
-    /// ROMs (sizes are still enforced). Same effect as the script
+    /// ROMs (sizes are still enforced), and replay movies recorded against
+    /// other ROM dumps of the same machine. Same effect as the script
     /// runner's `--no-verify`.
     #[arg(long)]
     no_verify: bool,
@@ -505,6 +506,7 @@ fn main() {
             cli.movie.as_deref(),
             &machine_name,
             rom_digest,
+            cli.no_verify,
         );
         return;
     }
@@ -526,6 +528,7 @@ fn main() {
         cli.no_mouse_grab,
         cli.record_wav.as_deref(),
         cli.movie.as_deref(),
+        cli.no_verify,
         cli.record.as_deref(),
         // Owned and thread-safe, so the debug socket's engine can keep it as
         // its cold boot.

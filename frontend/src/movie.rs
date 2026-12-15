@@ -367,6 +367,27 @@ pub fn load_for_playback(
     machine_name: &str,
     rom_digest: [u8; 32],
 ) -> Result<phosphor_harness::Movie, String> {
+    let movie = decode_for_playback(path, machine_name)?;
+    if movie.header.rom_digest != rom_digest {
+        return Err(format!(
+            "movie {} was recorded against a different ROM set than the one loaded",
+            path.display()
+        ));
+    }
+    Ok(movie)
+}
+
+/// Lenient counterpart of [`load_for_playback`]: the ROM digest check is
+/// skipped, for replaying a movie recorded against another dump of the same
+/// machine (see `--no-verify`). The machine check stays.
+pub fn load_for_playback_lenient(
+    path: &Path,
+    machine_name: &str,
+) -> Result<phosphor_harness::Movie, String> {
+    decode_for_playback(path, machine_name)
+}
+
+fn decode_for_playback(path: &Path, machine_name: &str) -> Result<phosphor_harness::Movie, String> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("reading movie {}: {e}", path.display()))?;
     let movie = phosphor_harness::Movie::decode(&bytes)
@@ -376,12 +397,6 @@ pub fn load_for_playback(
             "movie {} was recorded for '{}', but this session is running '{machine_name}'",
             path.display(),
             movie.header.machine
-        ));
-    }
-    if movie.header.rom_digest != rom_digest {
-        return Err(format!(
-            "movie {} was recorded against a different ROM set than the one loaded",
-            path.display()
         ));
     }
     Ok(movie)
@@ -467,6 +482,38 @@ mod tests {
         assert_eq!(spy.releases, 1, "the release was not forwarded");
         let rec = cap.recorder.as_ref().expect("still recording");
         assert_eq!(rec.len(), 1, "the release bypassed the recording tee");
+    }
+
+    /// The lenient playback load skips only the ROM digest check: a movie
+    /// from another dump of the same machine loads, a strict load of it
+    /// still refuses, and a movie for another machine is refused either way.
+    #[test]
+    fn lenient_playback_load_skips_only_the_digest_check() {
+        use std::io::Write;
+
+        let mut rec = MovieRecorder::new("test", "test", [0xAA; 32], CONTROLS, Vec::new(), None);
+        rec.advance_frame();
+        rec.advance_frame();
+        let dir = std::env::temp_dir().join(format!("phosphor-movie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("cross-dump.phmi");
+        std::fs::File::create(&path)
+            .expect("scratch movie")
+            .write_all(&rec.finish().encode())
+            .expect("write movie");
+
+        assert!(
+            load_for_playback(&path, "test", [0xAA; 32]).is_ok(),
+            "strict loads a matching dump"
+        );
+        let err = load_for_playback(&path, "test", [0xBB; 32]).expect_err("strict must refuse");
+        assert!(err.contains("different ROM set"), "unhelpful error: {err}");
+        let movie = load_for_playback_lenient(&path, "test").expect("lenient loads the other dump");
+        assert_eq!(movie.header.rom_digest, [0xAA; 32]);
+        assert_eq!(movie.header.frames, 2);
+        let err = load_for_playback_lenient(&path, "other").expect_err("the machine check stays");
+        assert!(err.contains("other"), "unhelpful error: {err}");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Ending a replay hands the machine back to live input: anything the
