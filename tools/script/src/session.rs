@@ -815,6 +815,20 @@ impl SessionMut<'_> {
     /// someone else built has no such record, so the machine check falls back
     /// to the machine id there and the digest check is skipped.
     pub fn load_movie(&mut self, path: &str) -> Result<(), String> {
+        self.load_movie_inner(path, false)
+    }
+
+    /// Lenient counterpart of [`load_movie`](Self::load_movie): the ROM digest
+    /// check is skipped, so a movie recorded against a different dump of this
+    /// machine replays against what this session booted. The machine check is
+    /// kept: a recording for another machine is still refused. Divergence past
+    /// the bind is the caller's problem — the harness warns with both digests —
+    /// so this is for comparing builds of the same game, not for mixing games.
+    pub fn load_movie_lenient(&mut self, path: &str) -> Result<(), String> {
+        self.load_movie_inner(path, true)
+    }
+
+    fn load_movie_inner(&mut self, path: &str, lenient: bool) -> Result<(), String> {
         let session = &mut *self.session;
         let bytes = std::fs::read(path).map_err(|e| format!("reading movie {path}: {e}"))?;
         let movie = Movie::decode(&bytes).map_err(|e| format!("reading movie {path}: {e}"))?;
@@ -832,6 +846,7 @@ impl SessionMut<'_> {
             ));
         }
         if let Some(source) = session.harness.rom_source()
+            && !lenient
             && source.digest != movie.header.rom_digest
         {
             return Err(format!(
@@ -841,10 +856,17 @@ impl SessionMut<'_> {
 
         session.harness.reset();
         session.frame_tick = 0;
-        session
-            .harness
-            .bind_movie(movie)
-            .map_err(|e| format!("binding movie {path}: {e}"))?;
+        if lenient {
+            session
+                .harness
+                .bind_movie_lenient(movie)
+                .map_err(|e| format!("binding movie {path}: {e}"))?;
+        } else {
+            session
+                .harness
+                .bind_movie(movie)
+                .map_err(|e| format!("binding movie {path}: {e}"))?;
+        }
         // Observations collected before the reset describe a run that no longer
         // exists; keeping them would silently mix two timelines.
         session.hits.clear();
@@ -1598,6 +1620,93 @@ mod tests {
             .expect_err("must refuse");
         assert!(err.contains("not_the_stub"), "unhelpful error: {err}");
         assert_eq!(s.frame_count(), 3, "the session was reset despite refusing");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The lenient bind keeps the machine check: a recording for another
+    /// machine is still refused before the reset.
+    #[test]
+    fn load_movie_lenient_still_refuses_another_machine() {
+        use phosphor_harness::MovieRecorder;
+
+        let (machine, _rec) = stub_machine(true);
+        let r = MovieRecorder::new(
+            "not_the_stub",
+            "not_the_stub",
+            [0u8; 32],
+            machine.input_controls(),
+            Vec::new(),
+            None,
+        );
+        let dir = std::env::temp_dir().join(format!("phosphor-rhai-movie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        // A filename of its own: the sibling refusal test writes "wrong.phmi"
+        // into the same per-process scratch dir, and the two run in parallel.
+        let path = dir.join("wrong_machine_lenient.phmi");
+        std::fs::write(&path, r.finish().encode()).expect("write movie");
+
+        let mut s = DebugSession::from_machine(machine);
+        s.mutate().unwrap().run_frames(3).unwrap();
+        let err = s
+            .mutate()
+            .unwrap()
+            .load_movie_lenient(path.to_str().unwrap())
+            .expect_err("must refuse");
+        assert!(err.contains("not_the_stub"), "unhelpful error: {err}");
+        assert_eq!(s.frame_count(), 3, "the session was reset despite refusing");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A recording from another dump of the same machine: strict
+    /// `load_movie` refuses it, `load_movie_lenient` binds and replays
+    /// it. Needs the real Marble Madness set; skipped without ROMs.
+    #[test]
+    fn load_movie_lenient_replays_a_different_dumps_recording() {
+        use phosphor_harness::{MovieRecorder, roms_dir};
+
+        let Some(roms) = roms_dir() else {
+            eprintln!("skipping cross-dump movie test: no ROMs (set PHOSPHOR_ROMS)");
+            return;
+        };
+        let mut s = match DebugSession::open("marblemadness", roms.to_str().unwrap()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping cross-dump movie test: {e}");
+                return;
+            }
+        };
+        s.mutate().unwrap().run_frames(3).unwrap();
+
+        let mut r = MovieRecorder::new(
+            "marblemadness",
+            "marble",
+            [0xBB; 32],
+            s.machine().input_controls(),
+            Vec::new(),
+            None,
+        );
+        for _ in 0..6 {
+            r.advance_frame();
+        }
+        let dir = std::env::temp_dir().join(format!("phosphor-rhai-movie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("cross-dump.phmi");
+        std::fs::write(&path, r.finish().encode()).expect("write movie");
+
+        let err = s
+            .mutate()
+            .unwrap()
+            .load_movie(path.to_str().unwrap())
+            .expect_err("strict must refuse the other dump");
+        assert!(err.contains("different ROM set"), "unhelpful error: {err}");
+        assert_eq!(s.frame_count(), 3, "the session was reset despite refusing");
+
+        s.mutate()
+            .unwrap()
+            .load_movie_lenient(path.to_str().unwrap())
+            .expect("lenient binds the other dump");
+        s.mutate().unwrap().run_frames(6).unwrap();
+        assert_eq!(s.frame_count(), 6);
         let _ = std::fs::remove_file(&path);
     }
 

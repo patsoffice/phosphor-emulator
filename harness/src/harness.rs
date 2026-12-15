@@ -497,6 +497,30 @@ impl Harness {
         {
             return Err(MovieError::RomMismatch);
         }
+        self.bind_movie_inner(movie)
+    }
+
+    /// Bind a movie recorded against a different ROM dump than the one
+    /// loaded, for callers that opted in (the script session's
+    /// `load_movie_lenient`). The machine itself still has to expose the
+    /// controls the recording names — [`MoviePlayer::bind`](crate::movie::MoviePlayer::bind)
+    /// enforces that — but the ROM digest is the caller's responsibility.
+    /// Warns when the digests differ, because silent divergence is the
+    /// reason the strict check exists.
+    pub fn bind_movie_lenient(&mut self, movie: Movie) -> Result<(), MovieError> {
+        if let Some(source) = &self.source
+            && source.digest != movie.header.rom_digest
+        {
+            log::warn!(
+                "binding a movie recorded against ROM digest {} onto loaded digest {}",
+                crate::movie::hex(&movie.header.rom_digest),
+                crate::movie::hex(&source.digest),
+            );
+        }
+        self.bind_movie_inner(movie)
+    }
+
+    fn bind_movie_inner(&mut self, movie: Movie) -> Result<(), MovieError> {
         if let Some(nv) = &movie.header.nvram {
             self.machine.load_nvram(nv);
         }
@@ -538,5 +562,49 @@ mod tests {
     fn zero_frame_motion_never_fires() {
         let m = motion(2, 0);
         assert!((0..8).all(|f| !m.active_on(f)));
+    }
+
+    /// `bind_movie_lenient` binds a recording from another dump of the same
+    /// machine where `bind_movie` refuses with `RomMismatch` — and the bound
+    /// movie then replays through the normal frame loop.
+    #[test]
+    fn bind_movie_lenient_accepts_another_dumps_recording() {
+        use crate::movie::MovieRecorder;
+
+        let entry = registry::find("joust").expect("joust is registered");
+        let controls = (entry.create_bare)().input_controls();
+        let mut r = MovieRecorder::new("joust", "joust", [0xBB; 32], controls, Vec::new(), None);
+        for _ in 0..4 {
+            r.advance_frame();
+        }
+        let movie = r.finish();
+
+        let mut strict = Harness::from_machine((entry.create_bare)());
+        strict.source = Some(RomSource {
+            entry,
+            revision: 0,
+            digest: [0xAA; 32],
+        });
+        assert!(
+            matches!(
+                strict.bind_movie(movie.clone()),
+                Err(MovieError::RomMismatch)
+            ),
+            "strict keeps refusing the other dump"
+        );
+
+        let mut lenient = Harness::from_machine((entry.create_bare)());
+        lenient.source = Some(RomSource {
+            entry,
+            revision: 0,
+            digest: [0xAA; 32],
+        });
+        lenient
+            .bind_movie_lenient(movie)
+            .expect("lenient binds the other dump");
+        for _ in 0..4 {
+            lenient.run_frame();
+        }
+        assert_eq!(lenient.frame_count(), 4);
     }
 }

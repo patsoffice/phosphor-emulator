@@ -118,6 +118,44 @@ pub static MARBLE_PROGRAM_ROM: RomRegion = RomRegion {
     ],
 };
 
+/// Optional homebrew program extension (sockets 17D/17E/18D/18E): two
+/// even/odd 16 KB pairs, de-interleaved into the image at 0x30000 and
+/// 0x38000 by [`load_maincpu_image`], inside the already-mapped program
+/// window. No reference dump exists, so the entries carry no checksums and
+/// match by name; sizes are still enforced. Absent files read back as 0xFF
+/// (see [`load_ext_chips`]), so a stock "marble" set boots unchanged.
+pub static MARBLE_EXT_PROGRAM_ROM: RomRegion = RomRegion {
+    size: 0x10000,
+    entries: &[
+        // Extension bank 0 (socket 17D even / 17E odd) → image 0x30000.
+        RomEntry {
+            name: "136033.631",
+            size: 0x4000,
+            offset: 0x00000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "136033.632",
+            size: 0x4000,
+            offset: 0x04000,
+            crc32: &[],
+        },
+        // Extension bank 1 (socket 18D even / 18E odd) → image 0x38000.
+        RomEntry {
+            name: "136033.633",
+            size: 0x4000,
+            offset: 0x08000,
+            crc32: &[],
+        },
+        RomEntry {
+            name: "136033.634",
+            size: 0x4000,
+            offset: 0x0C000,
+            crc32: &[],
+        },
+    ],
+};
+
 /// Alphanumerics character ROM (the shared motherboard font, 136032.104.f5):
 /// 512 tiles, 8×8, 2bpp.
 pub static MARBLE_ALPHA_ROM: RomRegion = RomRegion {
@@ -263,18 +301,48 @@ pub static MARBLE_SOUND_ROM: RomRegion = RomRegion {
 };
 
 /// Build the 0x88000-byte `maincpu` image from the concatenated chips: the
-/// 68010 program at 000000-07FFFF and the slapstic ROM at 080000-087FFF, with
-/// each even/odd chip pair de-interleaved into big-endian words.
+/// 68010 program at 000000-07FFFF (with the optional extension banks at
+/// 0x30000 and 0x38000 reading as 0xFF when their sockets are empty) and the
+/// slapstic ROM at 080000-087FFF, with each even/odd chip pair
+/// de-interleaved into big-endian words.
 fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
-    let chips = MARBLE_PROGRAM_ROM.load(rom_set)?;
+    let mut chips = MARBLE_PROGRAM_ROM.load(rom_set)?;
+    chips.extend_from_slice(&load_ext_chips(rom_set)?);
+    Ok(assemble_maincpu_image(&chips))
+}
+
+/// Load the optional extension chips, tolerating absence per chip: a missing
+/// file reads back as 0xFF, what an unpopulated socket sees. Present files
+/// still go through the size check; with no checksums on homebrew chips
+/// there is nothing else to verify.
+fn load_ext_chips(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
+    let mut chips = Vec::with_capacity(MARBLE_EXT_PROGRAM_ROM.size);
+    for entry in MARBLE_EXT_PROGRAM_ROM.entries {
+        match rom_set.require_sized(entry.name, entry.size) {
+            Ok(data) => chips.extend_from_slice(data),
+            Err(RomLoadError::MissingFile(_)) => {
+                chips.resize(chips.len() + entry.size, 0xFF);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(chips)
+}
+
+/// De-interleave concatenated even/odd chip pairs into the big-endian image:
+/// even chip = high byte, odd chip = low byte (standard 16-bit ROM
+/// interleave). Takes the base chips with the extension chips appended.
+fn assemble_maincpu_image(chips: &[u8]) -> Vec<u8> {
     let mut image = vec![0u8; 0x88000];
     // (dst_base, even_chip_offset, odd_chip_offset) for each 0x4000-byte pair.
-    const PAIRS: [(usize, usize, usize); 6] = [
+    const PAIRS: [(usize, usize, usize); 8] = [
         (0x00000, 0x00000, 0x04000), // BIOS
         (0x10000, 0x08000, 0x0C000), // cartridge bank 0
         (0x18000, 0x10000, 0x14000), // cartridge bank 1
         (0x20000, 0x18000, 0x1C000), // cartridge bank 2
         (0x28000, 0x20000, 0x24000), // cartridge bank 3
+        (0x30000, 0x30000, 0x34000), // extension bank 0 (optional)
+        (0x38000, 0x38000, 0x3C000), // extension bank 1 (optional)
         (0x80000, 0x28000, 0x2C000), // slapstic
     ];
     for (dst, even, odd) in PAIRS {
@@ -283,7 +351,7 @@ fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
             image[dst + 2 * i + 1] = chips[odd + i]; // odd address = low byte
         }
     }
-    Ok(image)
+    image
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1204,83 @@ mod tests {
         assert_eq!(irgb4444_to_rgb(0xFF00), (254, 0, 0));
         // Half intensity (0x8→0x88), full green: (0x88 * 0xFF) >> 8 = 135.
         assert_eq!(irgb4444_to_rgb(0x80F0), (0, 135, 0));
+    }
+
+    // -- Optional program extension (sockets 17D/17E/18D/18E) ----------------
+
+    #[test]
+    fn ext_program_manifest_pins_the_homebrew_chips() {
+        let chips: Vec<(&str, usize, usize)> = MARBLE_EXT_PROGRAM_ROM
+            .entries
+            .iter()
+            .map(|e| (e.name, e.size, e.offset))
+            .collect();
+        assert_eq!(
+            chips,
+            [
+                ("136033.631", 0x4000, 0x00000),
+                ("136033.632", 0x4000, 0x04000),
+                ("136033.633", 0x4000, 0x08000),
+                ("136033.634", 0x4000, 0x0C000),
+            ],
+            "extension chips stay 16 KB even/odd pairs in load order"
+        );
+        assert!(
+            MARBLE_EXT_PROGRAM_ROM
+                .entries
+                .iter()
+                .all(|e| e.crc32.is_empty()),
+            "homebrew chips have no reference dump to check against"
+        );
+    }
+
+    #[test]
+    fn ext_chips_absent_read_back_unpopulated() {
+        let chips = load_ext_chips(&RomSet::from_slices(&[])).unwrap();
+        assert_eq!(
+            chips,
+            vec![0xFF; 0x10000],
+            "empty sockets read 0xFF, so a stock set boots unchanged"
+        );
+    }
+
+    #[test]
+    fn ext_chips_load_per_chip_when_partly_present() {
+        let even = vec![0x12u8; 0x4000];
+        let odd = vec![0x34u8; 0x4000];
+        let set = RomSet::from_slices(&[
+            ("136033.631", even.as_slice()),
+            ("136033.632", odd.as_slice()),
+        ]);
+        let chips = load_ext_chips(&set).unwrap();
+        assert_eq!(&chips[0x00000..0x04000], &even[..]);
+        assert_eq!(&chips[0x04000..0x08000], &odd[..]);
+        assert_eq!(
+            &chips[0x08000..0x10000],
+            &vec![0xFF; 0x8000][..],
+            "the missing bank still reads unpopulated"
+        );
+    }
+
+    #[test]
+    fn assembled_image_deinterleaves_the_extension_pairs() {
+        let mut all = vec![0u8; 0x30000];
+        all[0] = 0xAA; // base still maps: BIOS even first byte
+        let mut ext = vec![0xFFu8; 0x10000];
+        ext[0] = 0x12;
+        ext[0x4000] = 0x34;
+        ext[0x8000] = 0x56;
+        ext[0xC000] = 0x78;
+        all.extend_from_slice(&ext);
+        let image = assemble_maincpu_image(&all);
+        assert_eq!(image[0x00000], 0xAA);
+        assert_eq!(&image[0x30000..0x30002], &[0x12, 0x34]);
+        assert_eq!(&image[0x38000..0x38002], &[0x56, 0x78]);
+        assert_eq!(
+            &image[0x30002..0x38000],
+            &vec![0xFF; 0x7FFE][..],
+            "the rest of bank 0 is untouched fill"
+        );
     }
 
     #[test]

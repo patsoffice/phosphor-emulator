@@ -136,6 +136,18 @@ fn register_machine(engine: &mut Engine) {
                 .and_then(|mut s| s.load_movie(path).map_err(|e| e.into()))
         },
     );
+    // Lenient counterpart: replay a movie recorded against a different ROM
+    // dump of the same machine. Same machine check as `load_movie`; the ROM
+    // digest check is the caller's responsibility.
+    engine.register_fn(
+        "load_movie_lenient",
+        |m: &mut Machine, path: &str| -> Result<(), Box<EvalAltResult>> {
+            m.borrow_mut()
+                .mutate()
+                .map_err(lock_err)
+                .and_then(|mut s| s.load_movie_lenient(path).map_err(|e| e.into()))
+        },
+    );
     engine.register_fn(
         "run_frames",
         |m: &mut Machine, n: i64| -> Result<(), Box<EvalAltResult>> {

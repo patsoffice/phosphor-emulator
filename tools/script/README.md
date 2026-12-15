@@ -136,6 +136,7 @@ accessor.
 |---|---|---|
 | `m.run_frames(n)` | `run_frames` | `()` — advance `n` whole frames |
 | `m.load_movie(path)` | `load_movie` | `()` — reset to power-on and replay a recorded `.phmi`; errors on a movie for another machine or ROM dump |
+| `m.load_movie_lenient(path)` | `load_movie_lenient` | `()` — like `load_movie`, but replays a movie recorded against a different dump of the same machine; errors on a movie for another machine |
 | `m.step()` | `step` | `int` — advance one cycle; bitmask of CPUs at an instruction boundary |
 | `m.read(cpu, addr)` | `read` | `int` — byte value, or `-1` if unmapped / no debug support |
 | `m.pc(cpu)` | `pc` | `int` — program counter, or `-1` if none |
@@ -404,6 +405,12 @@ never recorded against, the second would bind fine and then silently diverge.
 The ROM-digest check is skipped only for a session wrapping a machine someone
 else booted (the in-frontend console), which has no ROM path to re-derive it
 from.
+
+`m.load_movie_lenient(path)` lifts the second refusal on purpose: the machine
+check stays, but a recording from another dump of the same machine binds, with
+a warning naming both digests. Divergence past the bind is the caller's
+problem, so this is for comparing builds of the same game — a MAME dump
+against a development build, say — not for mixing games.
 
 ### Watchpoints
 
