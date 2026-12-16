@@ -121,6 +121,9 @@ pub struct TraceOptions<'a> {
     /// `--break-pc`) streams it to stdout and returns an empty string, with its
     /// run summary on stderr. With a file, both return the summary.
     pub out: Option<&'a Path>,
+    /// Skip CRC32 verification (and cross-dump movie checks, where they
+    /// apply): `--no-verify`.
+    pub no_verify: bool,
 }
 
 impl<'a> TraceOptions<'a> {
@@ -411,6 +414,7 @@ pub fn run_trace(opts: TraceOptions<'_>) -> Result<String, String> {
         stop_on_hang,
         format,
         out,
+        no_verify,
     } = opts;
 
     if events.is_none() && watch.is_none() && cpu.is_none() && break_pc.is_none() && !hang {
@@ -452,15 +456,27 @@ pub fn run_trace(opts: TraceOptions<'_>) -> Result<String, String> {
         None => Vec::new(),
     };
 
-    let mut harness = Harness::build(
-        machine,
-        path,
-        rom_set,
-        nvram,
-        coin_at,
-        &press_specs,
-        &motion_specs,
-    )?;
+    let mut harness = if no_verify {
+        Harness::build_lenient(
+            machine,
+            path,
+            rom_set,
+            nvram,
+            coin_at,
+            &press_specs,
+            &motion_specs,
+        )?
+    } else {
+        Harness::build(
+            machine,
+            path,
+            rom_set,
+            nvram,
+            coin_at,
+            &press_specs,
+            &motion_specs,
+        )?
+    };
     apply_dip_specs(&mut harness, &dip_specs)?;
     if let Some(p) = entropy_file {
         let values = parse_entropy_file(p)?;

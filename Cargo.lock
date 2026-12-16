@@ -1282,6 +1282,7 @@ dependencies = [
  "phosphor-machines",
  "phosphor-slapstic",
  "png",
+ "zip",
 ]
 
 [[package]]

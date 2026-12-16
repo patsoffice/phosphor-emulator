@@ -38,6 +38,8 @@ pub struct SlapsticTraceOptions<'a> {
     pub path: Option<&'a str>,
     /// A flat homebrew image to boot instead of a ROM set.
     pub image: Option<&'a Path>,
+    /// Skip CRC32 verification: `--no-verify`.
+    pub no_verify: bool,
 }
 
 /// Length of Marble's flat `maincpu` image: the 68010 program at
@@ -66,7 +68,11 @@ pub(crate) fn boot_image(image: &[u8]) -> Result<MarbleSystem, String> {
 
 /// Marble's board booted from a ROM set revision (the first when `rom_set` is
 /// `None`).
-fn boot_rom_set(rom_set: Option<&str>, path: &str) -> Result<MarbleSystem, String> {
+fn boot_rom_set(
+    rom_set: Option<&str>,
+    path: &str,
+    no_verify: bool,
+) -> Result<MarbleSystem, String> {
     let entry = registry::find("marblemadness")
         .ok_or_else(|| "marblemadness is not a registered machine".to_string())?;
     let rev = match rom_set {
@@ -79,8 +85,12 @@ fn boot_rom_set(rom_set: Option<&str>, path: &str) -> Result<MarbleSystem, Strin
         })?,
         None => 0,
     };
-    let rom_set = phosphor_harness::load_revision_set(entry, path, rev)
-        .map_err(|e| format!("loading ROM set: {e}"))?;
+    let rom_set = if no_verify {
+        phosphor_harness::load_revision_set_lenient(entry, path, rev)
+    } else {
+        phosphor_harness::load_revision_set(entry, path, rev)
+    }
+    .map_err(|e| format!("loading ROM set: {e}"))?;
     let mut sys = MarbleSystem::new();
     sys.load_rom_set(&rom_set)
         .map_err(|e| format!("loading Marble ROMs: {e}"))?;
@@ -139,7 +149,7 @@ pub fn run_slapstic_trace(opts: SlapsticTraceOptions<'_>) -> Result<String, Stri
                 std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
             boot_image(&image)?
         }
-        (None, Some(path)) => boot_rom_set(opts.rom_set, path)?,
+        (None, Some(path)) => boot_rom_set(opts.rom_set, path, opts.no_verify)?,
         (None, None) => return Err("give a ROM set path, or --image".to_string()),
     };
     let events = capture(&mut sys, opts.from_frame, opts.frames);
@@ -246,7 +256,7 @@ mod tests {
             eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
             return;
         };
-        let mut sys = match boot_rom_set(None, dir.to_str().expect("rom dir is UTF-8")) {
+        let mut sys = match boot_rom_set(None, dir.to_str().expect("rom dir is UTF-8"), false) {
             Ok(sys) => sys,
             Err(e) => {
                 eprintln!("skipping marblemadness: {e}");

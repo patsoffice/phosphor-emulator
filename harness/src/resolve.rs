@@ -153,24 +153,47 @@ pub fn present_revisions(entry: &MachineEntry, path: &str) -> Vec<usize> {
 /// Load revision `rev`'s set without building a machine, for the disasm
 /// region and gfx commands, which assemble bytes rather than boot.
 pub fn load_revision_set(entry: &MachineEntry, path: &str, rev: usize) -> Result<RomSet, String> {
+    load_revision_set_inner(entry, path, rev, false)
+}
+
+/// Lenient counterpart of [`load_revision_set`]: CRC32 checks are skipped
+/// (sizes still enforced), for disassembling modified or development-build
+/// ROMs. Only callers that opt in (`disasm --no-verify`) come here.
+pub fn load_revision_set_lenient(
+    entry: &MachineEntry,
+    path: &str,
+    rev: usize,
+) -> Result<RomSet, String> {
+    load_revision_set_inner(entry, path, rev, true)
+}
+
+fn load_revision_set_inner(
+    entry: &MachineEntry,
+    path: &str,
+    rev: usize,
+    lenient: bool,
+) -> Result<RomSet, String> {
     let revision = entry
         .revisions
         .get(rev)
         .ok_or_else(|| format!("'{}' has no revision {rev}", entry.name))?;
+    let load = |path: &str, names: &[&str], what: &str| {
+        load_rom_set(path, names)
+            .map(|set| set.with_lenient(lenient))
+            .map_err(|e| format!("loading ROM set {what}: {e}"))
+    };
     if !Path::new(path).is_dir() {
         // Not a directory: the names are not consulted, exactly as in
         // `load_rom_set`.
-        return load_rom_set(path, revision.names)
-            .map_err(|e| format!("loading ROM set {path}: {e}"));
+        return load(path, revision.names, path);
     }
     for &name in revision.names {
         if Path::new(path).join(format!("{name}.zip")).exists() {
-            return load_rom_set(path, &[name])
-                .map_err(|e| format!("loading ROM set {name}.zip: {e}"));
+            return load(path, &[name], &format!("{name}.zip"));
         }
     }
     // No archive of this revision: the loose-file fallback, as in `resolve`.
-    load_rom_set(path, revision.names).map_err(|e| format!("loading ROM set {path}: {e}"))
+    load(path, revision.names, path)
 }
 
 // -- Movie replay boot selection -------------------------------------------------
@@ -641,6 +664,48 @@ mod tests {
         assert_eq!(resolved.source.revision, 0);
         let resolved = resolve_lenient(&TOY_LENIENT, dir.to_str().unwrap(), Some("rev0a")).unwrap();
         assert_eq!(resolved.source.revision, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `load_revision_set_lenient` marks the set so region assembly accepts
+    /// modified dumps; the strict loader refuses them at the checksum.
+    #[test]
+    fn lenient_revision_sets_assemble_modified_dumps() {
+        use phosphor_machines::marblemadness::{
+            MARBLE_ALPHA_ROM, MARBLE_EXT_PROGRAM_ROM, MARBLE_PROGRAM_ROM, MARBLE_PROM,
+            MARBLE_SOUND_ROM, MARBLE_TILE_ROM,
+        };
+
+        let entry = registry::find("marblemadness").expect("marblemadness is registered");
+        let dir = scratch();
+        // Right names and sizes, wrong bytes throughout: what a
+        // development-build ROM set looks like to the loader.
+        for region in [
+            &MARBLE_PROGRAM_ROM,
+            &MARBLE_EXT_PROGRAM_ROM,
+            &MARBLE_ALPHA_ROM,
+            &MARBLE_TILE_ROM,
+            &MARBLE_PROM,
+            &MARBLE_SOUND_ROM,
+        ] {
+            for e in region.entries {
+                std::fs::write(dir.join(e.name), vec![0xA5u8; e.size]).unwrap();
+            }
+        }
+        let path = dir.to_str().unwrap();
+
+        let strict = load_revision_set(entry, path, 0).expect("set loading never verifies");
+        assert!(!strict.is_lenient());
+        assert!(
+            MARBLE_PROGRAM_ROM.load(&strict).is_err(),
+            "strict assembly must refuse modified bytes"
+        );
+
+        let lenient = load_revision_set_lenient(entry, path, 0).expect("lenient set loads");
+        assert!(lenient.is_lenient());
+        MARBLE_PROGRAM_ROM
+            .load(&lenient)
+            .expect("lenient assembly accepts modified bytes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

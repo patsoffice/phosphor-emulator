@@ -18,7 +18,9 @@ use phosphor_core::core::machine::{FrontendMachine, InputEvent, InputId};
 use phosphor_machines::registry;
 
 use crate::movie::{Movie, MovieError, MoviePlayer};
-use crate::resolve::{ReplayBoot, RomSource, check_movie_rom_set, replay_boot, resolve};
+use crate::resolve::{
+    ReplayBoot, RomSource, check_movie_rom_set, replay_boot, resolve, resolve_lenient,
+};
 
 /// Default frames to hold a scripted input down (coin / `--press` pulse).
 const DEFAULT_HOLD: usize = 8;
@@ -251,6 +253,27 @@ impl Harness {
         movie: Movie,
         rom_set: Option<&str>,
     ) -> Result<Self, String> {
+        Self::from_movie_inner(roms_path, movie, rom_set, false)
+    }
+
+    /// Lenient counterpart of [`from_movie`](Self::from_movie): the boot
+    /// skips CRC32 verification and the digest check is skipped, for
+    /// replaying a movie recorded against another dump of the same machine
+    /// (see `disasm --no-verify`). Warns with both digests when they differ.
+    pub fn from_movie_lenient(
+        roms_path: &str,
+        movie: Movie,
+        rom_set: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::from_movie_inner(roms_path, movie, rom_set, true)
+    }
+
+    fn from_movie_inner(
+        roms_path: &str,
+        movie: Movie,
+        rom_set: Option<&str>,
+        lenient: bool,
+    ) -> Result<Self, String> {
         let name = movie.header.machine.clone();
         let entry = registry::find(&name).ok_or_else(|| {
             let avail: Vec<&str> = registry::all().iter().map(|e| e.name).collect();
@@ -290,7 +313,11 @@ impl Harness {
                 }
             },
         };
-        let resolved = resolve(entry, roms_path, boot)?;
+        let resolved = if lenient {
+            resolve_lenient(entry, roms_path, boot)?
+        } else {
+            resolve(entry, roms_path, boot)?
+        };
         let mut machine_box = resolved.machine;
 
         // A movie replayed against a different dump boots fine and then diverges
@@ -298,22 +325,30 @@ impl Harness {
         // golden hash that moved for no visible reason.
         let actual = resolved.source.digest;
         if actual != movie.header.rom_digest {
-            let recorded = if movie.header.rom_set.is_empty() {
-                String::new()
+            if lenient {
+                log::warn!(
+                    "replaying a movie recorded against ROM digest {} onto loaded digest {}",
+                    crate::movie::hex(&movie.header.rom_digest),
+                    crate::movie::hex(&actual),
+                );
             } else {
-                format!(" (recorded on '{}')", movie.header.rom_set)
-            };
-            return Err(format!(
-                "{}: movie expects {}{}, this build computes {} for '{name}' booted \
+                let recorded = if movie.header.rom_set.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (recorded on '{}')", movie.header.rom_set)
+                };
+                return Err(format!(
+                    "{}: movie expects {}{}, this build computes {} for '{name}' booted \
                  from '{}' ({why}). This digest covers the member files of the dump \
                  that was loaded, so a mismatch means the bytes differ: a different \
                  revision of the set, or a different archive of the same game.",
-                MovieError::RomMismatch,
-                crate::movie::hex(&movie.header.rom_digest),
-                recorded,
-                crate::movie::hex(&actual),
-                resolved.source.set(),
-            ));
+                    MovieError::RomMismatch,
+                    crate::movie::hex(&movie.header.rom_digest),
+                    recorded,
+                    crate::movie::hex(&actual),
+                    resolved.source.set(),
+                ));
+            }
         }
 
         machine_box.reset();

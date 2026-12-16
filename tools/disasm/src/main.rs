@@ -32,8 +32,8 @@ use phosphor_machines::registry;
 
 use phosphor_harness::movie::{Movie, MovieRecord, hex};
 use phosphor_harness::{
-    Harness, hash_frame, hash_vectors, load_revision_set, load_rom_set, render_oriented,
-    stem_revision,
+    Harness, hash_frame, hash_vectors, load_revision_set, load_revision_set_lenient, load_rom_set,
+    render_oriented, stem_revision,
 };
 
 mod audiodiff;
@@ -141,6 +141,8 @@ enum Command {
         /// ROM set: a `.zip` archive or a directory of loose ROM files
         /// (not needed when listing regions).
         path: Option<String>,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Decode a machine's graphics ROM region to a PNG tile/sprite sheet.
     Gfxview {
@@ -167,6 +169,8 @@ enum Command {
         /// ROM set: a `.zip` archive or a directory of loose ROM files
         /// (not needed when listing regions).
         path: Option<String>,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Boot a registered machine for N frames and dump the rendered frame to a
     /// PNG — a headless equivalent of a frontend screenshot, for validating a
@@ -213,6 +217,8 @@ enum Command {
         dip: Option<String>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         path: String,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Boot a registered machine, run N frames, and observe CPU/bus state
     /// headlessly: the board's event ring (`--events`) and memory watchpoints
@@ -308,6 +314,8 @@ enum Command {
         out: Option<PathBuf>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         path: String,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Boot Marble, trace the Slapstic FSM over a frame window, and emit one
     /// JSON object per line: every access that moved the FSM plus every
@@ -339,6 +347,8 @@ enum Command {
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         #[arg(required_unless_present = "image")]
         path: Option<String>,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Build a homebrew image that switches through every mode and bank,
     /// boot it on Marble's board with no ROMs, trace it, replay the trace,
@@ -396,7 +406,7 @@ enum Command {
         movie: PathBuf,
         /// ROM revision to boot, overriding the movie's own (its recorded
         /// set, or v2 digest inference). The movie's digest check still
-        /// verifies the booted dump.
+        /// verifies the booted dump, unless `--no-verify` skips it.
         #[arg(long, value_name = "NAME")]
         rom_set: Option<String>,
         /// Frames to run. Defaults to the movie's own span; running longer is
@@ -416,6 +426,8 @@ enum Command {
         audio_out: Option<PathBuf>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         path: String,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Inspect and verify input movies.
     Movie {
@@ -567,7 +579,7 @@ enum MovieCommand {
         movie: PathBuf,
         /// ROM revision to boot, overriding the movie's own (its recorded
         /// set, or v2 digest inference). The movie's digest check still
-        /// verifies the booted dump.
+        /// verifies the booted dump, unless `--no-verify` skips it.
         #[arg(long, value_name = "NAME")]
         rom_set: Option<String>,
         /// Frames to run (default: the movie's own span).
@@ -575,6 +587,8 @@ enum MovieCommand {
         frames: Option<usize>,
         /// ROM set: a `.zip` archive or a directory of loose ROM files.
         path: String,
+        #[command(flatten)]
+        verify: VerifyArgs,
     },
     /// Rewrite a movie's registry name, for carrying a recording across a
     /// machine rename. Records address controls by stable name, so a rename
@@ -606,6 +620,17 @@ struct RangeArgs {
     /// Stop after N instructions.
     #[arg(long)]
     count: Option<usize>,
+}
+
+/// Skip ROM verification. Flattened into every subcommand that loads ROM
+/// sets or replays movies.
+#[derive(Args)]
+struct VerifyArgs {
+    /// Boot without CRC32 verification, for modified or development-build
+    /// ROMs (sizes still enforced), and replay movies recorded against
+    /// other ROM dumps of the same machine.
+    #[arg(long)]
+    no_verify: bool,
 }
 
 /// CPUs with a `phosphor-core` disassembler. Value names are lowercase
@@ -691,12 +716,14 @@ fn run_command(cmd: Command) -> Result<String, String> {
             rom_set,
             range,
             path,
+            verify,
         } => run_machine(
             &machine,
             region.as_deref(),
             &range,
             path.as_deref(),
             rom_set.as_deref(),
+            verify.no_verify,
         ),
         Command::Gfxview {
             machine,
@@ -706,6 +733,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             scale,
             out,
             path,
+            verify,
         } => run_gfxview(
             &machine,
             region.as_deref(),
@@ -714,6 +742,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             out.as_deref(),
             path.as_deref(),
             rom_set.as_deref(),
+            verify.no_verify,
         ),
         Command::Frameshot {
             machine,
@@ -727,6 +756,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             audio_out,
             dip,
             path,
+            verify,
         } => run_frameshot(
             &machine,
             rom_set.as_deref(),
@@ -739,6 +769,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             audio_out.as_deref(),
             dip.as_deref(),
             &path,
+            verify.no_verify,
         ),
         Command::Trace {
             machine,
@@ -761,6 +792,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             format,
             out,
             path,
+            verify,
         } => trace::run_trace(trace::TraceOptions {
             rom_set: rom_set.as_deref(),
             frames,
@@ -780,6 +812,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             stop_on_hang,
             format,
             out: out.as_deref(),
+            no_verify: verify.no_verify,
             ..trace::TraceOptions::new(&machine, &path)
         }),
         Command::SlapsticTrace {
@@ -790,6 +823,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             out,
             image,
             path,
+            verify,
         } => slapstic_trace::run_slapstic_trace(slapstic_trace::SlapsticTraceOptions {
             machine: &machine,
             rom_set: rom_set.as_deref(),
@@ -798,6 +832,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             out: out.as_deref(),
             path: path.as_deref(),
             image: image.as_deref(),
+            no_verify: verify.no_verify,
         }),
         Command::SlapsticRoundtrip { out, out_image } => {
             slapstic_roundtrip::run_slapstic_roundtrip(out.as_deref(), out_image.as_deref())
@@ -827,6 +862,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             compare,
             audio_out,
             path,
+            verify,
         } => run_replay(
             &movie,
             rom_set.as_deref(),
@@ -835,6 +871,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             compare.as_deref(),
             audio_out.as_deref(),
             &path,
+            verify.no_verify,
         ),
         Command::Movie { cmd } => match cmd {
             MovieCommand::Info { movie } => run_movie_info(&movie),
@@ -843,7 +880,8 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 rom_set,
                 frames,
                 path,
-            } => run_movie_check(&movie, rom_set.as_deref(), frames, &path),
+                verify,
+            } => run_movie_check(&movie, rom_set.as_deref(), frames, &path, verify.no_verify),
             MovieCommand::Retarget {
                 movie,
                 machine,
@@ -936,8 +974,13 @@ fn run_frameshot(
     audio_out: Option<&Path>,
     dip: Option<&str>,
     path: &str,
+    no_verify: bool,
 ) -> Result<String, String> {
-    let mut harness = Harness::build(machine, path, rom_set, nvram, coin_at, &[], &[])?;
+    let mut harness = if no_verify {
+        Harness::build_lenient(machine, path, rom_set, nvram, coin_at, &[], &[])?
+    } else {
+        Harness::build(machine, path, rom_set, nvram, coin_at, &[], &[])?
+    };
     // Before the first frame, so a switch that only takes effect at boot (a
     // self-test toggle, say) is already set when the machine looks at it.
     if let Some(spec) = dip {
@@ -1055,6 +1098,7 @@ fn load_movie(path: &Path) -> Result<Movie, String> {
 /// The gameplay counterpart of `frameshot`. Everything about the machine — which
 /// one, its ROM digest, NVRAM, DIP bytes and audio rate — comes from the movie,
 /// so the only thing the caller supplies is where the ROMs live.
+#[allow(clippy::too_many_arguments)]
 fn run_replay(
     movie_path: &Path,
     rom_set: Option<&str>,
@@ -1063,6 +1107,7 @@ fn run_replay(
     compare: Option<&Path>,
     audio_out: Option<&Path>,
     roms: &str,
+    no_verify: bool,
 ) -> Result<String, String> {
     let movie = load_movie(movie_path)?;
     let machine = movie.header.machine.clone();
@@ -1072,7 +1117,11 @@ fn run_replay(
     // into a few seconds later.
     let frames = frames.unwrap_or(span);
 
-    let mut harness = Harness::from_movie(roms, movie, rom_set)?;
+    let mut harness = if no_verify {
+        Harness::from_movie_lenient(roms, movie, rom_set)?
+    } else {
+        Harness::from_movie(roms, movie, rom_set)?
+    };
     let (audio, rate, channels) = run_capturing_audio(&mut harness, frames);
 
     let machine_box = harness.machine_mut();
@@ -1267,13 +1316,18 @@ fn run_movie_check(
     rom_set: Option<&str>,
     frames: Option<usize>,
     roms: &str,
+    no_verify: bool,
 ) -> Result<String, String> {
     let movie = load_movie(movie_path)?;
     let machine = movie.header.machine.clone();
     let span = movie.header.frames as usize;
     let frames = frames.unwrap_or(span);
 
-    let mut harness = Harness::from_movie(roms, movie, rom_set)?;
+    let mut harness = if no_verify {
+        Harness::from_movie_lenient(roms, movie, rom_set)?
+    } else {
+        Harness::from_movie(roms, movie, rom_set)?
+    };
     for _ in 0..frames {
         harness.run_frame();
     }
@@ -1574,6 +1628,7 @@ fn run_machine(
     range: &RangeArgs,
     path: Option<&str>,
     rom_set: Option<&str>,
+    no_verify: bool,
 ) -> Result<String, String> {
     // With no --region, list what's available (no ROM files required).
     let Some(region) = region else {
@@ -1603,7 +1658,11 @@ fn run_machine(
     let rev = revision_index(entry, machine, rom_set, path)?;
     // No extra prefix: `load_revision_set` already reports which archive it
     // was loading.
-    let set = load_revision_set(entry, path, rev)?;
+    let set = if no_verify {
+        load_revision_set_lenient(entry, path, rev)?
+    } else {
+        load_revision_set(entry, path, rev)?
+    };
     let data = (r.load)(&set).map_err(|e| format!("assembling region '{region}': {e}"))?;
     disassemble(CpuArg::from(r.cpu), &data, r.org, range)
 }
@@ -1655,6 +1714,7 @@ fn list_regions(machine: &str) -> String {
 /// [`load_rom_set`] with the machine's registry ROM names, assemble the bytes,
 /// then decode + composite + write. The palette comes from the region's color
 /// PROM when it has one, else a grayscale ramp sized to the layout's bit depth.
+#[allow(clippy::too_many_arguments)]
 fn run_gfxview(
     machine: &str,
     region: Option<&str>,
@@ -1663,6 +1723,7 @@ fn run_gfxview(
     out: Option<&Path>,
     path: Option<&str>,
     rom_set: Option<&str>,
+    no_verify: bool,
 ) -> Result<String, String> {
     // With no --region, list what's available (no ROM files required).
     let Some(region) = region else {
@@ -1692,7 +1753,11 @@ fn run_gfxview(
     let rev = revision_index(entry, machine, rom_set, path)?;
     // No extra prefix: `load_revision_set` already reports which archive it
     // was loading.
-    let set = load_revision_set(entry, path, rev)?;
+    let set = if no_verify {
+        load_revision_set_lenient(entry, path, rev)?
+    } else {
+        load_revision_set(entry, path, rev)?
+    };
     let bytes = (r.load)(&set).map_err(|e| format!("assembling gfx region '{region}': {e}"))?;
 
     let cache = decode_gfx(&bytes, 0, r.count as usize, r.layout);
@@ -1896,6 +1961,7 @@ mod tests {
             &range,
             Some("nowhere/missing.zip"),
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -1911,6 +1977,7 @@ mod tests {
             None,
             Some("nowhere/missing.zip"),
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -2089,6 +2156,7 @@ mod tests {
             },
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -2264,7 +2332,7 @@ mod tests {
     #[test]
     fn gfxview_unknown_machine_lists_nothing() {
         // No --region → listing path; unknown machine has no gfx regions.
-        let out = run_gfxview("does-not-exist", None, 16, 1, None, None, None).unwrap();
+        let out = run_gfxview("does-not-exist", None, 16, 1, None, None, None, false).unwrap();
         assert!(out.contains("no gfx regions registered"), "{out}");
         assert_eq!(list_gfx_regions("does-not-exist"), out);
     }
@@ -2272,8 +2340,17 @@ mod tests {
     #[test]
     fn gfxview_unknown_region_errors_helpfully() {
         // Decoding an unregistered region fails before any ROM is required.
-        let err =
-            run_gfxview("does-not-exist", Some("sprites"), 16, 1, None, None, None).unwrap_err();
+        let err = run_gfxview(
+            "does-not-exist",
+            Some("sprites"),
+            16,
+            1,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("no gfx regions registered"), "{err}");
     }
 }

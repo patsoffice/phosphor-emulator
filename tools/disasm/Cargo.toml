@@ -15,3 +15,6 @@ phosphor-slapstic = { path = "../slapstic" }
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 env_logger.workspace = true
+
+[dev-dependencies]
+zip = "9"

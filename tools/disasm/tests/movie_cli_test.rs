@@ -357,6 +357,182 @@ fn replay_refuses_a_movie_recorded_against_other_roms() {
 }
 
 // ---------------------------------------------------------------------------
+// --no-verify: modified ROMs and cross-dump movies
+// ---------------------------------------------------------------------------
+
+/// A movie for the first found machine with a foreign digest and no records:
+/// strict replay refuses it at the digest, lenient replay binds vacuously
+/// and runs the (empty) span.
+fn foreign_movie(dir: &Path) -> Option<(String, PathBuf)> {
+    let all = registry::all();
+    let entry = all.iter().find(|e| {
+        e.archive_names()
+            .iter()
+            .any(|n| dir.join(format!("{n}.zip")).exists())
+    })?;
+    let movie = Movie {
+        header: MovieHeader {
+            machine: entry.name.to_string(),
+            rom_set: String::new(),
+            rom_digest: [0xEE; 32],
+            controls: Vec::new(),
+            dip: Vec::new(),
+            nvram: None,
+            host_sample_rate: 44_100,
+            frames: 1,
+        },
+        records: Vec::new(),
+    };
+    Some((entry.name.to_string(), write_movie("foreign.phmi", &movie)))
+}
+
+#[test]
+fn replay_no_verify_runs_a_movie_from_another_dump() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((machine, path)) = foreign_movie(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let png = scratch().join("replay-lenient.png");
+    let out = disasm(&[
+        "replay",
+        "--movie",
+        path.to_str().unwrap(),
+        "-o",
+        png.to_str().unwrap(),
+        "--no-verify",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(
+        out.ok,
+        "lenient replay failed for {machine}: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(png.exists(), "replay did not write {}", png.display());
+}
+
+#[test]
+fn movie_check_no_verify_hashes_a_movie_from_another_dump() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = foreign_movie(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let out = disasm(&[
+        "movie",
+        "check",
+        path.to_str().unwrap(),
+        dir.to_str().unwrap(),
+        "--no-verify",
+    ]);
+    assert!(
+        out.ok,
+        "lenient movie check failed: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains("frame:   sha256:"),
+        "expected a frames.toml-shaped hash, got:\n{}",
+        out.stdout
+    );
+}
+
+/// Unzip the first found set, flip one byte of its first member, and boot
+/// the modified dump: strict `frameshot` fails the checksum, `--no-verify`
+/// boots and captures.
+#[test]
+fn frameshot_no_verify_boots_modified_roms() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let all = registry::all();
+    let Some(entry) = all.iter().find(|e| {
+        e.archive_names()
+            .iter()
+            .any(|n| dir.join(format!("{n}.zip")).exists())
+    }) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let archive_names = entry.archive_names();
+    let zip_name = archive_names
+        .iter()
+        .find(|n| dir.join(format!("{n}.zip")).exists())
+        .unwrap();
+    let modified = scratch().join("modified");
+    std::fs::create_dir_all(&modified).expect("scratch dir");
+    let file = std::fs::File::open(dir.join(format!("{zip_name}.zip"))).expect("zip");
+    let mut zip = zip::ZipArchive::new(file).expect("zip opens");
+    let mut flipped = 0;
+    for i in 0..zip.len() {
+        let mut member = zip.by_index(i).expect("member");
+        let out_path = modified.join(member.enclosed_name().expect("safe member name"));
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).expect("member dir");
+        }
+        let mut bytes = Vec::new();
+        std::io::copy(&mut member, &mut bytes).expect("read member");
+        if !bytes.is_empty() {
+            // Flip a byte in every member: any verified chip then fails the
+            // strict checksum, while sizes (still enforced under --no-verify)
+            // are untouched.
+            bytes[0] ^= 0xFF;
+            flipped += 1;
+        }
+        std::fs::write(&out_path, &bytes).expect("write member");
+    }
+    assert!(flipped > 0, "the archive has no content to modify");
+
+    let strict_png = scratch().join("strict.png");
+    let strict = disasm(&[
+        "frameshot",
+        "--machine",
+        entry.name,
+        "--frames",
+        "1",
+        "-o",
+        strict_png.to_str().unwrap(),
+        modified.to_str().unwrap(),
+    ]);
+    assert!(!strict.ok, "a modified dump must fail strict verification");
+    assert!(
+        strict.stderr.contains("CRC32"),
+        "expected a checksum error, got: {}{}",
+        strict.stdout,
+        strict.stderr
+    );
+
+    let png = scratch().join("lenient.png");
+    let out = disasm(&[
+        "frameshot",
+        "--machine",
+        entry.name,
+        "--frames",
+        "1",
+        "-o",
+        png.to_str().unwrap(),
+        "--no-verify",
+        modified.to_str().unwrap(),
+    ]);
+    assert!(
+        out.ok,
+        "lenient frameshot failed for {}: {}{}",
+        entry.name, out.stdout, out.stderr
+    );
+    assert!(png.exists(), "frameshot did not write {}", png.display());
+}
+
+// ---------------------------------------------------------------------------
 // Audio capture length
 // ---------------------------------------------------------------------------
 

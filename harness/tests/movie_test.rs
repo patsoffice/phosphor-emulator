@@ -858,6 +858,46 @@ fn bind_movie_refuses_a_movie_from_another_revision() {
     hb.bind_movie(movie).expect("a matching dump binds");
 }
 
+/// A movie from another dump refuses under `from_movie` but replays under
+/// `from_movie_lenient`, which boots the recorded set without verifying it.
+#[test]
+fn from_movie_lenient_replays_across_dumps() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((entry, _, set_b)) = two_revision_machine(&dir) else {
+        eprintln!("skipping: no machine has two bootable revisions");
+        return;
+    };
+    let dir_str = dir.to_str().unwrap();
+
+    let mut movie = record_on(&dir, entry, &set_b);
+    movie.header.rom_digest = [0xEE; 32];
+    let err = match Harness::from_movie(dir_str, movie.clone(), None) {
+        Ok(_) => panic!("a movie from another dump must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("expects"),
+        "expected a digest mismatch error, got: {err}"
+    );
+
+    let mut replay = Harness::from_movie_lenient(dir_str, movie, None)
+        .expect("lenient boots the recorded set without verifying it");
+    let source = replay.rom_source().expect("replay records its source");
+    assert_eq!(
+        source.set(),
+        set_b,
+        "lenient replay booted {} instead of the recorded {set_b}",
+        source.set()
+    );
+    for _ in 0..4 {
+        replay.run_frame();
+    }
+    assert_eq!(replay.frame_count(), 4);
+}
+
 /// A v2 movie names no set, so replay infers the revision by digest. An
 /// explicit `--rom-set` still wins over the inference.
 #[test]
