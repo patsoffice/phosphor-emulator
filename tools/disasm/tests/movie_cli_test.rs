@@ -636,3 +636,101 @@ fn replay_audio_covers_the_whole_run() {
     );
     assert!(wav.exists(), "no WAV written");
 }
+
+// ---------------------------------------------------------------------------
+// profile, ROM-gated
+// ---------------------------------------------------------------------------
+
+/// Run `profile` on a short recorded session and parse its JSON report.
+fn profile_report(movie: &Path, dir: &Path, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec![
+        "profile",
+        "--movie",
+        movie.to_str().unwrap(),
+        "--frames",
+        "30",
+        dir.to_str().unwrap(),
+    ];
+    args.extend(extra);
+    let out = disasm(&args);
+    assert!(out.ok, "profile failed: {}{}", out.stdout, out.stderr);
+    serde_json::from_str(&out.stdout).expect("profile prints a JSON report")
+}
+
+#[test]
+fn profile_reports_routines_and_is_deterministic() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = record_against_roms(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let report = profile_report(&path, &dir, &[]);
+    assert_eq!(report["frames"], 30);
+    let routines = report["routines"]
+        .as_array()
+        .expect("report has a routines array");
+    assert!(!routines.is_empty(), "a 30-frame run books no routine");
+    let total = report["cycles"].as_u64().expect("report has a cycle total");
+    assert!(total > 0, "a 30-frame run books no cycles");
+    // Self-consistency: the run is one root span, so some routine's
+    // inclusive time equals the booked total exactly.
+    assert!(
+        routines
+            .iter()
+            .any(|r| r["total_cycles"].as_u64() == Some(total)),
+        "no routine spans the run"
+    );
+
+    // Determinism: the same movie profiled twice prints the same report.
+    let again = profile_report(&path, &dir, &[]);
+    assert_eq!(report, again, "profile is not deterministic across runs");
+}
+
+#[test]
+fn profile_from_frame_seeks_before_observing() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = record_against_roms(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let report = profile_report(&path, &dir, &["--from-frame", "10"]);
+    assert_eq!(report["from_frame"], 10);
+    assert_eq!(report["frames"], 30);
+}
+
+#[test]
+fn profile_rejects_a_bad_symbols_path() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = record_against_roms(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    let out = disasm(&[
+        "profile",
+        "--movie",
+        path.to_str().unwrap(),
+        "--frames",
+        "30",
+        "--symbols",
+        "/nonexistent/game.elf",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(!out.ok, "a bad symbols path should fail");
+    assert!(
+        out.stderr.contains("reading symbols"),
+        "expected a symbols error, got:\n{}",
+        out.stderr
+    );
+}

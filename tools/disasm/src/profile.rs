@@ -20,11 +20,16 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use phosphor_core::core::debug::{BusDebug, FlowKind};
 use phosphor_harness::Harness;
+use phosphor_harness::movie::Movie;
+use phosphor_symbols::Symbols;
 
-use crate::cycle_driver::{ConfirmedBoundary, CycleConsumer};
+use serde::Serialize;
+
+use crate::cycle_driver::{ConfirmedBoundary, CycleConsumer, CycleDriver};
 
 /// Bytes read per boundary for classification. Ten covers the longest
 /// instruction the profiler must classify (the 68000's ten-byte
@@ -332,6 +337,208 @@ impl CycleConsumer for Profiler {
     fn end_frame(&mut self, _harness: &mut Harness, _frame_done: u64, _cycle: u64) -> bool {
         true
     }
+}
+
+/// Everything [`run_profile`] needs: one field per `disasm profile` flag.
+pub struct ProfileOptions<'a> {
+    /// Movie file (`.phmi`) driving the session.
+    pub movie_path: &'a Path,
+    /// ROM revision to boot, overriding the movie's own.
+    pub rom_set: Option<&'a str>,
+    /// Frames to run. Defaults to the movie's own span.
+    pub frames: Option<usize>,
+    /// Skip ahead this many frames before observing.
+    pub from_frame: usize,
+    /// Profiled CPU by debug-bus index (default the main CPU).
+    pub cpu: usize,
+    /// Game-build ELF for routine names (addresses rank fine without it).
+    pub symbols: Option<&'a Path>,
+    /// Output path for the JSON report (default: stdout).
+    pub out: Option<&'a Path>,
+    /// ROM set: a `.zip` archive or a directory of loose ROM files.
+    pub roms: &'a str,
+    /// Skip ROM CRC and movie digest verification.
+    pub no_verify: bool,
+}
+
+/// Profile one CPU over a movie replay and report per-routine cycle
+/// totals as JSON: self and inclusive time plus call counts, with
+/// interrupts attributed to their handlers. Shares are fractions of all
+/// booked cycles; routines with no symbol keep their hex address and an
+/// empty name. The tool stays report-only: exit 0, no thresholds.
+pub fn run_profile(opts: ProfileOptions) -> Result<String, String> {
+    let bytes = std::fs::read(opts.movie_path)
+        .map_err(|e| format!("reading movie {}: {e}", opts.movie_path.display()))?;
+    let movie = Movie::decode(&bytes)
+        .map_err(|e| format!("reading movie {}: {e}", opts.movie_path.display()))?;
+    let machine = movie.header.machine.clone();
+    let span = movie.header.frames as usize;
+    // Running past the movie's span is allowed and simply continues
+    // with no further input.
+    let frames = opts.frames.unwrap_or(span);
+    if opts.from_frame > frames {
+        return Err(format!(
+            "--from-frame {} is past --frames {frames}",
+            opts.from_frame
+        ));
+    }
+
+    // Load symbols before booting, so a bad path fails fast instead of
+    // after a full profile run.
+    let tables = match opts.symbols {
+        Some(path) => Some(
+            Symbols::load(&[path.to_path_buf()])
+                .map_err(|e| format!("reading symbols {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let mut harness = if opts.no_verify {
+        Harness::from_movie_lenient(opts.roms, movie, opts.rom_set)?
+    } else {
+        Harness::from_movie(opts.roms, movie, opts.rom_set)?
+    };
+    let (cpu_count, cpu_name) = harness
+        .machine_mut()
+        .debug_bus()
+        .map(|bus| {
+            let cpus = bus.cpus();
+            let name = cpus.get(opts.cpu).map(|c| c.0.to_string());
+            (cpus.len(), name)
+        })
+        .unwrap_or((0, None));
+    let cpu_name = cpu_name.ok_or_else(|| {
+        format!(
+            "--cpu {} is out of range: {machine} has {cpu_count} CPU(s)",
+            opts.cpu
+        )
+    })?;
+    let cycles_per_frame = harness.machine_mut().cycles_per_frame();
+
+    // Seek cheaply: run fast to the window with the observers off, exactly
+    // like the trace loop. Movie input applies through `run_frame`, so the
+    // replay is already at the right frame when observing starts.
+    for _ in 0..opts.from_frame {
+        harness.run_frame();
+    }
+
+    let mut driver = CycleDriver::new(&mut harness, opts.from_frame, frames, cycles_per_frame)?;
+    let mut profiler = Profiler::new(opts.cpu);
+    driver.drive(&mut profiler);
+    profiler.finish();
+
+    let movie_name = opts
+        .movie_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let report = render_report(
+        &machine,
+        &movie_name,
+        opts.from_frame,
+        frames,
+        cycles_per_frame,
+        opts.cpu,
+        &cpu_name,
+        &profiler,
+        tables.as_ref(),
+    );
+    match opts.out {
+        Some(path) => {
+            std::fs::write(path, &report)
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            Ok(format!(
+                "profile: {} routine(s), {} cycles over frames {}..{frames} -> {}\n",
+                profiler.routines().len(),
+                profiler.total_cycles(),
+                opts.from_frame,
+                path.display(),
+            ))
+        }
+        None => {
+            println!("{report}");
+            Ok(String::new())
+        }
+    }
+}
+
+/// One routine's row in the report: identity, counts, and its share of
+/// all booked cycles.
+#[derive(Serialize)]
+struct RoutineReport {
+    addr: String,
+    name: String,
+    calls: u64,
+    self_cycles: u64,
+    total_cycles: u64,
+    self_share: f64,
+    total_share: f64,
+}
+
+/// The single JSON report the game-repo summary step reads. Field order is
+/// declaration order, and routines iterate a `BTreeMap`, so two runs of
+/// the same movie hash the report byte-for-byte.
+#[derive(Serialize)]
+struct ProfileReport {
+    machine: String,
+    movie: String,
+    frames: usize,
+    from_frame: usize,
+    cycles: u64,
+    cycles_per_frame: u64,
+    mismatches: u64,
+    routines: Vec<RoutineReport>,
+}
+
+/// Render the single JSON report the game-repo summary step reads.
+#[allow(clippy::too_many_arguments)]
+fn render_report(
+    machine: &str,
+    movie: &str,
+    from_frame: usize,
+    frames: usize,
+    cycles_per_frame: u64,
+    cpu: usize,
+    cpu_name: &str,
+    profiler: &Profiler,
+    tables: Option<&Symbols>,
+) -> String {
+    fn share(part: u64, total: u64) -> f64 {
+        if total == 0 {
+            return 0.0;
+        }
+        part as f64 / total as f64
+    }
+
+    let total = profiler.total_cycles();
+    let routines = profiler
+        .routines()
+        .iter()
+        .map(|(addr, stats)| RoutineReport {
+            addr: format!("0x{addr:X}"),
+            name: tables
+                .and_then(|t| t.label(cpu, cpu_name, *addr))
+                .unwrap_or_default(),
+            calls: stats.calls,
+            self_cycles: stats.self_cycles,
+            total_cycles: stats.total_cycles,
+            self_share: share(stats.self_cycles, total),
+            total_share: share(stats.total_cycles, total),
+        })
+        .collect();
+    let report = ProfileReport {
+        machine: machine.to_string(),
+        movie: movie.to_string(),
+        frames,
+        from_frame,
+        cycles: total,
+        cycles_per_frame,
+        mismatches: profiler.mismatches(),
+        routines,
+    };
+    let mut out = serde_json::to_string_pretty(&report).expect("report serializes");
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]

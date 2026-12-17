@@ -1281,7 +1281,10 @@ dependencies = [
  "phosphor-harness",
  "phosphor-machines",
  "phosphor-slapstic",
+ "phosphor-symbols",
  "png",
+ "serde",
+ "serde_json",
  "zip",
 ]
 

@@ -431,6 +431,40 @@ enum Command {
         #[command(flatten)]
         verify: VerifyArgs,
     },
+    /// Profile one CPU over a movie replay and report per-routine cycle
+    /// totals as JSON: self and inclusive time plus call counts, with
+    /// interrupts attributed to their handlers.
+    Profile {
+        /// Movie file (`.phmi`) driving the session.
+        #[arg(long)]
+        movie: PathBuf,
+        /// ROM revision to boot, overriding the movie's own (its recorded
+        /// set, or v2 digest inference). The movie's digest check still
+        /// verifies the booted dump, unless `--no-verify` skips it.
+        #[arg(long, value_name = "NAME")]
+        rom_set: Option<String>,
+        /// Frames to run. Defaults to the movie's own span; running longer
+        /// is allowed and simply continues with no further input.
+        #[arg(long)]
+        frames: Option<usize>,
+        /// Skip ahead this many frames before observing (the replay runs
+        /// fast to the window with the profiler off).
+        #[arg(long, default_value_t = 0)]
+        from_frame: usize,
+        /// Profiled CPU by debug-bus index (default the main CPU).
+        #[arg(long, default_value_t = 0)]
+        cpu: usize,
+        /// Game-build ELF for routine names; addresses rank fine without it.
+        #[arg(long)]
+        symbols: Option<PathBuf>,
+        /// Output path for the JSON report (default: stdout).
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// ROM set: a `.zip` archive or a directory of loose ROM files.
+        path: String,
+        #[command(flatten)]
+        verify: VerifyArgs,
+    },
     /// Inspect and verify input movies.
     Movie {
         #[command(subcommand)]
@@ -875,6 +909,27 @@ fn run_command(cmd: Command) -> Result<String, String> {
             &path,
             verify.no_verify,
         ),
+        Command::Profile {
+            movie,
+            rom_set,
+            frames,
+            from_frame,
+            cpu,
+            symbols,
+            out,
+            path,
+            verify,
+        } => profile::run_profile(profile::ProfileOptions {
+            movie_path: &movie,
+            rom_set: rom_set.as_deref(),
+            frames,
+            from_frame,
+            cpu,
+            symbols: symbols.as_deref(),
+            out: out.as_deref(),
+            roms: &path,
+            no_verify: verify.no_verify,
+        }),
         Command::Movie { cmd } => match cmd {
             MovieCommand::Info { movie } => run_movie_info(&movie),
             MovieCommand::Check {
