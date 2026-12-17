@@ -37,6 +37,7 @@ use phosphor_harness::{
 };
 
 mod audiodiff;
+mod cycle_driver;
 mod dumpsave;
 mod gfxsheet;
 mod slapstic_encode;

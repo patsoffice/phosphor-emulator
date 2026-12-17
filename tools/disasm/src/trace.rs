@@ -36,8 +36,9 @@ use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use crate::cycle_driver::{ConfirmedBoundary, CycleConsumer, CycleDriver};
 use clap::ValueEnum;
-use phosphor_core::core::debug::DebugRegister;
+use phosphor_core::core::debug::{BusDebug, DebugRegister};
 use phosphor_core::core::debug_hang::{HangDetector, HangReport};
 use phosphor_core::core::debug_trace::{DebugEvent, EventFilter};
 use phosphor_core::core::machine::FrontendMachine;
@@ -743,6 +744,194 @@ struct Provisional {
     cycle: u64,
 }
 
+/// `trace`'s [`CycleConsumer`]: renders confirmed boundaries to instruction
+/// lines, drains watchpoint hits and events, and honors `--break-pc`,
+/// `--stop-on-watch`, and `--stop-on-hang`. Owns the output sink, so the
+/// trace still streams line-by-line and is never materialized in memory.
+struct TraceConsumer<'a> {
+    traced: &'a [TracedCpu],
+    breaks: &'a [(usize, u32)],
+    stop_on_watch: bool,
+    hang: Option<HangWatch>,
+    stop_on_hang: bool,
+    event_filter: &'a Option<EventFilter>,
+    format: TraceFormat,
+    sink: Box<dyn Write>,
+    watches: &'a [ResolvedWatch],
+    tally: &'a mut WatchTally,
+    cycles_per_frame: u64,
+    /// Rendered lines (plus break flags) for boundaries observed last
+    /// cycle, awaiting confirmation. See `Provisional`.
+    provisional: Vec<Provisional>,
+    /// Confirmed lines not yet written (`confirm` runs before `end_cycle`).
+    queued: Vec<String>,
+    emitted: usize,
+    stopped: Option<(&'static str, u64, u64)>,
+    error: Option<String>,
+    hit_break: bool,
+    break_at: Option<(u64, u64)>,
+}
+
+impl CycleConsumer for TraceConsumer<'_> {
+    fn observe(&mut self, bus: &dyn BusDebug, boundaries: u32, frame: u64, cycle: u64) {
+        let cpus = bus.cpus();
+        for t in self.traced {
+            if t.index < cpus.len() && (boundaries >> t.index) & 1 != 0 {
+                let cpu = cpus[t.index].1;
+                let pc = cpu.debug_pc();
+                let mut bytes = [0u8; MAX_INSN];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = bus.read(t.index, pc.wrapping_add(i as u32)).unwrap_or(0);
+                }
+                let insn = cpu.debug_disassemble(pc, &bytes);
+                let regs = t.regs.then(|| cpu.debug_registers());
+                self.provisional.push(Provisional {
+                    cpu: t.index,
+                    line: Some(render_instr(
+                        self.format,
+                        frame,
+                        cycle,
+                        t.index,
+                        pc,
+                        &insn,
+                        regs.as_deref(),
+                    )),
+                    breaks: false,
+                    frame,
+                    cycle,
+                });
+            }
+        }
+        for &(bi, baddr) in self.breaks {
+            if bi < cpus.len() && (boundaries >> bi) & 1 != 0 && cpus[bi].1.debug_pc() == baddr {
+                // Also provisional: a break-pc on an address the CPU
+                // vectors away from never actually executed there.
+                match self.provisional.iter_mut().find(|p| p.cpu == bi) {
+                    Some(p) => p.breaks = true,
+                    None => self.provisional.push(Provisional {
+                        cpu: bi,
+                        line: None,
+                        breaks: true,
+                        frame,
+                        cycle,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn confirm(&mut self, confirmed: &[ConfirmedBoundary]) {
+        // The driver confirms the previous cycle before new observations,
+        // so every stash entry belongs to the cycle just resolved: entries
+        // for CPUs absent from `confirmed` vectored away and are dropped
+        // silently rather than reported as executed.
+        for p in self.provisional.drain(..) {
+            if !confirmed.iter().any(|c| c.cpu == p.cpu) {
+                continue; // vectored: the instruction never ran
+            }
+            if let Some(line) = p.line {
+                self.queued.push(line);
+            }
+            if p.breaks {
+                self.hit_break = true;
+                self.break_at = Some((p.frame, p.cycle));
+            }
+        }
+    }
+
+    fn end_cycle(&mut self, harness: &mut Harness, frame: u64, cycle: u64) -> bool {
+        // Lines produced this cycle, in a stable sub-cycle order:
+        // instruction boundaries first, then watchpoint hits, then events.
+        let mut lines: Vec<String> = std::mem::take(&mut self.queued);
+        let mut watch_fired = false;
+        while let Some(hit) = harness.machine_mut().take_watchpoint_hit() {
+            watch_fired = true;
+            self.tally.note(self.watches, &hit);
+            let f = hit.cycle / self.cycles_per_frame;
+            lines.push(render_record(&Record::Watch(hit), f, self.format));
+        }
+
+        // Events recorded during this tick (drain + clear the ring).
+        if let Some(filter) = self.event_filter {
+            let machine = harness.machine_mut();
+            let mut evlines: Vec<String> = Vec::new();
+            let mut ev_bodies: Vec<String> = Vec::new();
+            for &e in machine.trace_events() {
+                if filter.accepts(&e) {
+                    let f = e.cycle / self.cycles_per_frame;
+                    if self.hang.is_some() {
+                        ev_bodies.push(event_body(&e));
+                    }
+                    evlines.push(render_record(&Record::Event(e), f, self.format));
+                }
+            }
+            machine.clear_trace_events();
+            lines.extend(evlines);
+            if let Some(h) = self.hang.as_mut() {
+                for body in ev_bodies {
+                    h.note_event(body);
+                }
+            }
+        }
+
+        for line in &lines {
+            if !self.write_line(line) {
+                return false;
+            }
+        }
+        self.emitted += lines.len();
+
+        let stop = self.hit_break || (self.stop_on_watch && watch_fired);
+        if stop {
+            let reason = if self.hit_break {
+                "--break-pc"
+            } else {
+                "--stop-on-watch"
+            };
+            let (sf, sc) = self.break_at.unwrap_or((frame, cycle));
+            self.stopped = Some((reason, sf, sc));
+        }
+        self.hit_break = false;
+        self.break_at = None;
+        !stop
+    }
+
+    fn end_frame(&mut self, harness: &mut Harness, frame_done: u64, cycle: u64) -> bool {
+        if let Some(h) = self.hang.as_mut() {
+            let mut hang_fired = false;
+            for line in h.observe_frame(harness.machine_mut(), frame_done) {
+                if !self.write_line(&line) {
+                    return false;
+                }
+                self.emitted += 1;
+                hang_fired = true;
+            }
+            if self.stop_on_hang && hang_fired {
+                // A `--break-pc` from the same cycle wins: it was recorded
+                // first, in `end_cycle`.
+                if self.stopped.is_none() {
+                    self.stopped = Some(("--stop-on-hang", frame_done, cycle));
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl TraceConsumer<'_> {
+    /// Write one line, stashing the first error and stopping the run.
+    /// The driver has no `Result` channel, so I/O failure ends the run
+    /// here and `run_cycle_loop` reports it afterwards.
+    fn write_line(&mut self, line: &str) -> bool {
+        if let Err(e) = writeln!(self.sink, "{line}") {
+            self.error = Some(format!("writing trace: {e}"));
+            return false;
+        }
+        true
+    }
+}
+
 /// The cycle loop: drive `debug_tick()` per cycle, disassemble at instruction
 /// boundaries for traced CPUs, log watchpoint hits and (optionally) events, and
 /// honor `--break-pc`/`--stop-on-watch`. Streams line-by-line to `out` (or
@@ -756,7 +945,7 @@ fn run_cycle_loop(cl: CycleLoop) -> Result<String, String> {
         traced,
         breaks,
         stop_on_watch,
-        mut hang,
+        hang,
         stop_on_hang,
         event_filter,
         format,
@@ -765,195 +954,44 @@ fn run_cycle_loop(cl: CycleLoop) -> Result<String, String> {
         tally,
     } = cl;
 
-    if cycles_per_frame == 0 {
-        return Err(
-            "machine reports 0 cycles/frame; the cycle loop (--cpu/--break-pc) is unavailable"
-                .to_string(),
-        );
-    }
-
     // Stream to a file or stdout; BufWriter keeps per-line writes cheap.
-    let mut sink: Box<dyn Write> = match out {
+    let sink: Box<dyn Write> = match out {
         Some(p) => Box::new(BufWriter::new(
             std::fs::File::create(p).map_err(|e| format!("creating {}: {e}", p.display()))?,
         )),
         None => Box::new(BufWriter::new(std::io::stdout())),
     };
 
-    // The machine clock after seeking `from_frame` whole frames. Each
-    // `debug_tick()` advances it by one; frames derive from it via /cpf.
-    let start_cycle = from_frame as u64 * cycles_per_frame;
-    let total_ticks = (frames - from_frame) as u64 * cycles_per_frame;
-    let mut emitted = 0usize;
-    // `Some((flag, frame, cycle))` once a stop condition ends the run early.
-    let mut stopped: Option<(&str, u64, u64)> = None;
-    // Boundaries seen last cycle, awaiting confirmation that the CPU actually
-    // executed rather than vectoring. See `Provisional`.
-    let mut provisional: Vec<Provisional> = Vec::new();
+    let mut driver = CycleDriver::new(harness, from_frame, frames, cycles_per_frame)?;
+    let mut consumer = TraceConsumer {
+        traced,
+        breaks,
+        stop_on_watch,
+        hang,
+        stop_on_hang,
+        event_filter,
+        format,
+        sink,
+        watches,
+        tally,
+        cycles_per_frame,
+        provisional: Vec::new(),
+        queued: Vec::new(),
+        emitted: 0,
+        stopped: None,
+        error: None,
+        hit_break: false,
+        break_at: None,
+    };
 
-    for tick in 0..total_ticks {
-        let cycle = start_cycle + tick;
-        // Scripted `--press`/`--move` edges are applied per frame by
-        // `Harness::run_frame`, which this loop replaces. Drive the same
-        // schedule from the frame boundaries here, or a press aimed past
-        // `--from-frame` would never fire.
-        if cycle.is_multiple_of(cycles_per_frame) {
-            harness.apply_scheduled_input();
-        }
-        let boundaries = harness.machine_mut().debug_tick();
-        let frame = cycle / cycles_per_frame;
-
-        // Lines produced this cycle, in a stable sub-cycle order: instruction
-        // boundaries first, then watchpoint hits, then events.
-        let mut lines: Vec<String> = Vec::new();
-        let mut hit_break = false;
-        let mut break_at: Option<(u64, u64)> = None;
-
-        // Confirm last cycle's provisional boundaries. A CPU sitting at a
-        // boundary samples its interrupt lines before fetching, so it may
-        // vector instead of running the instruction at its PC; that is only
-        // observable on the following cycle. Anything that vectored is dropped
-        // rather than reported as executed.
-        if !provisional.is_empty()
-            && let Some(bus) = harness.machine_mut().debug_bus()
-        {
-            let cpus = bus.cpus();
-            for p in provisional.drain(..) {
-                if cpus
-                    .get(p.cpu)
-                    .is_some_and(|c| c.1.debug_servicing_interrupt())
-                {
-                    continue; // vectored — the instruction never ran
-                }
-                if let Some(line) = p.line {
-                    lines.push(line);
-                }
-                if p.breaks {
-                    hit_break = true;
-                    break_at = Some((p.frame, p.cycle));
-                }
-            }
-        }
-
-        // Instruction trace + break-pc need the (immutable) debug bus; scope
-        // that borrow so the mutable `take_watchpoint_hit()` below is free.
-        if boundaries != 0
-            && let Some(bus) = harness.machine_mut().debug_bus()
-        {
-            let cpus = bus.cpus();
-            for t in traced {
-                if t.index < cpus.len() && (boundaries >> t.index) & 1 != 0 {
-                    let cpu = cpus[t.index].1;
-                    let pc = cpu.debug_pc();
-                    let mut bytes = [0u8; MAX_INSN];
-                    for (i, b) in bytes.iter_mut().enumerate() {
-                        *b = bus.read(t.index, pc.wrapping_add(i as u32)).unwrap_or(0);
-                    }
-                    let insn = cpu.debug_disassemble(pc, &bytes);
-                    let regs = t.regs.then(|| cpu.debug_registers());
-                    provisional.push(Provisional {
-                        cpu: t.index,
-                        line: Some(render_instr(
-                            format,
-                            frame,
-                            cycle,
-                            t.index,
-                            pc,
-                            &insn,
-                            regs.as_deref(),
-                        )),
-                        breaks: false,
-                        frame,
-                        cycle,
-                    });
-                }
-            }
-            for &(bi, baddr) in breaks {
-                if bi < cpus.len() && (boundaries >> bi) & 1 != 0 && cpus[bi].1.debug_pc() == baddr
-                {
-                    // Also provisional: a break-pc on an address the CPU
-                    // vectors away from never actually executed there.
-                    match provisional.iter_mut().find(|p| p.cpu == bi) {
-                        Some(p) => p.breaks = true,
-                        None => provisional.push(Provisional {
-                            cpu: bi,
-                            line: None,
-                            breaks: true,
-                            frame,
-                            cycle,
-                        }),
-                    }
-                }
-            }
-        }
-
-        // Watchpoint hits queued during this tick.
-        let mut watch_fired = false;
-        while let Some(hit) = harness.machine_mut().take_watchpoint_hit() {
-            watch_fired = true;
-            tally.note(watches, &hit);
-            let f = hit.cycle / cycles_per_frame;
-            lines.push(render_record(&Record::Watch(hit), f, format));
-        }
-
-        // Events recorded during this tick (drain + clear the ring).
-        if let Some(filter) = event_filter {
-            let machine = harness.machine_mut();
-            let mut evlines: Vec<String> = Vec::new();
-            let mut ev_bodies: Vec<String> = Vec::new();
-            for &e in machine.trace_events() {
-                if filter.accepts(&e) {
-                    let f = e.cycle / cycles_per_frame;
-                    if hang.is_some() {
-                        ev_bodies.push(event_body(&e));
-                    }
-                    evlines.push(render_record(&Record::Event(e), f, format));
-                }
-            }
-            machine.clear_trace_events();
-            lines.extend(evlines);
-            if let Some(h) = hang.as_mut() {
-                for body in ev_bodies {
-                    h.note_event(body);
-                }
-            }
-        }
-
-        for line in &lines {
-            writeln!(sink, "{line}").map_err(|e| format!("writing trace: {e}"))?;
-        }
-        emitted += lines.len();
-
-        // Hang detection samples per-CPU PC at frame boundaries (last cycle of
-        // a frame). The completed frame index is `cycle / cpf`.
-        let mut hang_fired = false;
-        if (cycle + 1).is_multiple_of(cycles_per_frame) {
-            harness.advance_frame();
-            if let Some(h) = hang.as_mut() {
-                let frame_done = cycle / cycles_per_frame;
-                for line in h.observe_frame(harness.machine_mut(), frame_done) {
-                    writeln!(sink, "{line}").map_err(|e| format!("writing trace: {e}"))?;
-                    emitted += 1;
-                    hang_fired = true;
-                }
-            }
-        }
-
-        if hit_break || (stop_on_watch && watch_fired) || (stop_on_hang && hang_fired) {
-            let reason = if hit_break {
-                "--break-pc"
-            } else if watch_fired {
-                "--stop-on-watch"
-            } else {
-                "--stop-on-hang"
-            };
-            let (sf, sc) = break_at.unwrap_or((frame, cycle));
-            stopped = Some((reason, sf, sc));
-            break;
-        }
+    driver.drive(&mut consumer);
+    if let Some(e) = consumer.error {
+        return Err(e);
     }
-
-    sink.flush().map_err(|e| format!("flushing trace: {e}"))?;
+    consumer
+        .sink
+        .flush()
+        .map_err(|e| format!("flushing trace: {e}"))?;
 
     let dest = out
         .map(|p| p.display().to_string())
@@ -962,7 +1000,8 @@ fn run_cycle_loop(cl: CycleLoop) -> Result<String, String> {
     // while the summary still advertised the requested range reads exactly like
     // a condition that never fired — and with `--break-pc` alone there are no
     // trace lines to tell the two apart.
-    let span = match stopped {
+    let emitted = consumer.emitted;
+    let span = match consumer.stopped {
         Some((reason, frame, cycle)) => {
             format!("frames {from_frame}..{frame} (stopped on {reason} at cycle {cycle})")
         }
