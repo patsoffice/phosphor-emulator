@@ -664,7 +664,7 @@ impl M6502 {
     }
 }
 
-use crate::core::debug::{DebugCpu, DebugRegister, Debuggable};
+use crate::core::debug::{DebugCpu, DebugRegister, Debuggable, FlowKind};
 use crate::cpu::disasm::DisassembledInstruction;
 
 impl Debuggable for M6502 {
@@ -684,5 +684,20 @@ impl DebugCpu for M6502 {
 
     fn debug_disassemble(&self, addr: u32, bytes: &[u8]) -> DisassembledInstruction {
         <Self as crate::cpu::Disassemble>::disassemble(addr, bytes)
+    }
+
+    /// Classify call and return boundaries from the opcode byte for the
+    /// session profiler's shadow stack. `JSR` is the only call; `RTS`
+    /// returns to the caller and `RTI` returns from a handler. `JMP`
+    /// (both modes) and `BRK` are deliberately not calls: jumps transfer
+    /// control without one, and `BRK` vectors through the
+    /// servicing-interrupt path instead.
+    fn debug_flow_kind(&self, _addr: u32, bytes: &[u8]) -> FlowKind {
+        match bytes.first() {
+            Some(0x20) => FlowKind::Call,             // JSR
+            Some(0x60) => FlowKind::SubroutineReturn, // RTS
+            Some(0x40) => FlowKind::InterruptReturn,  // RTI
+            _ => FlowKind::Other,
+        }
     }
 }
