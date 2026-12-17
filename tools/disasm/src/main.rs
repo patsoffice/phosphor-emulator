@@ -40,6 +40,7 @@ mod audiodiff;
 mod cycle_driver;
 mod dumpsave;
 mod gfxsheet;
+mod profile;
 mod slapstic_encode;
 mod slapstic_roundtrip;
 mod slapstic_trace;
