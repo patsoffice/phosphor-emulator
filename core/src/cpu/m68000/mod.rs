@@ -1732,7 +1732,7 @@ impl CpuStateTrait for M68000 {
 // Debug support
 // ---------------------------------------------------------------------------
 
-use crate::core::debug::{DebugCpu, DebugRegister, Debuggable};
+use crate::core::debug::{DebugCpu, DebugRegister, Debuggable, FlowKind};
 
 impl Debuggable for M68000 {
     fn debug_registers(&self) -> Vec<DebugRegister> {
@@ -1755,6 +1755,25 @@ impl DebugCpu for M68000 {
         bytes: &[u8],
     ) -> crate::cpu::disasm::DisassembledInstruction {
         disasm::disassemble(addr, bytes)
+    }
+
+    /// Classify call and return boundaries from the first opcode word for
+    /// the session profiler's shadow stack. `JSR` across the core's own
+    /// `JSR` set and `BSR` in either displacement form are calls; `RTS`
+    /// and `RTR` return to the caller; `RTE` returns from a handler. The
+    /// encodings match on the 68000 and the 68010, and `BRA` (`0x60`) and
+    /// `JMP` are deliberately not calls.
+    fn debug_flow_kind(&self, _addr: u32, bytes: &[u8]) -> FlowKind {
+        if bytes.len() < 2 {
+            return FlowKind::Other;
+        }
+        match u16::from_be_bytes([bytes[0], bytes[1]]) {
+            0x4E73 => FlowKind::InterruptReturn,
+            0x4E75 | 0x4E77 => FlowKind::SubroutineReturn,
+            word if word & 0xFFC0 == 0x4E80 => FlowKind::Call, // JSR
+            word if word & 0xFF00 == 0x6100 => FlowKind::Call, // BSR
+            _ => FlowKind::Other,
+        }
     }
 
     fn debug_exception_count(&self) -> u64 {
@@ -1954,6 +1973,38 @@ mod tests {
     /// data space, at whatever privilege the part is running at.
     ///
     /// The 68000 drives these on three pins beside the address, and nothing
+    #[test]
+    fn flow_kind_classifies_calls_and_returns() {
+        use crate::core::debug::FlowKind;
+
+        let cpu = M68000::new();
+        let kind = |bytes: &[u8]| cpu.debug_flow_kind(0x1000, bytes);
+
+        // `JSR` across addressing modes.
+        assert_eq!(kind(&[0x4E, 0x90]), FlowKind::Call); // JSR (A0)
+        assert_eq!(kind(&[0x4E, 0xB8]), FlowKind::Call); // JSR $1234.W
+        assert_eq!(kind(&[0x4E, 0xB9]), FlowKind::Call); // JSR $123456.L
+        // `BSR` in short and word-displacement form.
+        assert_eq!(kind(&[0x61, 0x02]), FlowKind::Call);
+        assert_eq!(kind(&[0x61, 0x00, 0x00, 0x10]), FlowKind::Call);
+        // Returns.
+        assert_eq!(kind(&[0x4E, 0x75]), FlowKind::SubroutineReturn); // RTS
+        assert_eq!(kind(&[0x4E, 0x77]), FlowKind::SubroutineReturn); // RTR
+        assert_eq!(kind(&[0x4E, 0x73]), FlowKind::InterruptReturn); // RTE
+        // Near misses that must not classify: `BRA` shares line 6 with
+        // `BSR`, `JMP` shares line 4 with `JSR`, and the one-word specials
+        // around the returns are unrelated instructions.
+        assert_eq!(kind(&[0x60, 0x02]), FlowKind::Other); // BRA
+        assert_eq!(kind(&[0x4E, 0xD0]), FlowKind::Other); // JMP (A0)
+        assert_eq!(kind(&[0x4E, 0x71]), FlowKind::Other); // NOP
+        assert_eq!(kind(&[0x4E, 0x72]), FlowKind::Other); // STOP
+        assert_eq!(kind(&[0x4E, 0x76]), FlowKind::Other); // TRAPV
+        assert_eq!(kind(&[0x30, 0x10]), FlowKind::Other); // MOVE.w
+        // A truncated boundary carries no opcode word.
+        assert_eq!(kind(&[0x4E]), FlowKind::Other);
+        assert_eq!(kind(&[]), FlowKind::Other);
+    }
+
     /// downstream can reconstruct them: two cycles at the same address with the
     /// same direction name different address spaces depending only on which
     /// unit inside the part asked for them.
