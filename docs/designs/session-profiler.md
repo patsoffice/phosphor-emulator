@@ -256,9 +256,11 @@ vector names.
    no exception logging keep the blind spot.
 4. Decided: rollout is 68010 first, then the 6502 sound CPU; further cores
    are one trait override each, on demand.
-5. Open: idle-loop line item only if detection is trivial (a `STOP`-class
-   opcode at the boundary). Anything fancier stays out; idle stays inside
-   its caller.
+5. Decided against: no trivial detection exists. A `STOP`-class opcode
+   would need either per-CPU tables in the profiler (which the design
+   forbids) or a new `FlowKind` with per-core overrides plus a report
+   field, for one line item. Idle stays inside its caller, where the
+   stopped span's cycles already book.
 6. Decided: `--from-frame` ships from day one if it falls out of the
    shared tick-and-confirm driver, which it should; dropped from v1 if it
    proves non-trivial.
