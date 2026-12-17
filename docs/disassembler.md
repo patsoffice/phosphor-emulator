@@ -266,6 +266,46 @@ bug that motivated it):
 Because `disasm` shares the exact disassemblers used by the debug UI, what you
 read here is what the emulator decodes at runtime.
 
+## Profiling: `profile`
+
+Profile one CPU over a movie replay and report per-routine cycle totals
+as JSON: self and inclusive time plus call counts, with interrupts
+attributed to their handlers. The use case is optimizing a C
+reimplementation: record a gameplay movie, profile a full run, and rank
+every routine by total cycles to see where the build spends its time.
+
+```sh
+disasm profile --movie run123.phmi --frames 2413 ~/ws/mame-runtime/roms/marble.zip
+disasm profile --movie run123.phmi --cpu 0 --symbols game.elf -o report.json ~/ws/mame-runtime/roms/marble.zip
+```
+
+Flags mirror `replay` where they overlap: `--movie` drives the session
+(the machine and its starting conditions come from the movie),
+`--frames` defaults to the movie's own span, `--rom-set` overrides the
+boot revision, and `--no-verify` composes for development-build ROMs.
+`--cpu` selects the profiled CPU by debug-bus index (default the main
+CPU); `--from-frame` seeks cheaply to a window before observing.
+`--symbols` points at the game-build ELF for routine names and is
+optional: addresses rank fine without it. `--out` defaults to stdout.
+
+The report is one JSON object. The top level echoes the run (`machine`,
+`movie`, `frames`, `cycles_per_frame`) beside the booked `cycles` total.
+`routines` is sorted by address; each row carries the entry address,
+the symbol name (empty without `--symbols`),
+the call count, `self_cycles` (time in the routine itself, excluding open
+children) and `total_cycles` (entry to return, including children), plus
+each as a share of all booked cycles. The top-level `cycles` is the
+booked total, and some routine's inclusive time always equals it exactly:
+the run is one root span, so the report is self-checking. `mismatches`
+counts returns with no matching call (tail-call jumps read as returns),
+which resynchronize at the next matched pair instead of skewing silently.
+Interrupt frames appear as routines too, named for their vectors when
+symbols resolve them.
+
+The tool stays report-only: exit 0, no thresholds, no frame or audio
+output. Joining runs and comparing builds happens in a separate summary
+step outside this repo, which reads one report file per run.
+
 ## Slapstic trace: `slapstic-trace`
 
 Boot Marble headlessly, arm the Slapstic FSM tap for a frame window, and
