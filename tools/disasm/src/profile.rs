@@ -112,6 +112,28 @@ impl Accountant {
     /// the cycles since the last booking to the frame underneath first, so
     /// the interrupted function's time stops where the handler's starts.
     pub fn push_interrupt(&mut self, cycle: u64) {
+        self.open_interrupt_frame(cycle);
+        self.stack.push(Frame {
+            entry: None,
+            start: cycle,
+            self_time: 0,
+            interrupt: true,
+        });
+    }
+
+    /// Open an interrupt frame for a taken exception whose handler is
+    /// already known, from the exception record.
+    pub fn push_interrupt_at(&mut self, cycle: u64, entry: u32) {
+        self.open_interrupt_frame(cycle);
+        self.stack.push(Frame {
+            entry: Some(entry),
+            start: cycle,
+            self_time: 0,
+            interrupt: true,
+        });
+    }
+
+    fn open_interrupt_frame(&mut self, cycle: u64) {
         if let Some(prev) = self.last_cycle {
             let delta = cycle.saturating_sub(prev);
             self.total_cycles += delta;
@@ -120,12 +142,6 @@ impl Accountant {
             }
         }
         self.last_cycle = Some(cycle);
-        self.stack.push(Frame {
-            entry: None,
-            start: cycle,
-            self_time: 0,
-            interrupt: true,
-        });
     }
 
     /// Book one confirmed boundary: the delta since the last booking goes
@@ -258,6 +274,7 @@ pub struct Profiler {
     accountant: Accountant,
     stash: Option<StashedBoundary>,
     in_service: bool,
+    last_exceptions: u64,
 }
 
 impl Profiler {
@@ -268,6 +285,7 @@ impl Profiler {
             accountant: Accountant::new(),
             stash: None,
             in_service: false,
+            last_exceptions: 0,
         }
     }
 
@@ -305,6 +323,24 @@ impl CycleConsumer for Profiler {
             }
         } else {
             self.in_service = false;
+        }
+        // An exception the servicing flag never covered (no core models it
+        // yet except the 6809, and none covers software vectors) still
+        // opens a handler frame: the exception log moves on the entry's
+        // first tick, whether the entry is a hardware interrupt, a TRAP,
+        // or a fault. The stashed boundary vectored away and books nothing.
+        // Skipped while the flag path owns the entry, so a core modelling
+        // both never opens two frames for one take.
+        let exceptions = cpu.debug_exception_count();
+        if exceptions != self.last_exceptions {
+            self.last_exceptions = exceptions;
+            if !self.in_service {
+                self.stash = None;
+                match cpu.debug_recent_exceptions().into_iter().last() {
+                    Some(record) => self.accountant.push_interrupt_at(cycle, record.handler),
+                    None => self.accountant.push_interrupt(cycle),
+                }
+            }
         }
         if (boundaries >> self.cpu) & 1 != 0 {
             let pc = cpu.debug_pc();
@@ -545,7 +581,9 @@ fn render_report(
 mod tests {
     use std::collections::BTreeMap;
 
-    use phosphor_core::core::debug::{BusDebug, DebugCpu, DebugRegister, Debuggable, FlowKind};
+    use phosphor_core::core::debug::{
+        BusDebug, DebugCpu, DebugException, DebugRegister, Debuggable, ExceptionKind, FlowKind,
+    };
     use phosphor_core::cpu::disasm::DisassembledInstruction;
 
     use super::*;
@@ -680,6 +718,22 @@ mod tests {
         pc: u32,
         servicing: bool,
         flows: BTreeMap<u32, FlowKind>,
+        exc_count: u64,
+        exc_recent: Vec<DebugException>,
+    }
+
+    fn interrupt_record(handler: u32) -> DebugException {
+        DebugException {
+            seq: 1,
+            kind: ExceptionKind::Interrupt,
+            vector: 30,
+            label: "spurious".to_string(),
+            pc: 0x1000,
+            frame_pc: 0x1004,
+            sr: 0x2000,
+            handler,
+            access: None,
+        }
     }
 
     impl Debuggable for FakeCpu {
@@ -719,6 +773,14 @@ mod tests {
         fn debug_flow_kind(&self, addr: u32, _bytes: &[u8]) -> FlowKind {
             self.flows.get(&addr).copied().unwrap_or(FlowKind::Other)
         }
+
+        fn debug_exception_count(&self) -> u64 {
+            self.exc_count
+        }
+
+        fn debug_recent_exceptions(&self) -> Vec<DebugException> {
+            self.exc_recent.clone()
+        }
     }
 
     struct FakeBus {
@@ -753,6 +815,8 @@ mod tests {
                 pc: 0x1000,
                 servicing: false,
                 flows: BTreeMap::from([(0x2010, FlowKind::InterruptReturn)]),
+                exc_count: 0,
+                exc_recent: Vec::new(),
             },
         };
 
@@ -792,6 +856,81 @@ mod tests {
             }
         );
         assert!(!profiler.routines().contains_key(&0x2020));
+        assert_eq!(profiler.mismatches(), 0);
+    }
+
+    #[test]
+    fn exception_edge_opens_a_named_handler_frame() {
+        let mut profiler = Profiler::new(0);
+        let mut bus = FakeBus {
+            cpu: FakeCpu {
+                pc: 0x1000,
+                servicing: false,
+                flows: BTreeMap::from([(0x2010, FlowKind::InterruptReturn)]),
+                exc_count: 0,
+                exc_recent: Vec::new(),
+            },
+        };
+
+        profiler.observe(&bus, 1, 0, 100);
+        confirm_cpu(&mut profiler);
+        // A hardware entry on a tick with no boundary: the log moves, so
+        // a handler frame opens named by the vector record.
+        bus.cpu.exc_count = 1;
+        bus.cpu.exc_recent = vec![interrupt_record(0x2000)];
+        profiler.observe(&bus, 0, 0, 110);
+        profiler.confirm(&[]);
+        // Handler body confirms; its cycles land on the handler.
+        bus.cpu.pc = 0x2000;
+        profiler.observe(&bus, 1, 0, 150);
+        confirm_cpu(&mut profiler);
+        bus.cpu.pc = 0x2010;
+        profiler.observe(&bus, 1, 0, 200);
+        confirm_cpu(&mut profiler);
+
+        assert_eq!(
+            profiler
+                .routines()
+                .get(&0x2000)
+                .copied()
+                .unwrap_or_default(),
+            RoutineStats {
+                calls: 1,
+                self_cycles: 90,
+                total_cycles: 90,
+                interrupt: true,
+            }
+        );
+        assert_eq!(profiler.total_cycles(), 100);
+        assert_eq!(profiler.mismatches(), 0);
+    }
+
+    #[test]
+    fn exception_edge_drops_a_vectored_call() {
+        let mut profiler = Profiler::new(0);
+        let mut bus = FakeBus {
+            cpu: FakeCpu {
+                pc: 0x1000,
+                servicing: false,
+                flows: BTreeMap::from([(0x2020, FlowKind::Call)]),
+                exc_count: 0,
+                exc_recent: Vec::new(),
+            },
+        };
+
+        profiler.observe(&bus, 1, 0, 200);
+        confirm_cpu(&mut profiler);
+        // A call boundary stashed, then an exception take before it
+        // confirms: the call never executed, so no frame opens for it.
+        bus.cpu.pc = 0x2020;
+        profiler.observe(&bus, 1, 0, 210);
+        bus.cpu.exc_count = 1;
+        bus.cpu.exc_recent = vec![interrupt_record(0x3000)];
+        profiler.observe(&bus, 0, 0, 215);
+        profiler.confirm(&[]);
+
+        assert!(!profiler.routines().contains_key(&0x2020));
+        assert_eq!(profiler.total_cycles(), 15);
         assert_eq!(profiler.mismatches(), 0);
     }
 }

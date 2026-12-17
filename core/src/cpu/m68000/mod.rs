@@ -1996,6 +1996,11 @@ mod tests {
         // around the returns are unrelated instructions.
         assert_eq!(kind(&[0x60, 0x02]), FlowKind::Other); // BRA
         assert_eq!(kind(&[0x4E, 0xD0]), FlowKind::Other); // JMP (A0)
+        // TRAP vectors through the exception log instead: the profiler
+        // opens its handler frame from the exception edge, so the opcode
+        // itself stays unclassified here.
+        assert_eq!(kind(&[0x4E, 0x40]), FlowKind::Other); // TRAP #0
+        assert_eq!(kind(&[0x4E, 0x4F]), FlowKind::Other); // TRAP #15
         assert_eq!(kind(&[0x4E, 0x71]), FlowKind::Other); // NOP
         assert_eq!(kind(&[0x4E, 0x72]), FlowKind::Other); // STOP
         assert_eq!(kind(&[0x4E, 0x76]), FlowKind::Other); // TRAPV

@@ -90,12 +90,14 @@ A shadow stack over confirmed boundaries on the profiled CPU:
   the handler's cycles (VBLANK included) land on the handler and the
   interrupted function's self time is unaffected. Its return pops it.
 * Software interrupts (`TRAP` on the 68k, `SWI`/`BRK`/`RST`/`INT`
-  elsewhere) are an open question (see 3 below). The leading candidate is
-  to let them vector through the servicing-interrupt path like hardware
-  interrupts, arriving as interrupt frames with no per-CPU special casing;
-  that needs the core to raise `debug_servicing_interrupt` during
-  software-interrupt vectoring too. Either way, the `TRAP` instruction's
-  own cycles book to the calling function, which is where it executed.
+  elsewhere) arrive as interrupt frames through the profiler's
+  exception-log edge (see 3 below): the log moves on the entry's first
+  tick on any core that records exceptions, and the newest record names
+  the frame. No core changes were needed; the 68k already commits an
+  exception record per take. The `TRAP` instruction's own cycles book to
+  the calling function, which is where it executed, and the entry
+  sequence (tens of cycles per take) books there too when the record
+  commits late. Handler bodies land on the handler either way.
 * The accumulator never materializes the stream: one pass, counters only.
   Expected per-tick cost is unchanged from the trace loop (the boundary
   check already runs every cycle); per-boundary cost is a PC read, already
@@ -135,12 +137,13 @@ one small function. What each core reports:
   single-byte opcodes.
 * 6809: `JSR`/`BSR` calls; `RTS` returns; `RTI` interrupt-returns.
 
-Software interrupts need no entry in these tables either way. If the
-open question 3 below resolves toward interrupt frames, `TRAP`, `SWI`,
-`BRK`, `RST`, and `INT` arrive through the servicing-interrupt path
-automatically; the per-core rollout check is then that
-`debug_servicing_interrupt` goes true during software vectoring, not just
-hardware vectoring.
+Software interrupts need no entry in these tables. `TRAP`, `SWI`, `BRK`,
+`RST`, and `INT` arrive as interrupt frames through the exception-log
+edge, with the handler address from the newest record; the per-core
+rollout check is that the core logs exceptions (a core reporting a zero
+count keeps the blind spot). Cores modelling
+`debug_servicing_interrupt` keep that path; the profiler takes the
+exception edge only when the flag path did not already open the frame.
 
 Rollout order follows the machine under study: the 68010 first (the
 Marble Madness main CPU), then the 6502 (the System 1 sound CPU).
@@ -219,6 +222,13 @@ vector names.
   caller.
 * `TRAP`-as-syscall conventions more exotic than vector-per-number need a
   per-game table, explicitly out of scope for the first version.
+* Chained exceptions with no boundary between them (an entry that
+  faults) surface only the newest record; the skipped frames' cycles
+  book to the frame on top, bounded by one entry sequence.
+* Entry-sequence cycles book to the interrupted function when the record
+  commits late (seen on `TRAP`, whose body commits after its entry
+  drains), bounded by tens of cycles per take: noise for ranking, not a
+  number for exact accounting.
 * Cores whose classification is not yet implemented report every boundary
   as `Other`; the run still completes and still books cycles, but without
   call attribution. A core is either classified or it is not; there is no
@@ -238,10 +248,12 @@ vector names.
    one file per run.
 2. Decided: the summary step lives in the game repo; this tool emits one
    run's facts.
-3. Open: how do `TRAP` and friends appear? Candidates are an interrupt
-   frame via the servicing-interrupt path, or a blind spot the stack
-   passes through. Whichever wins, the per-core rollout check is whether
-   `debug_servicing_interrupt` goes true during software vectoring.
+3. Decided: interrupt frames via the profiler's exception-log edge, for
+   hardware and software interrupts alike. The servicing-interrupt path
+   stays the mechanism for cores that model the flag (only the 6809
+   today); the exception edge is the fallback everywhere else, so a
+   core modelling both never opens two frames for one take. Cores with
+   no exception logging keep the blind spot.
 4. Decided: rollout is 68010 first, then the 6502 sound CPU; further cores
    are one trait override each, on demand.
 5. Open: idle-loop line item only if detection is trivial (a `STOP`-class
