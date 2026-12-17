@@ -90,6 +90,25 @@ pub trait Debuggable {
     fn debug_registers(&self) -> Vec<DebugRegister>;
 }
 
+/// What an instruction at a confirmed boundary does to the call stack, as
+/// a profiler sees it.
+///
+/// Classification is each core's own job because only the core knows its
+/// opcode map; the accumulator that consumes this holds no opcode tables.
+/// Reported from raw bytes so a boundary costs a word compare rather than
+/// a disassembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowKind {
+    /// Anything that is not a call or a return: most instructions.
+    Other,
+    /// A subroutine call (`JSR`, `BSR`, `CALL`).
+    Call,
+    /// A return to the caller (`RTS`, `RTR`, `RET`).
+    SubroutineReturn,
+    /// A return from an interrupt handler (`RTE`, `RTI`, `RETI`).
+    InterruptReturn,
+}
+
 /// CPU-specific debug capabilities (extends Debuggable).
 ///
 /// Provides program counter access, instruction boundary detection,
@@ -120,6 +139,22 @@ pub trait DebugCpu: Debuggable {
     /// CPUs that have not modelled this yet.
     fn debug_servicing_interrupt(&self) -> bool {
         false
+    }
+
+    /// What the instruction at the given boundary does to the call stack.
+    ///
+    /// `addr` is the boundary address and `bytes` the raw instruction bytes
+    /// there, so matching is a first-word or first-byte check against the
+    /// core's opcode map rather than a disassembly. A session profiler
+    /// classifies every confirmed boundary through this to maintain its
+    /// shadow stack.
+    ///
+    /// Defaults to [`FlowKind::Other`], so cores that have not classified
+    /// their boundaries yet keep compiling and running: the run still
+    /// books cycles, just without call attribution.
+    fn debug_flow_kind(&self, addr: u32, bytes: &[u8]) -> FlowKind {
+        let _ = (addr, bytes);
+        FlowKind::Other
     }
 
     /// Disassemble one instruction from raw bytes at the given address.
