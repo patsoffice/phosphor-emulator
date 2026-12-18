@@ -306,6 +306,28 @@ The tool stays report-only: exit 0, no thresholds, no frame or audio
 output. Joining runs and comparing builds happens in a separate summary
 step outside this repo, which reads one report file per run.
 
+## Watching a recorded session: `trace --movie`
+
+`replay` renders a movie's frames and `profile` ranks its routines; `trace
+--movie` observes it with everything `trace` can do: watchpoints,
+instruction traces, break addresses, event streams and hang detection, all
+driven by the recording's own input instead of scripted boot inputs. The
+use case is a question about a real playthrough, such as which level first
+writes a record field: point a watch at the address and sweep the whole
+game.
+
+```sh
+disasm trace --movie run123.phmi --watch '0:0x4009BC:w' --stop-on-watch ~/ws/mame-runtime/roms/marble.zip
+```
+
+Flags mirror `replay` where they overlap: the machine, NVRAM, DIP bytes
+and per-frame input come from the movie, `--frames` defaults to its span,
+and `--rom-set` overrides the boot revision. `--press`/`--move`/`--coin-at`
+`--nvram`/`--dip` cannot be combined with a movie; they would set the
+starting state the recording already owns. `--from-frame` seeks cheaply to
+a window before observing, and `--no-verify` composes for
+development-build ROMs.
+
 ## Slapstic trace: `slapstic-trace`
 
 Boot Marble headlessly, arm the Slapstic FSM tap for a frame window, and

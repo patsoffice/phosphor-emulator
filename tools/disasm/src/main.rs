@@ -227,14 +227,24 @@ enum Command {
     /// (`--watch`), correlated by cycle. The headless counterpart of the
     /// interactive debugger's event/watchpoint panels, in text or JSONL.
     Trace {
-        /// Machine CLI name (e.g. `joust`).
+        /// Machine CLI name (e.g. `joust`). Not needed with `--movie`, which
+        /// names its own machine; given both, they must agree.
         #[arg(long)]
-        machine: String,
+        machine: Option<String>,
         /// ROM revision to boot: a set name from the machine's declared
         /// revisions (`disasm machines` lists the sets). Defaults to the first
         /// declared revision.
         #[arg(long, value_name = "NAME")]
         rom_set: Option<String>,
+        /// Input movie (`.phmi`) to replay instead of booting from reset.
+        /// The machine, NVRAM, DIP bytes and per-frame input come from the
+        /// recording, so `--press`/`--move`/`--coin-at`/`--nvram`/`--dip`
+        /// cannot be combined with it. `--frames` defaults to the movie's
+        /// span; running longer is allowed and simply continues with no
+        /// further input. This is how a watchpoint meets a real playthrough:
+        /// `--watch` on a recorded game instead of on scripted boot inputs.
+        #[arg(long, value_name = "MOVIE")]
+        movie: Option<PathBuf>,
         /// Number of frames to run (from reset).
         #[arg(long, default_value_t = 0)]
         frames: usize,
@@ -809,6 +819,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
         ),
         Command::Trace {
             machine,
+            movie,
             rom_set,
             frames,
             from_frame,
@@ -829,28 +840,47 @@ fn run_command(cmd: Command) -> Result<String, String> {
             out,
             path,
             verify,
-        } => trace::run_trace(trace::TraceOptions {
-            rom_set: rom_set.as_deref(),
-            frames,
-            from_frame,
-            coin_at,
-            press: press.as_deref(),
-            motion: motion.as_deref(),
-            nvram: nvram.as_deref(),
-            entropy_file: entropy_file.as_deref(),
-            dip: dip.as_deref(),
-            events: events.as_deref(),
-            watch: watch.as_deref(),
-            cpu: cpu.as_deref(),
-            break_pc: break_pc.as_deref(),
-            stop_on_watch,
-            hang,
-            stop_on_hang,
-            format,
-            out: out.as_deref(),
-            no_verify: verify.no_verify,
-            ..trace::TraceOptions::new(&machine, &path)
-        }),
+        } => {
+            let loaded = movie.as_deref().map(load_movie).transpose()?;
+            let resolved_machine: String = match (&machine, &loaded) {
+                (Some(given), Some(m)) if given != &m.header.machine => {
+                    return Err(format!(
+                        "--machine '{given}' does not match the movie's machine '{}'; \
+                         retarget the movie with `disasm movie retarget` first",
+                        m.header.machine
+                    ));
+                }
+                (_, Some(m)) => m.header.machine.clone(),
+                (Some(given), None) => given.clone(),
+                (None, None) => {
+                    return Err("trace needs --machine (or --movie, which supplies it)".to_string());
+                }
+            };
+            trace::run_trace(trace::TraceOptions {
+                machine: &resolved_machine,
+                movie: loaded,
+                rom_set: rom_set.as_deref(),
+                frames,
+                from_frame,
+                coin_at,
+                press: press.as_deref(),
+                motion: motion.as_deref(),
+                nvram: nvram.as_deref(),
+                entropy_file: entropy_file.as_deref(),
+                dip: dip.as_deref(),
+                events: events.as_deref(),
+                watch: watch.as_deref(),
+                cpu: cpu.as_deref(),
+                break_pc: break_pc.as_deref(),
+                stop_on_watch,
+                hang,
+                stop_on_hang,
+                format,
+                out: out.as_deref(),
+                no_verify: verify.no_verify,
+                ..trace::TraceOptions::new(&resolved_machine, &path)
+            })
+        }
         Command::SlapsticTrace {
             machine,
             rom_set,

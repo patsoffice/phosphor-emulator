@@ -47,7 +47,7 @@ use phosphor_core::core::watchpoint::{
 };
 use phosphor_core::cpu::disasm::DisassembledInstruction;
 
-use phosphor_harness::{Harness, MotionSpec, PressSpec};
+use phosphor_harness::{Harness, MotionSpec, Movie, PressSpec};
 
 /// Output serialization for a trace run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -68,7 +68,7 @@ pub enum TraceFormat {
 /// checks — `--events` silently arriving as `--dip`, say. Build with
 /// [`TraceOptions::new`] plus struct-update syntax, which names every value
 /// that isn't a default and leaves later fields undisturbed when one is added.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TraceOptions<'a> {
     /// Machine CLI name (e.g. `joust`).
     pub machine: &'a str,
@@ -77,6 +77,12 @@ pub struct TraceOptions<'a> {
     /// `--rom-set`: a set name from the machine's declared revisions, or
     /// `None` for the default (first declared) revision.
     pub rom_set: Option<&'a str>,
+    /// A decoded `--movie`, moved in by the caller. The movie fixes the
+    /// machine (checked against `--machine`), the NVRAM, the DIP bytes and
+    /// every frame's input, so scripted inputs and saved state cannot be
+    /// combined with it. Owned rather than borrowed because the caller loads
+    /// it from a path just to build these options.
+    pub movie: Option<Movie>,
 
     /// Number of frames to run, from reset.
     pub frames: usize,
@@ -398,7 +404,8 @@ pub fn run_trace(opts: TraceOptions<'_>) -> Result<String, String> {
         machine,
         path,
         rom_set,
-        frames,
+        movie,
+        mut frames,
         from_frame,
         coin_at,
         press,
@@ -423,6 +430,24 @@ pub fn run_trace(opts: TraceOptions<'_>) -> Result<String, String> {
             "trace needs at least one observer: --cpu, --break-pc, --events, --watch, or --hang"
                 .to_string(),
         );
+    }
+    // The movie owns the whole starting state (machine, NVRAM, DIP bytes
+    // and every frame's input), so anything that would set those is a
+    // conflict, not an override. `--rom-set` stays: it selects which dump a
+    // cross-dump movie boots, the same as `replay`.
+    if let Some(m) = &movie {
+        if press.is_some() || motion.is_some() || coin_at.is_some() {
+            return Err("--movie replays the recording's own input: --press/--move/--coin-at cannot be combined with it".to_string());
+        }
+        if nvram.is_some() || dip.is_some() {
+            return Err("--movie replays the recording's own NVRAM and DIP bytes: --nvram/--dip cannot be combined with it".to_string());
+        }
+        // No `--frames` means the movie's own span, the same default
+        // `replay` uses. An explicit zero is indistinguishable from the
+        // default and means the same.
+        if frames == 0 {
+            frames = m.header.frames as usize;
+        }
     }
     if from_frame > frames {
         return Err(format!(
@@ -457,26 +482,37 @@ pub fn run_trace(opts: TraceOptions<'_>) -> Result<String, String> {
         None => Vec::new(),
     };
 
-    let mut harness = if no_verify {
-        Harness::build_lenient(
-            machine,
-            path,
-            rom_set,
-            nvram,
-            coin_at,
-            &press_specs,
-            &motion_specs,
-        )?
-    } else {
-        Harness::build(
-            machine,
-            path,
-            rom_set,
-            nvram,
-            coin_at,
-            &press_specs,
-            &motion_specs,
-        )?
+    let mut harness = match movie {
+        Some(m) => {
+            if no_verify {
+                Harness::from_movie_lenient(path, m, rom_set)?
+            } else {
+                Harness::from_movie(path, m, rom_set)?
+            }
+        }
+        None => {
+            if no_verify {
+                Harness::build_lenient(
+                    machine,
+                    path,
+                    rom_set,
+                    nvram,
+                    coin_at,
+                    &press_specs,
+                    &motion_specs,
+                )?
+            } else {
+                Harness::build(
+                    machine,
+                    path,
+                    rom_set,
+                    nvram,
+                    coin_at,
+                    &press_specs,
+                    &motion_specs,
+                )?
+            }
+        }
     };
     apply_dip_specs(&mut harness, &dip_specs)?;
     if let Some(p) = entropy_file {

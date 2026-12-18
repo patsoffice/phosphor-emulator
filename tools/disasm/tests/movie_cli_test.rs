@@ -734,3 +734,168 @@ fn profile_rejects_a_bad_symbols_path() {
         out.stderr
     );
 }
+
+// ---------------------------------------------------------------------------
+// trace --movie: watch a recorded session
+// ---------------------------------------------------------------------------
+
+/// A movie for a machine that does not exist: booting it must fail at the
+/// registry lookup, before any ROM is touched, which is what makes these
+/// tests ROM-free.
+fn unbootable_movie() -> PathBuf {
+    let mut movie = synthetic_movie();
+    movie.header.machine = "trace_no_such_machine".to_string();
+    write_movie("unbootable.phmi", &movie)
+}
+
+#[test]
+fn trace_movie_boots_the_movies_machine_without_a_machine_flag() {
+    let path = unbootable_movie();
+    let out = disasm(&[
+        "trace",
+        "--movie",
+        path.to_str().unwrap(),
+        "--watch",
+        "0:0x0:w",
+        ".",
+    ]);
+    assert!(!out.ok, "an unknown machine must not boot");
+    assert!(
+        out.stderr
+            .contains("movie names unknown machine 'trace_no_such_machine'"),
+        "the movie should supply the machine, got:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn trace_movie_rejects_a_machine_mismatch() {
+    let path = write_movie("trace-mismatch.phmi", &synthetic_movie());
+    let out = disasm(&[
+        "trace",
+        "--machine",
+        "spaceduel",
+        "--movie",
+        path.to_str().unwrap(),
+        "--watch",
+        "0:0x0:w",
+        ".",
+    ]);
+    assert!(!out.ok, "a mismatched machine must not run");
+    assert!(
+        out.stderr
+            .contains("--machine 'spaceduel' does not match the movie's machine 'mrdo'"),
+        "expected a mismatch error naming both machines, got:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn trace_movie_rejects_scripted_input() {
+    let path = write_movie("trace-press.phmi", &synthetic_movie());
+    let out = disasm(&[
+        "trace",
+        "--movie",
+        path.to_str().unwrap(),
+        "--press",
+        "coin@60",
+        "--watch",
+        "0:0x0:w",
+        ".",
+    ]);
+    assert!(!out.ok, "scripted input must not combine with a movie");
+    assert!(
+        out.stderr
+            .contains("--press/--move/--coin-at cannot be combined with it"),
+        "expected an input-conflict error, got:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn trace_without_a_machine_or_a_movie_names_both() {
+    let out = disasm(&["trace", "--watch", "0:0x0:w", "."]);
+    assert!(!out.ok, "trace needs to know what to boot");
+    assert!(
+        out.stderr.contains("trace needs --machine"),
+        "expected a missing-machine error, got:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn trace_movie_defaults_to_the_movies_span() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = record_against_roms(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    // The recorded session is 30 frames; seeking one past the end without an
+    // explicit --frames proves the span default, because the error can only
+    // name 30 if the movie supplied it.
+    let out = disasm(&[
+        "trace",
+        "--movie",
+        path.to_str().unwrap(),
+        "--from-frame",
+        "31",
+        "--hang",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(!out.ok, "frame 31 is past a 30-frame movie");
+    assert!(
+        out.stderr.contains("--from-frame 31 is past --frames 30"),
+        "expected the movie's span in the error, got:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+#[test]
+fn trace_movie_observes_a_recorded_session_deterministically() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("skipping: no ROM dir (set PHOSPHOR_ROMS or ~/ws/mame-runtime/roms)");
+        return;
+    };
+    let Some((_, path)) = record_against_roms(&dir) else {
+        eprintln!("skipping: the ROM directory supplies no registered machine");
+        return;
+    };
+
+    // CPU 0 exists on every machine, so this traces five recorded frames with
+    // no game-specific knowledge.
+    let args = [
+        "trace",
+        "--movie",
+        path.to_str().unwrap(),
+        "--cpu",
+        "0",
+        "--frames",
+        "5",
+        dir.to_str().unwrap(),
+    ];
+    let out = disasm(&args);
+    assert!(
+        out.ok,
+        "trace --movie failed:\n{}{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        !out.stdout.is_empty(),
+        "five traced frames should emit instruction lines"
+    );
+
+    let again = disasm(&args);
+    assert_eq!(
+        out.stdout, again.stdout,
+        "trace --movie is not deterministic"
+    );
+}
