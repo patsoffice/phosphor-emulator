@@ -28,8 +28,28 @@ fn scratch() -> PathBuf {
     dir
 }
 
+/// Write a movie fixture into the scratch directory, under a name unique to
+/// the calling test.
+///
+/// The per-test prefix is the fix for a real race rather than tidiness. The
+/// scratch directory is shared and cargo runs a binary's tests concurrently, so
+/// a fixture name used by more than one test is written and read by several
+/// threads at once: the loser reads a file the winner is part way through
+/// rewriting. Eight tests share `record_against_roms` and so shared one
+/// `booted.phmi`, which is what made this file fail in a whole-suite run and
+/// pass when the failing test was run on its own.
+///
+/// Prefixing here rather than at each call site so a helper added later cannot
+/// reintroduce it.
 fn write_movie(name: &str, movie: &Movie) -> PathBuf {
-    let path = scratch().join(name);
+    let thread = std::thread::current();
+    let owner: String = thread
+        .name()
+        .unwrap_or("unnamed")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = scratch().join(format!("{owner}-{name}"));
     std::fs::write(&path, movie.encode()).expect("write movie");
     path
 }
