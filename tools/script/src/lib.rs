@@ -21,6 +21,7 @@
 pub mod chunks;
 pub mod effects;
 pub mod rhai_api;
+pub mod rhai_oracle;
 pub mod session;
 
 #[cfg(test)]

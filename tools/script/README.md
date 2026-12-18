@@ -316,6 +316,111 @@ if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
   tell a working call from a quiet one. There is no rhai binding for it yet; in
   a script the recipe above is still the way.
 
+### Differential call oracle
+
+Compare two runs of one routine on byte-identical entry state: snapshot at the
+call site, run the reference, restore, run the candidate, compare. The effect
+set is **derived** from the machine's own save layout rather than declared, so a
+script never says which bytes to compare and cannot pick the wrong ones.
+
+Every input is a map field, so a routine table can carry the declarations in the
+same row as everything else. See
+[`docs/designs/snapshot-call-oracle.md`](../../docs/designs/snapshot-call-oracle.md)
+for why the pieces are shaped this way.
+
+| Rhai | Returns |
+|---|---|
+| `m.chunk_map(snapshot)` | `ChunkMap`: every saved field with its byte range. Build once and reuse; the layout is fixed while the machine is open |
+| `map.names()` / `map.paths()` | `array`: the fields, by leaf name or `/`-joined path |
+| `map.field(path)` | `map`: `name`, `path`, `len`, or empty if unknown |
+| `classification(#{...})` | `Classification`: chunk path to one of `state`, `cycle_derived`, `compared_elsewhere`, `correspondence`. Throws on any other word, naming the four |
+| `m.writable_regions(cpu)` | `array` of `#{name, base, len, banked}`; `base` is `()` for a banked region, which has no single placement |
+| `m.plant_call(#{...})` | `CallOutcome`: plant a call and run it to its return |
+| `m.compare(#{...})` | `EffectReport` |
+
+**`plant_call`** takes `entry`, `stack`, `sentinel` (required), plus optional
+`cpu`, `regs`, `mask_interrupts` (default `true`), `max_frames` (default 1) and
+`feed_watchdog`. It writes the sentinel at `stack`, sets `sr` before `pc`, and
+stops on the sentinel. `pc`, `a7`, `sr` and `sp` are refused in `regs`, since
+the call owns them. Named `plant_call` because rhai owns `call` as the
+function-pointer operator.
+
+```rhai
+let out = m.plant_call(#{
+  "entry": 0x160F6, "stack": 0x401F00, "sentinel": 0x401A00,
+  "regs": #{ "a6": frame }, "mask_interrupts": true, "max_frames": 2,
+});
+out.write_count()   // writes the call made, when trace(true) is on
+out.traced()        // whether anything was watching at all
+```
+
+**`compare`** takes `map`, `rules`, `before`, `reference`, `candidate`, plus
+optional `cpu`, `witness`, `correspond`, `stack_floor` / `stack_pointer` and
+`registers`.
+
+| Report method | Returns |
+|---|---|
+| `report.verdict()` | `agreed`, `agreed_unwitnessed`, `differs`, or `unclassified` |
+| `report.effects()` | `array` of `#{addr, region, path, offset, before, after}` |
+| `report.unchanged()` | `array`: comparable fields that held still |
+| `report.unclassified()` | `array`: differing fields nobody classified |
+| `report.correspondences()` | `array` of `#{what, outcome, failed}`; outcome is `matched`, `neither`, `mismatched` or `unresolved` |
+| `report.register_failures()` / `register_permitted()` | `array` of `#{name, reference, candidate}` |
+| `report.witnessed()` | `int`: writes seen, or `-1` when nothing was watching |
+| `report.to_string()` | the formatted report, for printing |
+
+- **`agreed_unwitnessed` is not a weaker way of saying `agreed`.** A comparison
+  cannot see a write that stores the value already there, so byte equality does
+  not establish that either run did the work. Pass `witness` (from
+  `out.write_count()`) to earn `agreed`. A `witness` of 0 stays unwitnessed:
+  arming a watch and seeing nothing is the same evidential position as not
+  arming one.
+- A row therefore wants **a budget and a quota**, not a call count: how long it
+  may search and how many *witnessing* calls it needs. A routine that fires
+  every frame and writes nothing will otherwise give a green run over a window
+  in which neither side did anything.
+- `unclassified` outranks `differs`, so a field nobody classified reads as a
+  question rather than as a result.
+- `correspond` takes `[[addr, field, len], ...]`: a value the candidate writes
+  to `addr` in memory and the reference writes to a named device field. It
+  compares **deltas**, so "both changed to the same bytes, or neither changed".
+  Comparing values would fail on every call where neither side delivers,
+  because a latch keeps the previous request while a mailbox holds nothing.
+- `stack_floor` masks the dead frame a returning routine leaves: the window is
+  `floor..stack_pointer`, and the region and its base are found from the floor.
+  A floor is needed as well as a stack pointer because a stack and the
+  program's globals share a region, and masking everything below the pointer
+  would mask every global.
+- `registers` is `#{ answer, reference, candidate }`, where the two are
+  `m.regs(cpu)` maps and `answer` says whether the routine returns a value.
+  D2-D7 and A2-A6 must match, D1/A0/A1 are reported as ABI-permitted and never
+  fail, D0 follows `answer`, and the PC is not compared.
+
+```rhai
+let before = m.snapshot();
+let map = m.chunk_map(before);
+let rules = classification(#{ "Work RAM": "state", "System1.cpu": "compared_elsewhere" });
+
+m.run_until(0, RTS, 2);                   // the reference routine
+let reference = m.snapshot();
+let ref_regs = m.regs(0);
+
+m.restore(before);
+let out = m.plant_call(spec);             // the candidate
+let candidate = m.snapshot();
+
+let report = m.compare(#{
+  "map": map, "rules": rules,
+  "before": before, "reference": reference, "candidate": candidate,
+  "witness": out.write_count(),
+  "stack_floor": 0x401C4C,
+  "correspond": [[0x401C48, "AtariSystem1SoundBus.soundlatch", 1]],
+  "registers": #{ "answer": false, "reference": ref_regs, "candidate": m.regs(0) },
+});
+print(report.to_string());
+if report.verdict() == "differs" { throw "effects differ"; }
+```
+
 ### Symbols
 
 With the program's ELF files loaded (`--elf game.elf` for the pre-bound `m`,

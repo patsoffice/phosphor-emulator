@@ -89,6 +89,7 @@ pub fn build_engine() -> Engine {
         None => println!("{text}  [{pos:?}]"),
     });
     register_machine(&mut engine);
+    crate::rhai_oracle::register(&mut engine);
     engine
 }
 
