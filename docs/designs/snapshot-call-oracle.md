@@ -1,0 +1,747 @@
+# Design: Snapshot Call Oracle
+
+> **Status: proposed.** Snapshot, restore and planted-call support in
+> `phosphor-script`, with a region-level effect diff, so an external project can
+> validate a reimplemented ROM routine against the ROM's own routine on
+> byte-identical entry state. Plus the matching tools in `phosphor-debugger`
+> and their declarations in `phosphor-mcp`.
+>
+> Written for a consumer outside this repo (an Atari System 1 cartridge port
+> that reimplements routines of a compiled-C ROM one at a time and needs to
+> know its versions behave like the originals). Nothing here is specific to
+> that project, but its constraints are what shaped the scope: a 68010 target,
+> a known C calling convention, rhai rather than MCP as the driver, and a
+> routine family whose main effect never lands in RAM at all.
+>
+> Not to be confused with [`rewind.md`](rewind.md), which is a player affordance
+> in `phosphor-frontend`: a bounded ring of checkpoints so a player can undo a
+> mistake. The two share the `save_state()` primitive and nothing else. The
+> determinism property this design rests on is the one `rewind.md` already
+> cites: `machines/tests/save_state_tests.rs` and
+> `harness/tests/save_state_rom_test.rs` prove that a load followed by N frames
+> reproduces the state of a machine that reached the same point by running.
+
+## Context
+
+The consumer's current oracle runs **two machines** from the same reset, one on
+the stock cartridge and one on a patched cartridge whose call sites vector into
+the reimplemented code, and compares the nth call on one against the nth call on
+the other.
+
+That is structurally broken. Reimplemented code never costs exactly what the
+ROM's did, so the two timelines separate. For a routine whose entry state is a
+moving quantity there is no nth call that corresponds: the comparison is between
+two different moments. No pairing rule recovers it, because the information
+needed to align the two runs has already been destroyed. The consumer has had to
+retire five routines from the suite for exactly this reason, and the retired list
+grows with every routine ported.
+
+The fix is to stop having two timelines. One machine, stock cartridge, the
+reimplemented code present in the address space but never reached, and at each
+call site:
+
+1. snapshot,
+2. let the ROM's routine run to its `rts` and record the effects,
+3. restore,
+4. plant a call into the reimplementation with the same registers and stack,
+   run to return, record,
+5. restore,
+6. let the ROM's routine run again, so the machine carries on the genuine
+   timeline.
+
+Three restores per call, not one. Step 6 is the one that is easy to omit and
+the one that makes the timeline claim true.
+
+The machine's timeline is always the genuine one, so drift cannot exist, and
+every pair is compared on byte-identical entry state by construction.
+
+## Goals
+
+1. Entry-state identity guaranteed by construction rather than asserted.
+2. An effect set derived by comparison, not hand-written per routine. The
+   consumer's worst session to date was spent explaining a difference it had
+   manufactured by aiming a test row at a cell the genuine ROM never writes; a
+   derived write set would have shown that as one extra write and nothing else.
+3. Cost linear in the number of call sites. Replay-based time travel makes a
+   rewind cost a replay from boot, which is quadratic over a run and hopeless.
+4. No change to any machine or board.
+
+## Non-goals
+
+* **Testing the reimplementation in the real timeline.** That is what the
+  two-machine A/B was for, and it remains worth keeping for the routines where
+  it still works. This design cannot replace it; it covers the routines A/B has
+  had to retire.
+* Comparing anything derived from cycle cost. See
+  [The guarantee, stated honestly](#the-guarantee-stated-honestly).
+* A `call` tool on the MCP surface, at least initially. See
+  [Layer 2](#layer-2-phosphor-debugger).
+
+## What already exists
+
+The consumer's own write-up listed "a real save state" and "register writes,
+including PC and A7" as emulator features Phosphor does not expose. For
+`phosphor-script` that is wrong, and the scope is much smaller than it suggests.
+
+| Mechanism | Status |
+|---|---|
+| Real snapshot and restore (not replay) | **Exists.** `DebugSession::save_state` / `load_state` (`tools/script/src/session.rs:682`, `:1291`) over `core::save_state`: CPU registers, CPU-writable RAM regions, device state, CRC trailer. |
+| Register writes including `pc`, `a7`, `sr` | **Exists** in script (`session.rs:1003`), waiting for an instruction boundary first. Implemented in core by the M68000 only (`core/src/cpu/m68000/mod.rs:1814`); the default errors (`core/src/core/debug.rs:204`). The 68010 is a variant of that same type (`M68kVariant::M68010`, `mod.rs:55`), so it is covered. |
+| I/O write observation with device attribution | **Exists.** `bus_write` calls `watch_write` before the address decode (`machines/src/atari_system1.rs:1779`), so every write the 68010 makes is watchable and trace-recordable, I/O included. This matters more than it first appears: see [Asymmetric effects](#asymmetric-effects). |
+| Stopping a planted call | **Exists.** `run_until` (`session.rs:1074`), whose doc comment already describes a planted call and names `set_reg` as the setup half. |
+| Proof it works on real hardware | **Exists.** `tools/script/tests/set_reg.rs:58` plants a PC and runs a routine on a real System 1 board, with no ROMs, in CI, including the ordering detail that matters: `sr` masked before the PC moves. |
+| Effect set by comparison | **Absent everywhere.** This is the real work. |
+| Timeline rewind | **Absent.** See below; this is the gap the consumer's list did not name. |
+
+Two further corrections to the framing:
+
+* **`save_state` in rhai does not touch a file.** It returns an in-memory `Blob`
+  (`tools/script/src/rhai_api.rs:662`), and the existing test is already the
+  rewind pattern. File persistence is the frontend's menu
+  (`frontend/src/session.rs:561`) and `disasm dump-save`.
+* **`phosphor-mcp` is the wrong crate to design against.** `tools/mcp/src/server.rs`
+  is a thin `#[tool]` facade; every arm of `tools.rs::dispatch`
+  (`tools/debugger/src/tools.rs:358`) forwards to a synchronous method on
+  `phosphor_debugger::Engine`. Behavior lands in `phosphor-debugger`;
+  `phosphor-mcp` gets roughly ten lines of declaration per tool. This matters
+  mostly because it decides where the tests go.
+
+## The guarantee, stated honestly
+
+Input identity is guaranteed by construction: the restore puts the machine back
+byte for byte, so the reimplementation sees exactly what the ROM's routine saw.
+Effect identity is the thing asserted.
+
+But "the two runs leave the machine in identical state" is **not** assertable,
+and an early draft of this design proposed exactly that as a one-`memcmp` pass
+criterion. It does not work. On System 1 the board saves four things that
+advance with cycles (`machines/src/atari_system1.rs:685-699`):
+
+```rust
+#[save(id = 13)] pub(crate) sound: AtariSystem1Sound,   // 6502 + POKEY + YM2151
+#[save(id = 14)] clocks: ClockTree,
+#[save(id = 15)] pub(crate) clock: u64,
+#[save(id = 16)] pub(crate) watchdog: Watchdog,
+```
+
+and the 68000's own chunk saves `pc` alongside `d`, `a` and `sr`
+(`core/src/cpu/m68000/mod.rs:252`). After the ROM's routine (say 1,200 cycles)
+and after the reimplementation (say 1,450), the two snapshots differ in the
+board clock, the clock tree, the watchdog, the entire sound subtree and the PC,
+before reaching a single mutation. A whole-snapshot comparison fails on every
+call, always.
+
+That is the original defect wearing a different hat: the reimplementation never
+costs what the ROM's code did, so the drift banished from the *timeline*
+reappears inside the *state*. This design does not eliminate it. It **confines**
+it: the divergence is restricted to cycle-derived state, which is enumerable
+and declarable, instead of corrupting the entry state, which is not. That
+confinement is the actual guarantee, and it should be stated that way rather
+than overclaimed.
+
+A consolation falls out of it. Both runs' `clock` deltas across the same input
+are now measurable, so cycle cost becomes a second signal rather than a source
+of error. "Same mutations, 20% more cycles" is a useful finding the two-machine
+A/B could never produce, because there the cost difference was the thing
+destroying the comparison.
+
+## The comparison boundary
+
+"Byte-identical mutations" needs four declared categories, not one comparison.
+The fourth was missing from an earlier draft, and its absence is what would have
+forced the consumer to choose between a lying suite and a crying-wolf one.
+
+**Must match.**
+
+* The writable RAM regions. `#[save(id = 1)] map: AddressSpace32`
+  (`machines/src/atari_system1.rs:580`) is the only cycle-independent chunk on
+  that board.
+* The contractual registers, read by name from `regs()`. Deliberately not from
+  the snapshot: the CPU chunk is flat bytes, so it cannot be asked for "D2
+  through D7 but not PC".
+
+**Carved out of the RAM comparison.**
+
+* **Dead stack below the return A7.** Both routines leave scratch there, the
+  bytes differ, and both are correct. This is a global mask keyed on the final
+  stack pointer, not a per-routine ignore entry. Omitting it gives a false
+  positive on every non-leaf routine. The consumer's ROM is compiled C with
+  `link.w A6,-N` at entry, which makes the boundary exact rather than
+  approximate: after the matching `unlk` the stack pointer is back above the
+  frame, so everything below the returned A7 is the dead local frame by
+  construction.
+* The consumer's declared ignore list: anything its shim touches. Narrower than
+  it sounds, and deliberately: see the warning below.
+
+**Never compared, differs by construction.** `clock`, `ClockTree`, `Watchdog`,
+the cycle-derived parts of the sound subtree, and the PC.
+
+**Declared correspondence.** A pair of locations that are expected to differ in
+*where* but must agree in *what*: the port writes a value somewhere the ROM
+never wrote, because the ROM put the same value somewhere else. Asserted across
+the pair, never masked.
+
+This fourth category is load-bearing rather than tidy. Without it, and with an
+ignore list that is otherwise empty (the consumer's shims write nothing of their
+own), every sound-requesting call fails the diff by construction. That failure
+is visible, which was the point of keeping the mailbox off the ignore list, but
+a failure that is *expected and attributable* is a different thing from both an
+ignore (silent) and a bug (actionable). Collapsing the three into one guarantees
+that the pressure to move `$401C48` onto the ignore list returns the first time
+somebody wants a green suite, and that pressure wins eventually.
+
+The original framing of this category was weaker: an expected failure, reported
+loudly, never masked. It can be stronger, because the ROM-side value is
+recoverable from the snapshot (see
+[Asymmetric effects](#asymmetric-effects)). A correspondence is therefore
+*verifiable*, not merely declarable.
+
+**Assert the change, not the value.** The obvious spelling is wrong:
+
+```text
+port.$401C48  ==  rom.soundlatch          # WRONG
+```
+
+Those two fields have unrelated histories. In the single-machine oracle the
+genuine timeline never writes `$401C48`, and every restore puts it back, so the
+port side reads cleanly as "the id this call requested". But `soundlatch`
+carries the genuine run's history, so on a call where neither side requests
+anything the port's mailbox holds nothing while the ROM's latch holds whatever
+the last real sound was. They differ spuriously, on most calls, which is worse
+than the failure mode the category was introduced to fix.
+
+```text
+Δport.$401C48  ==  Δrom.soundlatch        # both changed to the same id,
+                                          # or neither changed
+```
+
+`soundlatch` before versus after gives the id the ROM delivered *in this
+window*; the RAM diff already gives whether `$401C48` moved and to what. Both
+halves are in the snapshot pair the oracle already takes, so this costs nothing:
+it is a statement about how the pair is compared, not new machinery.
+
+Two things to record about the delta form rather than discover:
+
+* **It rests on the mailbox being dead in the genuine timeline.** If the game
+  uses `$401C48` for anything of its own, the port side stops reading as "what
+  this call requested" and the correspondence silently inverts. That premise is
+  checkable once, cheaply, with a write watch on `$401C48` across an attract run
+  with no substitutions in place: it should never fire. Worth doing before the
+  first correspondence row is written, and not worth repeating after.
+* **A zero delta does not prove nothing happened.** See
+  [What a watch would still buy](#what-a-watch-would-still-buy).
+
+Where no counterpart value exists, a correspondence degrades to the weaker form
+(declared, reported, unverified). That is the honest fallback and it should look
+different in the report from a verified one, so nobody reads an unverified
+declaration as a check that passed.
+
+That third list is the dangerous one, for two reasons.
+
+First, **it is per field, not per chunk.** An earlier draft proposed deriving it
+by enumerating the board's save chunks and subtracting the RAM chunk. That is
+too coarse, and the sound board is the counterexample: `soundlatch` and
+`command_pending` (`machines/src/atari_system1_sound.rs:289`, `:291`) are the
+contractual inter-CPU interface, while the 6502, POKEY, YM2151 and `clock` in
+the same chunk all advance with cycles. One chunk, both classifications.
+
+Second, **the obvious way to maintain it is to widen it until the suite
+passes**, which converts a visible failure into an invisible gap. It should
+instead be derived and asserted, so that a `#[save(id = N)]` nobody has
+classified fails loudly rather than defaulting into silence. Otherwise a board
+that gains a counter starts failing every call and the first instinct will be
+to add it to the list rather than to ask why.
+
+## The ROM's ABI
+
+The consumer's ROM is compiled C, which gives the register half of the
+comparison a real contract rather than a convention question:
+
+```text
+link.w  A6,-N              ; frame pointer in A6
+movem.l D2-D7/A2-A6,-(A7)  ; callee-saved set preserved at entry
+                           ; arguments on the stack: 8(A6), C(A6), ...
+                           ; return value in D0
+```
+
+So there are three tiers, not two:
+
+| Tier | Registers | Treatment |
+|---|---|---|
+| Must match by construction | D2-D7, A2-A6, plus A6 and A7 restored by `link`/`unlk` | A difference is a real bug, not a convention question. Compare strictly. |
+| Contractual, declared per routine | D0 | The consumer's rows already spell this as `answer: false` for void routines. Keep that spelling: it is the conservative default narrowed by hand, which is the right direction of travel. |
+| Unconstrained by the ABI | D1, A0, A1 | Caller-saved scratch. Both the ROM's routine and a reimplementation may leave anything here. |
+
+The conservative default (compare everything but the PC) is right, and it is
+what the consumer wants. One caveat worth recording rather than acting on now:
+that default also compares D1, A0 and A1, which the same convention that makes
+D2-D7 comparable explicitly permits to differ. A suite that currently passes
+with them compared is evidence that the port is a close transliteration, which
+is fine but will not hold: the first routine written idiomatically rather than
+transliterated produces a difference there, and the natural response will be to
+widen the mask.
+
+The cheap guard is to keep comparing them but **classify** the report rather
+than the pass: a difference in D1, A0 or A1 is reported as permitted by the ABI,
+a difference in D2-D7 or A2-A6 is a failure. That preserves the transliteration
+signal without it ever becoming a reason to widen a mask.
+
+**This is a stage 5 requirement, not a later refinement.** The consumer's struct
+conversion pass is deliberately de-transliterating (`sis_support` now takes a
+`struct sis_player_rec *` and reaches fields by name rather than mirroring the
+ROM's addressing, with more routines queued behind it), so the first idiomatic
+routine is already in flight. Retrofitting the classification after a suite has
+started reporting ABI-permitted scratch differences as failures means
+retrofitting it under pressure, which is how the mask gets widened instead.
+
+## Asymmetric effects
+
+**Scope note up front: this is not on the critical path.** The consumer's
+judgment is that a blind spot here is acceptable if everything else is covered
+well, and that is the right call. This section exists because the coverage turns
+out to be nearly free, not because the design should be reshaped around it.
+
+One routine family compares badly under a RAM diff, and the reason is worth
+understanding because it generalizes. The consumer's `$160F6` requests a sound,
+and the two sides deliver that request by different routes:
+
+* **ROM side.** `$160F6` calls `$158AC`, which hands the id to BIOS `$23C`,
+  which writes it to the sound command latch and on to the 6502. The request
+  never lands in RAM at all.
+* **Port side.** The reimplementation writes a RAM mailbox at `$401C48`, and the
+  shim performs delivery later.
+
+So a RAM diff sees the port's write with nothing on the ROM side to compare it
+against. The family is large: anything reaching `$158AC`.
+
+### The ROM side is free
+
+It does not need a watch. `write_command` sets `soundlatch = data` and
+`command_pending = true` (`machines/src/atari_system1_sound.rs:366`), and both
+are saved fields, so after the ROM's run the delivered id is already in the
+snapshot. Its coverage falls out of stage 2's field classification rather than
+stage 7.
+
+The two fields split across categories, which is further proof that the unit is
+a field rather than a chunk:
+
+* **`soundlatch` is value-stable.** The 6502 reading the latch clears the
+  pending flag and leaves the value alone (`:572`, `self.command_pending =
+  false; // reading the latch acknowledges it`). So the id survives whatever the
+  6502 does inside the window. **Must-match category.**
+* **`command_pending` is cycle-derived.** The sound board is ticked from the
+  main board's per-cycle `end_cycle` at a quarter rate
+  (`machines/src/atari_system1.rs:1552`), so whether the 6502 reached its NMI
+  service and acknowledged the command inside the window depends on how long the
+  window was. **Third category.**
+
+That is the resolution of the counter-argument: it holds for
+`command_pending` and not for `soundlatch`, and classifying them separately
+keeps the id comparable without pretending the flag is.
+
+### What a watch would still buy
+
+Not ROM-side coverage, which is free. Two narrower things, and the second is the
+real justification.
+
+**Multiplicity, at a nameable future moment.** A snapshot shows only the latch's
+final value, so a routine issuing two requests loses the first. `$160F6` does
+not: its two `sis_sound` sites are mutually exclusive by state (the first, at
+`slots.c:2035`, sits in the `u5 == 0 || !class` branch, which leaves
+`support_state` at 0 or 2; the second, at `:2126`, sits inside a later
+`support_state == 1` block, which only the other branch sets). So the final
+latch value is lossless for this routine.
+
+The family does contain multiplicity: `sis_diesound` (`$15884`) issues `$3A`
+then `$3B` unless the level word is 2, two deliveries in one call. It is not
+substituted today, nor is `$158CC`, which encloses one of its call sites.
+`$158AC` is substituted and delivers once by construction. So **no substituted
+window currently contains two deliveries**, and the event that changes that is
+specific: the first substitution of `$15884`, or of `$158CC`, `sis_foestep`, or
+the respawn path that calls it. Stage 7 is unnecessary now and becomes necessary
+at that named moment, which is a better trigger than a standing uncertainty.
+
+**Consecutive identical ids, which survive even the delta form.** If the ROM
+delivers the same id the latch already holds, the delta is zero although a
+request happened, and the correspondence reads "neither changed" against a port
+side that did change. A write watch sees the write regardless of whether the
+value moved; a before-and-after comparison cannot. This is the narrower and more
+durable justification for stage 7, because unlike multiplicity it is not fixed
+by substituting a different set of routines.
+
+The flags do not rescue it. `write_command` sets both `command_pending` and
+`sound_nmi` on every delivery including a repeat
+(`machines/src/atari_system1_sound.rs:368`, `:375`), but the 6502 clears the
+first when it reads the latch (`:572`) and the second when it takes the NMI
+(`:659`), both inside the window and both at a cycle-dependent moment. So a
+`false` to `true` delta on either flag *confirms* a delivery, while `false` at
+the end of the window proves nothing: no delivery and delivery-already-consumed
+are indistinguishable. A one-sided signal, worth having in the report as a hint
+and not worth mistaking for the check.
+
+The mechanism, when it is wanted, is already there: `bus_write` calls
+`watch_write` before its address decode (`machines/src/atari_system1.rs:1779`),
+and the sound command latch is `$FE0000` (`:1802`).
+
+### What stays asymmetric
+
+Only the port side. The ROM delivers within the call; the port writes the
+mailbox and the shim delivers later, so the two **observation windows differ**:
+entry to `rts` on one side, entry to `rts` plus a shim drain on the other.
+Making them semantically rather than temporally equal is a `CallSpec` question,
+and it is the genuinely new work here.
+
+But it is no longer the only option, because the ROM side's id is readable from
+the snapshot. That makes the asymmetry **checkable rather than merely
+declarable**, which is what the fourth category below is for: the port's
+`$401C48` must hold the id the ROM's `soundlatch` holds. Same id is a pass,
+different id is a real bug, and no window alignment is needed to assert it.
+
+## Design
+
+### Layer 0: phosphor-core
+
+Region enumeration, so a diff can report an address. Today
+`BusDebug::memory_map` returns `Option<&AddressSpace16>`
+(`core/src/core/debug.rs:332`), so a 68000 board cannot report its map through
+the debug surface at all. Do not widen that signature: it leaks the 16-bit type
+into a surface that is otherwise `u32`. Add a format-neutral accessor beside
+`region_access` (`core/src/core/debug.rs:290`):
+
+```rust
+/// Contiguous spans of `cpu_index`'s address space whose bytes a program can
+/// change: exactly what a save state stores, and what a debugger diffs to get
+/// the write set of a routine.
+fn writable_regions(&self, _cpu_index: usize) -> Vec<DebugRegion> {
+    Vec::new()
+}
+```
+
+```rust
+pub struct DebugRegion {
+    pub id: RegionId,
+    pub name: &'static str,
+    pub base: u32,
+    pub len: u32,
+}
+```
+
+`#[derive(BusDebug)]` already walks `#[debug_map]` fields of either address
+width (`macros/src/lib.rs:133`), so it can answer this by filtering on
+`AccessKind::is_cpu_writable` (`core/src/core/address_space.rs:39`). That is the
+same predicate `saved_region_ids` uses (`core/src/core/address_space32.rs:964`),
+which is what keeps the reported list and the saved bytes from disagreeing. The
+predicate's own comment already states the principle: state is what the program
+can alter, so ROM is excluded by construction rather than by each board
+remembering to leave it out.
+
+The one thing this cannot see is a write that only reached a device **latch**:
+`is_cpu_writable` excludes `Io`, which has no bytes. That gap is covered by an
+existing mechanism rather than by anything added here, and
+[Asymmetric effects](#asymmetric-effects) says when it is worth reaching for.
+
+### Layer 1: phosphor-script
+
+**(a) A `Snapshot` type, registered as a custom type the way `Machine` is.**
+
+```rust
+pub struct Snapshot {
+    machine: Vec<u8>,
+    machine_id: String,
+    frame: usize,
+    frame_tick: u64,
+    // scheduled input table and movie cursor
+}
+
+pub fn snapshot(&self) -> Result<Snapshot, String>;
+pub fn restore(&mut self, s: &Snapshot) -> Result<(), String>;
+```
+
+Leave `save_state` and `load_state` alone: a save file is a different product
+from a rewind point. Build `snapshot` over them.
+
+Two reasons this is a type rather than the existing `Blob`:
+
+* **The clock.** `load_state` zeroes `frame_tick` (`session.rs:1297`) and leaves
+  the harness frame counter wherever it got to (`harness/src/harness.rs:486`
+  exposes it read-only). So a restore today puts the machine back but not the
+  session's position on the timeline, which silently desynchronizes the two.
+  That breaks the one property this design exists to guarantee, so it is a
+  correctness fix and not a convenience. It needs either a harness frame-count
+  setter or a harness-level snapshot.
+* **Mismatch refusal.** A `Blob` is indistinguishable from any other byte array,
+  so nothing stops a script handing `load_state` bytes from another machine or
+  another build. A typed snapshot carries the machine id and can refuse.
+
+A snapshot must also capture the scheduled-input table and the movie cursor, or
+a restore across a coin pulse re-applies or skips it.
+
+**(b) Bulk region reads.**
+
+```rust
+pub fn read_regions(&self) -> Vec<(DebugRegion, Vec<u8>)>;
+```
+
+One `region_data` copy per region. Not `bus.read` per byte: eight kilobytes of
+work RAM through the debug bus is 8,192 virtual calls per side per call site.
+
+**(c) The diff.**
+
+```rust
+pub struct WriteRun {
+    pub cpu: usize,
+    pub region: &'static str,
+    pub addr: u32,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
+pub fn diff_regions(
+    before: &[(DebugRegion, Vec<u8>)],
+    after: &[(DebugRegion, Vec<u8>)],
+) -> Vec<WriteRun>;
+```
+
+Coalescing adjacent changed bytes into runs is the whole readability difference
+between "one extra write from the sound shim, nothing else" and four hundred
+single-byte lines. Registers are diffed separately, from `regs()`, against a
+declared contract mask: a routine's contract includes its return registers.
+
+**(d) The planted call, as one method.**
+
+```rust
+pub struct CallSpec {
+    pub cpu: usize,
+    pub entry: u32,
+    pub regs: Vec<(String, u64)>,
+    pub stack: u32,
+    pub sentinel: u32,
+    pub mask_interrupts: bool,
+    pub max_frames: u64,
+}
+
+pub fn call(&mut self, spec: &CallSpec) -> Result<CallOutcome, String>;
+```
+
+Push `sentinel` as the return address at `stack`, `set_reg` in the order `sr`,
+then `a7`, then `pc`, then `run_until(cpu, &[sentinel], max_frames)`.
+`run_until`'s documented stop leaves the PC *at* the sentinel having executed
+nothing there, which is exactly the wanted boundary.
+
+One method rather than a documented recipe, because two things here are easy to
+get wrong in ways that look like a bug in the reimplementation:
+
+* **Interrupts.** Masking them makes the call deterministic, and also makes it
+  not the call the game made: the ROM's run took interrupts. Hence
+  `mask_interrupts` as an option, with the outcome reporting which was used. A
+  difference that appears only with interrupts live is a real finding; one that
+  appears only with them masked is an artifact.
+* **The watchdog.** `RunUntilOptions::feed_watchdog` already exists for a long
+  System 1 call. A harness that rewinds at every call site will meet it.
+
+**(e) The oracle loop is composition, not a method.** It belongs in the
+consumer's `.rhai`, where it is a committed file under review:
+
+```text
+snap = snapshot()
+base = (regs(), read_regions())
+run_until(cpu, [rts])                  // the ROM's routine
+rom  = (regs(), read_regions())
+restore(snap)
+call(spec)                             // the reimplementation, same input by construction
+ours = (regs(), read_regions())
+restore(snap)
+run_until(cpu, [rts])                  // let the ROM's result stand; timeline stays genuine
+compare(rom, ours, ignore)
+```
+
+### Layer 2: phosphor-debugger
+
+> **Deferred.** The consumer drives Phosphor from rhai, so none of this is
+> needed for the oracle. It is specified because it was asked for and because
+> the same mechanisms are worth having on the agent-facing surface eventually,
+> but nothing in Layer 1 waits on it and it should not be built speculatively.
+> Note in particular that `Logged::SetReg` below has no independent value for a
+> rhai consumer: the replay log is the engine's, not the session's.
+
+Four engine methods, in the existing `ToolResult` text-report style.
+
+* **`snapshot {label}`.** Store in a bounded map on the engine (eight, say) with
+  a clear error when full. These are tens of kilobytes each and an agent will
+  leak them.
+* **`restore {label}`.** Restores, then calls
+  `host_unreplayable("a snapshot was restored")`. That is the honest answer to
+  the replay-log question below: the mechanism already exists
+  (`tools/debugger/src/engine.rs:1806`) and its own doc comment names "a save
+  state was loaded" as the case it was built for. `run_to_frame` and
+  `reload {replay}` are then refused until a rebuild starts a new timeline.
+* **`set_register {cpu, name, value}`.** And here, unlike `restore`, extend the
+  replay log with `Logged::SetReg` (`engine.rs:536`). It is a small
+  deterministic event exactly like `Logged::Poke`, costs about sixteen bytes in
+  a history, and keeps `write_memory`'s "logged for replay" promise
+  (`engine.rs:2985`) true for the register half of a planted call. `HISTORY_VERSION`
+  moves; `replay` already refuses a format it does not read.
+* **`diff {label}`.** Live machine against a stored snapshot. This is the tool
+  whose output should be designed hardest, because it is the one that would
+  have caught the manufactured difference described under Goals: group by
+  region, one `addr: before -> after` line per run, cap the list with a dropped
+  count, and **name the regions that did not change**. "Nothing else moved" is
+  the finding, and a tool that lists only differences cannot state it.
+
+**On the replay log.** The engine's model is a log of input events plus a
+rebuild (`engine.rs:1151`). A snapshot is opaque to that log by construction, so
+a restore cannot be represented in it, and the right move is to mark the
+timeline unreplayable rather than to pretend otherwise. There is a tempting
+refinement: log the snapshot *bytes* as an event, so a replay could reproduce
+it. Do not. Histories become megabytes and build-specific. Recorded here so that
+nobody re-derives it as a good idea.
+
+**On a `call` tool.** Left off the MCP surface initially. Planting a call needs
+an entry PC, a stack, an argument convention and a sentinel: four things an
+agent gets wrong in ways that present as a bug in the port under test. The
+script layer owns it, where the caller is a reviewed file. Promote it once the
+shape has settled, not before.
+
+### Layer 3: phosphor-mcp
+
+Declarations only. One `#[tool]` in `server.rs`, an args struct and a `dispatch`
+arm in `tools.rs`, per method.
+
+**Decided: these are `local_only`** (`tools/mcp/src/server.rs:258`). `remote.rs`
+forwards calls to an attached frontend, and a snapshot store lives on whichever
+side holds the engine, so forwarding them would put the store and the machine on
+opposite sides of the attach boundary. The frontend has its own checkpoint
+mechanism for its own purpose ([`rewind.md`](rewind.md)); this is not it.
+
+## Cost
+
+A snapshot is the machine's writable state: tens of kilobytes, one allocation,
+a parse to restore. `rewind.md` measures a Williams save at about 50 KB; a
+System 1 board with its playfield, motion-object, alpha and palette RAMs will be
+larger but of the same order. Call it tens of microseconds.
+
+Against that, `run_until` steps by cycle, which its own doc comment measures at
+about 16.6 ms per frame on Marble Madness in a release build, against 4.1 ms
+through `run_frames`. The snapshot is noise. The cost is running the routine
+twice, which is a factor of two and not a function of how far into the run the
+call site is.
+
+That ratio is the entire argument against the replay-based alternative. With
+`mark` plus `reload {replay}`, a rewind costs a replay from boot, so rewinding
+at every call site is quadratic over a run. A real snapshot makes it linear.
+
+## Phasing
+
+Each stage is independently testable. Stages 1 through 5 are the oracle; stage 6
+is deferred (the consumer drives rhai) and stage 7 is optional.
+
+1. **`Snapshot`, `snapshot`, `restore`**, plus the harness frame-count change.
+   Provable in CI on a bare build with no ROMs: `tools/script/tests/set_reg.rs`
+   is the precedent.
+2. **Chunk-level comparison, the A7 mask, and the field classification.** See
+   the stopgap below: this proves the comparison boundary before core is
+   touched. The classification is what makes the ROM half of the
+   sound-request family free, by putting `soundlatch` in must-match and
+   `command_pending` in the third category.
+3. **`writable_regions`** in core, with derive support.
+4. **`read_regions`, `diff_regions`** and the rhai bindings, including the
+   declared-correspondence category. Verified correspondences are what let the
+   sound-requesting rows pass rather than fail loudly, so this is where the
+   green-suite pressure gets removed.
+5. **`CallSpec`, `call`**, including the register tiering from
+   [The ROM's ABI](#the-roms-abi). The report classification for D1, A0 and A1
+   belongs here and not later: the de-transliteration pass is already in flight.
+6. *Deferred:* the four engine methods, `Logged::SetReg`, the history version
+   bump, and the MCP declarations.
+7. *Deferred to a named trigger:* the latch write watch. No core change, and not
+   needed for ROM-side coverage. Build it when a substituted window first
+   contains two deliveries (`$15884`, `$158CC`, `sis_foestep`, or the respawn
+   path), or when a consecutive-identical-id delivery is suspected. See
+   [What a watch would still buy](#what-a-watch-would-still-buy).
+
+**The stopgap in stage 2.** The board is `#[save_tlv]`, and
+`AddressSpace32::save_state` writes each region as its own TLV keyed by region
+id (`core/src/core/address_space32.rs:1034`). So the RAM chunk of two snapshots
+can be compared directly for pass or fail, and its inner TLVs walked for
+per-region attribution, with no core change at all. Region bases are needed only
+to report an *address* in a failure, which is reporting rather than deciding.
+`load_state_traced` with a `ChunkTrace` (`core/src/core/machine.rs:748`,
+`core/src/core/save_state.rs:717`) gives every chunk's offset, length and
+`Struct.field` name path if the chunk layout needs discovering rather than
+hard-coding.
+
+## Settled
+
+Recorded here because the reasoning shaped the design above, and because a
+reader who skips to Open questions should not re-raise them.
+
+* **Target CPU: 68010.** It is a variant of the same `M68000` type
+  (`core/src/cpu/m68000/mod.rs:55`), so `debug_set_register` covers it and
+  stage 1 is unblocked.
+* **The 68010's VBR is not modeled, and does not matter here.** There is no
+  `vbr` anywhere under `core/src/cpu/m68000/`. The consumer's evidence: the
+  cartridge program contains zero `movec` opcodes and `$4` holds `$00000466`, a
+  plausible reset vector, so vectors are at `$0` and nothing in the game moves
+  them. The BIOS ROM is unscanned and is the other candidate, but a planted call
+  with interrupts masked never consults a vector either way. A real
+  pre-existing core gap, invisible to this design, recorded so that a future
+  planted call which deliberately takes an exception knows to check first.
+* **Register comparison: conservative default, narrowed by hand.** Everything
+  but the PC, with the consumer's existing `answer: false` spelling for void
+  routines. See [The ROM's ABI](#the-roms-abi) for the tiering and for the one
+  caveat worth revisiting later.
+* **Driver: rhai.** Stage 6 is deferred.
+* **MCP snapshot tools: `local_only`**, if they are ever built.
+* **The asymmetric-effect family is no longer a blind spot on the ROM side.**
+  It was accepted as one, and then turned out not to need accepting: the
+  delivered id is a saved field. The port side's window remains open. The rule
+  retained throughout: the mailbox does not go on the ignore list.
+* **`$160F6` issues at most one request per call**, so a snapshot's final latch
+  value is lossless for it. Its two `sis_sound` sites are mutually exclusive by
+  `support_state` (`slots.c:2035`, `:2126`). Multiplicity exists in the family
+  but not in any substituted window yet; the trigger is named under
+  [What a watch would still buy](#what-a-watch-would-still-buy).
+* **Correspondences compare deltas, not values.** The value form fails on every
+  call where neither side requests anything, because `soundlatch` carries the
+  genuine run's history and the mailbox does not. See
+  [The comparison boundary](#the-comparison-boundary).
+* **Watchpoints survive a restore.** `AddressSpace32::save_state` writes a
+  version and its region TLVs and nothing else
+  (`core/src/core/address_space32.rs:1024`); the `watchpoints` field (`:318`) is
+  not on the wire, and no save or load path clears it. A load restores bytes
+  into the machine in place, so a watch armed before a restore is still armed
+  after it. This is what makes stage 7 viable: the latch observation would
+  otherwise stop silently after the first rewind.
+
+## Open questions
+
+* **How is the cycle-derived field list kept honest?** The proposal is to derive
+  it and assert on unclassified fields. Two things are unresolved: where the
+  assertion lives (a registry-driven test here would catch a board gaining a
+  counter, but the classification itself is the consumer's), and the granularity,
+  since `AtariSystem1Sound` proves the unit is a field rather than a chunk and
+  the derive currently exposes neither.
+* **What does `CallOutcome` carry?** Cycles consumed and the stop reason at
+  minimum. Whether it also carries the effect sets, or whether those stay a
+  separate `read_regions` call, is a shape question better answered against a
+  first real caller than up front.
+
+## References
+
+* Round-trip determinism this rests on: `machines/tests/save_state_tests.rs`,
+  `harness/tests/save_state_rom_test.rs`.
+* Planted-call precedent: `tools/script/tests/set_reg.rs`.
+* Cycle-derived saved state, and the field-level classification it forces:
+  `machines/src/atari_system1.rs:685-699`,
+  `machines/src/atari_system1_sound.rs:286-309`.
+* I/O write observation with device attribution:
+  `machines/src/atari_system1.rs:1779` (the watch precedes the decode),
+  `core/src/core/address_space32.rs:764`.
+* Watchpoint state is not on the save wire:
+  `core/src/core/address_space32.rs:318`, `:1024`.
+* Save format and chunk tracing: [`tlv-save-state.md`](tlv-save-state.md),
+  `core/src/core/save_state.rs`.
+* Engine, replay log and the unreplayable marker:
+  [`mcp-server.md`](mcp-server.md), [`mcp-frontend-attach.md`](mcp-frontend-attach.md),
+  `tools/debugger/src/engine.rs`.
+* The other consumer of `save_state()`, for contrast: [`rewind.md`](rewind.md).
