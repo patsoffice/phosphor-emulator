@@ -28,13 +28,14 @@ mod test_support;
 
 pub use chunks::{Chunk, ChunkDiff, ChunkMap, Classification, Comparability, DiffRun};
 pub use effects::{
-    Correspondence, CorrespondenceVerdict, Effect, EffectReport, Location, Verdict, Witness,
-    compare_runs,
+    Comparison, Correspondence, CorrespondenceVerdict, Effect, EffectReport, Location,
+    RegisterComparison, RegisterDiff, RegisterRules, RegisterTier, Verdict, Witness,
 };
 pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
     open_machine_set_lenient,
 };
 pub use session::{
-    DebugSession, RunUntilOptions, SeenException, SessionMut, Snapshot, exception_line,
+    CallOutcome, CallSpec, DebugSession, RunUntilOptions, SeenException, SessionMut, Snapshot,
+    exception_line,
 };

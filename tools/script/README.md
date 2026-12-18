@@ -306,8 +306,15 @@ if m.regs(0)["A7"] != SCRATCH_SP + 4 { throw "stack not restored"; }
   m.run_until(0, TRAP, 120, #{ feed_watchdog: true });   // about 2 s if it hangs
   ```
 - The machine is left mid-game after a planted call. Start each case from a
-  fresh `open`, or from a `load_state` snapshot taken once, rather than running
-  on from the stop.
+  fresh `open`, or from a [`snapshot`](#save-state--reset) taken once and
+  restored per case, rather than running on from the stop. `restore` rather
+  than `load_state`: it puts the session's clock back too, which matters as
+  soon as a case reports a frame number or drives scheduled input.
+- The same sequence is available to Rust callers as `CallSpec` and
+  `SessionMut::call`, which own the sentinel, the `sr`-before-`pc` ordering and
+  the watchdog option, and which report the writes the call made so a caller can
+  tell a working call from a quiet one. There is no rhai binding for it yet; in
+  a script the recipe above is still the way.
 
 ### Symbols
 
@@ -543,23 +550,50 @@ moves on.
 
 ### Save state & reset
 
-Snapshot machine state and restore it later — branch a run, or make a long
-scripted run cheap to re-enter without replaying from reset. The snapshot is a
-`Blob` the script holds in a variable.
+Two pairs, for two different jobs.
+
+**`save_state` / `load_state`** are the save *file* pair: the snapshot is a
+`Blob` a script holds in a variable, and the restore puts the machine's bytes
+back. It does not put the session's clock back, so the frame counter stays
+where it got to.
 
 | Rhai | Returns |
 |---|---|
-| `m.save_state()` | `Blob` — a snapshot (throws if the machine has no save-state support) |
-| `m.load_state(blob)` | `()` — restore a snapshot (throws on a bad/incompatible blob) |
+| `m.save_state()` | `Blob`: machine state (throws if the machine has no save-state support) |
+| `m.load_state(blob)` | `()`: restore it (throws on a bad or incompatible blob) |
 | `m.reset()` | `()`: power-on reset; zeroes the frame counter and clears the watchpoint/event/hang/exception accumulators |
+
+**`snapshot` / `restore`** are the *rewind* pair: a point on the timeline, with
+the machine's state and the session's position together. Use these to come back
+to a place and carry on, which is what measuring the same routine twice needs.
+
+| Rhai | Returns |
+|---|---|
+| `m.snapshot()` | `Snapshot`: machine state plus the frame counter, the cycles into the frame, and a bound movie's cursor |
+| `m.restore(snapshot)` | `()`: come back exactly, including the clock (throws if the snapshot came from another machine) |
+| `snap.frame()` / `snap.frame_tick()` | `int`: where it was taken |
+| `snap.machine_id()` | `string`: which machine it came from |
+| `snap.len()` | `int`: bytes of machine state, for budgeting a ring of them |
+
+Prefer `restore` whenever the script will keep running afterwards. `load_state`
+zeroes the cycles-into-frame and leaves the frame counter alone, so after it the
+session's idea of where it is no longer matches the machine: scheduled input, a
+bound movie and every frame number reported are measured against a frame the
+machine is not on. That difference does not show up until something depends on
+the clock, which is why the rewind pair exists separately.
 
 ```rhai
 m.run_frames(3100);
-let checkpoint = m.save_state();
+let checkpoint = m.snapshot();
 m.input("coin1", true); m.run_frames(8); m.input("coin1", false);
 m.run_frames(600);
-m.load_state(checkpoint);        // back to the attract screen, no replay
+m.restore(checkpoint);           // back to the attract screen, clock and all
+print(`back at frame ${checkpoint.frame()}`);
 ```
+
+A `Snapshot` is opaque: a script holds it and hands it back. That is what lets
+it carry the clock and refuse a restore onto a different machine, neither of
+which a bare `Blob` can do.
 
 ### DIP switches
 

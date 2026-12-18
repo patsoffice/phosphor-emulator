@@ -286,13 +286,20 @@ than the pass: a difference in D1, A0 or A1 is reported as permitted by the ABI,
 a difference in D2-D7 or A2-A6 is a failure. That preserves the transliteration
 signal without it ever becoming a reason to widen a mask.
 
-**This is a stage 5 requirement, not a later refinement.** The consumer's struct
-conversion pass is deliberately de-transliterating (`sis_support` now takes a
-`struct sis_player_rec *` and reaches fields by name rather than mirroring the
-ROM's addressing, with more routines queued behind it), so the first idiomatic
-routine is already in flight. Retrofitting the classification after a suite has
-started reporting ABI-permitted scratch differences as failures means
-retrofitting it under pressure, which is how the mask gets widened instead.
+**Shipped in stage 5, deliberately before it is needed.** Of the consumer's
+shims that take a slot, 1 of 22 passes a typed record pointer (`sis_support`);
+the other 21 still pass a raw address and reach fields the way the ROM addresses
+them. So the ports are overwhelmingly transliterations today and a suite
+comparing D1, A0 and A1 will almost certainly pass.
+
+That is the argument for shipping it now rather than against. If the
+classification arrives later, the first genuine difference lands in a suite that
+has been green on those three registers for its whole life, and the only
+available reading is "the mask needs widening": the exact failure this document
+warns about, arriving at the moment it is hardest to resist. Shipping it with
+stage 5 means the first difference arrives already labeled as permitted and
+nobody has to make that judgment under pressure. The struct conversion pass is
+live rather than hypothetical, so the moment is weeks away rather than someday.
 
 ## Asymmetric effects
 
@@ -443,6 +450,28 @@ and a suite wants call sites in play rather than only in attract.
 Neither of these is an argument against the comparison. They are an argument
 against reading its silence as proof, and the fix is wording plus a watch rather
 than a different mechanism.
+
+### A row needs a budget and a quota, not a call count
+
+The practical consequence, and the one that decides how a row is written.
+Project Sisyphus's null test could not trust a warmup and then take the next N
+calls: at frame 555 `$160F6` fires every frame and writes nothing, so a row
+specified as "skip 60 calls, then compare 24" is green against a window in which
+neither side did anything.
+
+So a row says **how long it may look and how many witnessing calls it needs**,
+not which calls to take:
+
+```text
+budget: 4000 frames          # how long the search may run
+quota:  12 witnessing calls  # how many calls must actually have written
+```
+
+[`CallOutcome::witnessed`](../../tools/script/src/session.rs) is what makes that
+loop possible: the call reports the writes it made, so a row can skip a call
+that did nothing and keep looking. A row that exhausts its budget without
+filling its quota has failed to find evidence, which is a different and more
+useful result than passing on 24 empty calls.
 
 ## Design
 

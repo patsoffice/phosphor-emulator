@@ -165,6 +165,147 @@ impl CorrespondenceVerdict {
     }
 }
 
+/// How much a register's value is allowed to differ between two runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterTier {
+    /// The ABI restores it, so a difference is a real bug.
+    MustMatch,
+    /// Permitted to differ: caller-saved scratch the convention does not
+    /// preserve. Reported, labeled, and never a failure.
+    AbiPermitted,
+    /// Not compared at all. The PC, which differs by construction because one
+    /// side returns to a planted sentinel.
+    NotCompared,
+}
+
+/// Which registers a routine's calling convention requires to come back
+/// unchanged.
+///
+/// For the consumer's compiled-C ROM the convention is explicit in the
+/// prologue, which makes this a contract rather than a guess:
+///
+/// ```text
+/// link.w  A6,-N              ; frame pointer in A6
+/// movem.l D2-D7/A2-A6,-(A7)  ; callee-saved set preserved at entry
+///                            ; arguments on the stack: 8(A6), C(A6), ...
+///                            ; return value in D0
+/// ```
+#[derive(Clone, Debug)]
+pub struct RegisterRules {
+    tiers: Vec<(String, RegisterTier)>,
+    default: RegisterTier,
+}
+
+impl RegisterRules {
+    /// The 68000 compiled-C convention above.
+    ///
+    /// `returns_value` is the consumer's `answer:` field: a routine that
+    /// returns something must match in `D0`, and a void one leaves it scratch.
+    /// That is the whole of the per-routine declaration, and it narrows the
+    /// conservative default by hand rather than widening a mask.
+    pub fn m68k_compiled_c(returns_value: bool) -> Self {
+        let mut tiers: Vec<(String, RegisterTier)> = Vec::new();
+        for n in 2..=7 {
+            tiers.push((format!("D{n}"), RegisterTier::MustMatch));
+        }
+        for n in 2..=7 {
+            // A2-A6 are callee-saved; A7 is restored by `unlk` plus the `rts`
+            // pop, so it must come back too.
+            tiers.push((format!("A{n}"), RegisterTier::MustMatch));
+        }
+        tiers.push((
+            "D0".to_string(),
+            match returns_value {
+                true => RegisterTier::MustMatch,
+                false => RegisterTier::AbiPermitted,
+            },
+        ));
+        // Caller-saved scratch: the same convention that makes D2-D7
+        // comparable explicitly permits these to differ.
+        for n in ["D1", "A0", "A1"] {
+            tiers.push((n.to_string(), RegisterTier::AbiPermitted));
+        }
+        // The CCR half of SR is scratch under the convention. Its system byte
+        // arguably deserves must-match, which is an open question rather than
+        // something to assert by splitting the register here.
+        tiers.push(("SR".to_string(), RegisterTier::AbiPermitted));
+        tiers.push(("PC".to_string(), RegisterTier::NotCompared));
+        Self {
+            tiers,
+            // A register nobody classified is compared. The conservative
+            // direction: a new register shows up as a difference to look at
+            // rather than as silence.
+            default: RegisterTier::MustMatch,
+        }
+    }
+
+    /// Classify one register by the name `regs()` reports it under.
+    pub fn tier(&self, name: &str) -> RegisterTier {
+        self.tiers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map_or(self.default, |(_, t)| *t)
+    }
+
+    /// Override one register's tier.
+    pub fn with(mut self, name: &str, tier: RegisterTier) -> Self {
+        self.tiers.insert(0, (name.to_string(), tier));
+        self
+    }
+}
+
+/// One register that differs between two runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterDiff {
+    pub name: String,
+    pub reference: u64,
+    pub candidate: u64,
+    pub tier: RegisterTier,
+}
+
+impl fmt::Display for RegisterDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {:X} -> {:X}",
+            self.name, self.reference, self.candidate
+        )
+    }
+}
+
+/// The registers to compare and the convention to judge them by.
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterComparison<'a> {
+    pub rules: &'a RegisterRules,
+    pub reference: &'a [(String, u64)],
+    pub candidate: &'a [(String, u64)],
+}
+
+/// Every register that differs, with its tier. `NotCompared` registers are
+/// left out entirely.
+pub fn compare_registers(c: &RegisterComparison<'_>) -> Vec<RegisterDiff> {
+    c.reference
+        .iter()
+        .filter_map(|(name, reference)| {
+            let candidate = c
+                .candidate
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| *v)?;
+            if candidate == *reference {
+                return None;
+            }
+            let tier = c.rules.tier(name);
+            (tier != RegisterTier::NotCompared).then(|| RegisterDiff {
+                name: name.clone(),
+                reference: *reference,
+                candidate,
+                tier,
+            })
+        })
+        .collect()
+}
+
 /// Whether anything observed the window, which decides what agreement means.
 ///
 /// See the module docs: byte equality cannot distinguish "neither side wrote"
@@ -212,6 +353,16 @@ pub struct EffectReport {
     pub compared_elsewhere: usize,
     /// Correspondence outcomes, in declaration order.
     pub correspondences: Vec<(String, CorrespondenceVerdict)>,
+    /// Registers the convention requires to match and which did not. Failures.
+    pub register_failures: Vec<RegisterDiff>,
+    /// Registers the convention permits to differ and which did.
+    ///
+    /// Reported rather than hidden, and never a failure. This is the whole of
+    /// "classify the report, not the pass": a port written idiomatically
+    /// rather than transliterated will differ here, and the only way that does
+    /// not become pressure to widen a mask is for the difference to arrive
+    /// already labeled as permitted.
+    pub register_permitted: Vec<RegisterDiff>,
     /// What observed the window.
     pub witness: Witness,
 }
@@ -223,7 +374,7 @@ impl EffectReport {
             return Verdict::Unclassified;
         }
         let failed = self.correspondences.iter().any(|(_, v)| v.is_failure());
-        if !self.effects.is_empty() || failed {
+        if !self.effects.is_empty() || failed || !self.register_failures.is_empty() {
             return Verdict::Differs;
         }
         match self.witness {
@@ -266,6 +417,12 @@ impl fmt::Display for EffectReport {
         }
         for effect in &self.effects {
             writeln!(f, "  {effect}")?;
+        }
+        for r in &self.register_failures {
+            writeln!(f, "  register {r}  (the convention restores it)")?;
+        }
+        for r in &self.register_permitted {
+            writeln!(f, "  register {r}  (permitted by the ABI)")?;
         }
         for (what, verdict) in &self.correspondences {
             let line = match verdict {
@@ -320,24 +477,53 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-/// Build the addressed report for one comparison.
-///
-/// `before` is the shared entry state both runs started from, `reference` is
-/// where the run being trusted ended, and `candidate` where the run under test
-/// ended. Correspondences are checked across all three, because a
-/// correspondence is a statement about two *deltas* rather than two values: see
-/// [`check_correspondence`].
-#[allow(clippy::too_many_arguments)]
-pub fn compare_runs(
-    map: &ChunkMap,
-    regions: &[DebugRegion],
-    rules: &Classification,
-    correspondences: &[Correspondence],
+/// Everything needed to judge one pair of runs, so the call is not eight
+/// positional arguments of the same few types.
+pub struct Comparison<'a> {
+    pub map: &'a ChunkMap,
+    pub regions: &'a [DebugRegion],
+    pub rules: &'a Classification,
+    pub correspondences: &'a [Correspondence],
+    /// The registers at each run's return, and the convention to judge them
+    /// by. `None` skips the register half, which is what a caller comparing
+    /// memory alone wants.
+    pub registers: Option<RegisterComparison<'a>>,
+    pub witness: Witness,
+}
+
+impl Comparison<'_> {
+    /// Build the addressed report.
+    ///
+    /// `before` is the shared entry state both runs started from, `reference`
+    /// is where the run being trusted ended, and `candidate` where the run
+    /// under test ended. Correspondences are checked across all three, because
+    /// a correspondence is a statement about two *deltas* rather than two
+    /// values: see [`check_correspondence`].
+    pub fn run(
+        &self,
+        before: &Snapshot,
+        reference: &Snapshot,
+        candidate: &Snapshot,
+    ) -> Result<EffectReport, String> {
+        compare_runs(self, before, reference, candidate)
+    }
+}
+
+/// [`Comparison::run`]'s body.
+fn compare_runs(
+    c: &Comparison<'_>,
     before: &Snapshot,
     reference: &Snapshot,
     candidate: &Snapshot,
-    witness: Witness,
 ) -> Result<EffectReport, String> {
+    let Comparison {
+        map,
+        regions,
+        rules,
+        correspondences,
+        registers,
+        witness,
+    } = *c;
     let diffs = map.diff(reference, candidate)?;
 
     let mut effects = Vec::new();
@@ -380,6 +566,13 @@ pub fn compare_runs(
         })
         .collect();
 
+    let (register_failures, register_permitted) = match &registers {
+        None => (Vec::new(), Vec::new()),
+        Some(rc) => compare_registers(rc)
+            .into_iter()
+            .partition(|d| d.tier == RegisterTier::MustMatch),
+    };
+
     Ok(EffectReport {
         effects,
         unchanged,
@@ -387,6 +580,8 @@ pub fn compare_runs(
         cycle_derived,
         compared_elsewhere,
         correspondences,
+        register_failures,
+        register_permitted,
         witness,
     })
 }

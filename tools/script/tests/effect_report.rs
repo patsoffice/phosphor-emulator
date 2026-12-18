@@ -11,7 +11,7 @@
 use phosphor_machines::registry;
 use phosphor_script::chunks::{Classification, Comparability};
 use phosphor_script::effects::{
-    Correspondence, CorrespondenceVerdict, Location, Verdict, Witness, compare_runs,
+    Comparison, Correspondence, CorrespondenceVerdict, Location, Verdict, Witness,
 };
 use phosphor_script::{ChunkMap, DebugSession, Snapshot};
 
@@ -108,16 +108,15 @@ fn identical_runs_agree_but_only_unwitnessed() {
         |s| poke(s, WORK_RAM + 0x10, 0x5A),
     );
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &rules(),
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::None,
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &rules(),
+        correspondences: &[],
+        registers: None,
+        witness: Witness::None,
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert!(report.effects.is_empty(), "{report}");
@@ -138,16 +137,15 @@ fn identical_runs_with_a_witness_agree_outright() {
         |s| poke(s, WORK_RAM + 0x10, 0x5A),
     );
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &rules(),
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(2),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &rules(),
+        correspondences: &[],
+        registers: None,
+        witness: Witness::Writes(2),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert_eq!(report.verdict(), Verdict::Agreed);
@@ -159,16 +157,15 @@ fn identical_runs_with_a_witness_agree_outright() {
 #[test]
 fn a_witness_of_zero_writes_does_not_upgrade_the_verdict() {
     let r = runs(|_| {}, |_| {});
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &rules(),
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(0),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &rules(),
+        correspondences: &[],
+        registers: None,
+        witness: Witness::Writes(0),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
     assert_eq!(report.verdict(), Verdict::AgreedUnwitnessed);
 }
@@ -181,16 +178,15 @@ fn an_effect_names_its_address_and_its_bytes() {
         |s| poke(s, MAILBOX, 0x3B), // the port stored a different id
     );
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &rules(),
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &rules(),
+        correspondences: &[],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert_eq!(report.verdict(), Verdict::Differs);
@@ -208,16 +204,15 @@ fn an_effect_names_its_address_and_its_bytes() {
 #[test]
 fn the_report_names_the_fields_that_held_still() {
     let r = runs(|s| poke(s, MAILBOX, 0x3A), |s| poke(s, MAILBOX, 0x3B));
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &rules(),
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &rules(),
+        correspondences: &[],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert!(
@@ -239,16 +234,15 @@ fn an_unclassified_field_outranks_a_difference() {
     let r = runs(|s| poke(s, MAILBOX, 0x3A), |s| poke(s, MAILBOX, 0x3B));
     let forgetful = Classification::new();
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &forgetful,
-        &[],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &forgetful,
+        correspondences: &[],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert_eq!(report.verdict(), Verdict::Unclassified);
@@ -360,16 +354,15 @@ fn a_correspondence_matches_when_both_sides_deliver_the_same_id() {
         |s| store_byte(s, MAILBOX, 0x3A),       // port: into the RAM mailbox
     );
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &correspondence_rules(),
-        &[sound_correspondence(&r.regions)],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &correspondence_rules(),
+        correspondences: &[sound_correspondence(&r.regions)],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert_eq!(
@@ -415,16 +408,15 @@ fn a_correspondence_compares_deltas_not_values() {
         "and the mailbox holds nothing"
     );
 
-    let report = compare_runs(
-        &map,
-        &regions,
-        &correspondence_rules(),
-        &[sound_correspondence(&regions)],
-        &before,
-        &reference,
-        &candidate,
-        Witness::Writes(0),
-    )
+    let report = Comparison {
+        map: &map,
+        regions: &regions,
+        rules: &correspondence_rules(),
+        correspondences: &[sound_correspondence(&regions)],
+        registers: None,
+        witness: Witness::Writes(0),
+    }
+    .run(&before, &reference, &candidate)
     .unwrap();
 
     assert_eq!(
@@ -444,16 +436,15 @@ fn a_correspondence_fails_when_only_one_side_delivers() {
         |_| {},                                 // the port did not
     );
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &correspondence_rules(),
-        &[sound_correspondence(&r.regions)],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &correspondence_rules(),
+        correspondences: &[sound_correspondence(&r.regions)],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     let verdict = &report.correspondences[0].1;
@@ -480,16 +471,15 @@ fn a_correspondence_on_an_unknown_field_is_unresolved() {
         candidate: Location::at_address(&r.regions, MAILBOX, 1).unwrap(),
     };
 
-    let report = compare_runs(
-        &r.map,
-        &r.regions,
-        &correspondence_rules(),
-        &[bogus],
-        &r.before,
-        &r.reference,
-        &r.candidate,
-        Witness::Writes(1),
-    )
+    let report = Comparison {
+        map: &r.map,
+        regions: &r.regions,
+        rules: &correspondence_rules(),
+        correspondences: &[bogus],
+        registers: None,
+        witness: Witness::Writes(1),
+    }
+    .run(&r.before, &r.reference, &r.candidate)
     .unwrap();
 
     assert!(report.correspondences[0].1.is_failure());

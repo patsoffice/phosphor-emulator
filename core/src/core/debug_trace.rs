@@ -42,6 +42,20 @@ pub enum DebugEventKind {
 }
 
 impl DebugEventKind {
+    /// Whether this event stored something: a write by the CPU to memory, to
+    /// an I/O address, or to a device register.
+    ///
+    /// What a caller asks when it wants to know whether a window of execution
+    /// *did* anything, which is a different question from whether the state
+    /// afterwards differs: a store of the value already present changes
+    /// nothing and is still work. DMA is excluded, being someone else's write.
+    pub fn is_cpu_write(&self) -> bool {
+        matches!(
+            self,
+            DebugEventKind::MemoryWrite | DebugEventKind::IoWrite | DebugEventKind::DeviceWrite
+        )
+    }
+
     /// Short display label (for trace panels and logs).
     pub fn label(&self) -> &'static str {
         match self {

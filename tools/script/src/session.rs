@@ -203,6 +203,101 @@ pub struct RunUntilOptions {
     pub feed_watchdog: bool,
 }
 
+/// A call to plant: where to enter, what to enter with, and where to return.
+///
+/// One type rather than a documented recipe, because the sequence has two
+/// orderings a caller gets wrong in ways that present as a bug in the routine
+/// under test. `sr` is masked before the PC moves (an interrupt taken between
+/// the two runs the game's handler from the planted frame), and the sentinel is
+/// written before `a7` points at it.
+#[derive(Clone, Debug)]
+pub struct CallSpec {
+    pub cpu: usize,
+    /// First instruction of the routine.
+    pub entry: u32,
+    /// Registers to set before entry: arguments, a frame pointer, whatever the
+    /// routine reads. Applied before the ones [`call`](SessionMut::call) owns.
+    ///
+    /// `pc`, `a7` and `sr` are refused here. The call owns them, and silently
+    /// overriding a caller's value would be worse than saying so.
+    pub regs: Vec<(String, u64)>,
+    /// `a7` on entry, pointing at the return address the way a `jsr` leaves
+    /// it. The sentinel is written here and `rts` pops it.
+    pub stack: u32,
+    /// Return address to plant. Any address the routine will not execute;
+    /// `run_until` stops on it having executed nothing there.
+    pub sentinel: u32,
+    /// Mask interrupts for the duration.
+    ///
+    /// Masking makes the call deterministic and also makes it *not* the call
+    /// the game made, since the ROM's own run took interrupts. A difference
+    /// that appears only with them live is a real finding; one that appears
+    /// only with them masked is an artifact. [`CallOutcome`] reports which was
+    /// used so a report can say.
+    pub mask_interrupts: bool,
+    /// Frame bound, so a hung call fails rather than blocking a run.
+    pub max_frames: u64,
+    /// Strobe the watchdog, for a call longer than the board's timeout.
+    pub feed_watchdog: bool,
+}
+
+impl CallSpec {
+    /// A call with no arguments, interrupts masked, a one-frame bound.
+    pub fn new(cpu: usize, entry: u32, stack: u32, sentinel: u32) -> Self {
+        Self {
+            cpu,
+            entry,
+            regs: Vec::new(),
+            stack,
+            sentinel,
+            mask_interrupts: true,
+            max_frames: 1,
+            feed_watchdog: false,
+        }
+    }
+
+    /// Add a register to set before entry.
+    pub fn with_reg(mut self, name: &str, value: u64) -> Self {
+        self.regs.push((name.to_string(), value));
+        self
+    }
+}
+
+/// What a planted call did.
+#[derive(Clone, Debug)]
+pub struct CallOutcome {
+    /// Frame boundaries crossed, 0 for a call that finished inside its frame.
+    pub frames_crossed: u64,
+    /// Whether interrupts were masked, so a report can say which run this was.
+    pub interrupts_masked: bool,
+    /// Writes the call performed, newest last, when the trace was on. Empty
+    /// when it was off, which is not the same as a call that wrote nothing:
+    /// [`witnessed`](Self::witnessed) is the question to ask.
+    pub writes: Vec<DebugEvent>,
+    /// Whether the trace was on, and so whether `writes` means anything.
+    pub traced: bool,
+    /// Trace events already pending when the call started, which it discarded
+    /// so that `writes` covers this call alone. Non-zero means the caller had
+    /// events it did not drain.
+    pub discarded: usize,
+}
+
+impl CallOutcome {
+    /// Whether anything observed this call, for
+    /// [`EffectReport`](crate::effects::EffectReport).
+    ///
+    /// This is the field that keeps a comparison honest. A routine whose
+    /// dominant behavior is idempotent stores leaves state identical while
+    /// doing real work, so "the snapshots match" is only evidence when
+    /// something saw the work happen.
+    pub fn witnessed(&self) -> crate::effects::Witness {
+        match self.traced {
+            true => crate::effects::Witness::Writes(self.writes.len()),
+            false => crate::effects::Witness::None,
+        }
+    }
+}
+
 /// `$017CB8`, or `any of $017CB8, $017D00` for several stop addresses.
 fn addr_list(addrs: &[u32]) -> String {
     let each: Vec<String> = addrs.iter().map(|a| format!("${a:06X}")).collect();
@@ -1463,6 +1558,88 @@ impl SessionMut<'_> {
         session.harness.seek_frame(snapshot.frame);
         session.frame_tick = snapshot.frame_tick;
         Ok(())
+    }
+
+    /// Plant a call and run it to its return: the composition of
+    /// [`write_bytes`](Self::write_bytes), [`set_reg`](Self::set_reg) and
+    /// [`run_until`](Self::run_until) that the oracle makes at every call site.
+    ///
+    /// The sentinel is written at `stack` as a four-byte big-endian return
+    /// address, then `sr` (masked, if asked), then the caller's registers, then
+    /// `a7`, then `pc`. The order is load-bearing: an interrupt taken between
+    /// the `sr` write and the `pc` write runs the game's handler on a frame
+    /// that is half set up.
+    ///
+    /// **It drains the trace at entry**, so `writes` covers this call and not
+    /// whatever preceded it. A caller that wanted the earlier events should
+    /// take them first; [`CallOutcome::discarded`] says how many were dropped
+    /// rather than letting them vanish quietly.
+    ///
+    /// The stop is `run_until`'s: the PC sits *at* the sentinel having
+    /// executed nothing there, so registers and memory are exactly as the
+    /// routine left them.
+    pub fn call(&mut self, spec: &CallSpec) -> Result<CallOutcome, String> {
+        for (name, _) in &spec.regs {
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "pc" | "a7" | "sr" | "sp") {
+                return Err(format!(
+                    "the call sets {lower} itself, so it cannot also be in regs: set the entry \
+                     with CallSpec::entry, the stack with CallSpec::stack, and the interrupt \
+                     mask with CallSpec::mask_interrupts"
+                ));
+            }
+        }
+
+        // The return address, where an `rts` will look for it.
+        self.write_bytes(spec.cpu, spec.stack, &spec.sentinel.to_be_bytes())
+            .map_err(|e| {
+                format!(
+                    "planting the sentinel return address at ${:06X}: {e}",
+                    spec.stack
+                )
+            })?;
+
+        if spec.mask_interrupts {
+            // Supervisor, interrupts masked to 7. Before the PC moves.
+            self.set_reg(spec.cpu, "sr", 0x2700)?;
+        }
+        for (name, value) in &spec.regs {
+            self.set_reg(spec.cpu, name, *value)?;
+        }
+        self.set_reg(spec.cpu, "a7", u64::from(spec.stack))?;
+        self.set_reg(spec.cpu, "pc", u64::from(spec.entry))?;
+
+        let traced = self.session.harness.machine_mut().trace_enabled();
+        let discarded = match traced {
+            true => self.take_events()?.len(),
+            false => 0,
+        };
+
+        let frames_crossed = self.run_until_with(
+            spec.cpu,
+            &[spec.sentinel],
+            spec.max_frames,
+            RunUntilOptions {
+                feed_watchdog: spec.feed_watchdog,
+            },
+        )?;
+
+        let writes = match traced {
+            true => self
+                .take_events()?
+                .into_iter()
+                .filter(|e| e.kind.is_cpu_write())
+                .collect(),
+            false => Vec::new(),
+        };
+
+        Ok(CallOutcome {
+            frames_crossed,
+            interrupts_masked: spec.mask_interrupts,
+            writes,
+            traced,
+            discarded,
+        })
     }
 
     /// Discover the chunk layout of `snapshot`: every saved field with the
