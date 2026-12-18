@@ -91,6 +91,28 @@
             # toolchain is absent, which is exactly how it reported green while
             # no assembler existed anywhere. CI sets nothing and still skips.
             export PHOSPHOR_ASM=1
+
+            # Prefer SDL's native Wayland backend on a Wayland session.
+            #
+            # This overrides a decision SDL makes deliberately rather than
+            # supplying something it was missing. SDL3 probes Wayland, and
+            # where the compositor does not advertise `wp_fifo_manager_v1`
+            # (niri does not) it takes X11 through XWayland instead, wanting
+            # that protocol for frame pacing. Every backend's libraries are
+            # reachable either way: nixpkgs patches libdecor, wayland and
+            # libX11 into SDL3's own RUNPATH, so this is a preference and not
+            # a fix for a missing library.
+            #
+            # Scoped to this dev shell on purpose. XWayland works here (the
+            # evdev-mouse path in the frontend handles both backends), so the
+            # frontend itself should not impose this on every Wayland
+            # compositor that lacks the protocol. An explicit
+            # SDL_VIDEO_DRIVER wins, and the frontend logs which backend SDL
+            # settled on. Inert where WAYLAND_DISPLAY is unset, macOS
+            # included.
+            if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$SDL_VIDEO_DRIVER" ]; then
+              export SDL_VIDEO_DRIVER=wayland
+            fi
           '';
         };
       });

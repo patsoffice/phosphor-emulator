@@ -298,6 +298,15 @@ pub fn run(
     state: &mut crate::state::State,
 ) -> Box<dyn FrontendMachine> {
     let sdl_video = sdl_context.video().expect("Failed to init SDL video");
+    // Which backend SDL settled on, because the choice is not obvious and the
+    // fallback is silent. On a Wayland session SDL takes X11 through XWayland
+    // unless the compositor advertises `wp_fifo_manager_v1`, which it wants for
+    // frame pacing and which niri does not provide, so a Wayland desktop can
+    // quietly run the emulator on XWayland. `SDL_VIDEO_DRIVER` overrides it.
+    log::info!(
+        "SDL video driver: {} (set SDL_VIDEO_DRIVER to override)",
+        sdl_video.current_video_driver()
+    );
     let sdl_audio = sdl_context.audio().expect("Failed to init SDL audio");
     let sdl_mouse = sdl_context.mouse();
 
