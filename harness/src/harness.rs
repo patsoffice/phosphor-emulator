@@ -487,6 +487,29 @@ impl Harness {
         self.frame
     }
 
+    /// Put the frame counter back to `frame`, for a caller that has restored
+    /// the machine to an earlier point with `load_state`.
+    ///
+    /// The machine's state and the harness's frame accounting are two halves of
+    /// one position, and a restore that moves only the first leaves scheduled
+    /// input and a bound movie measured against a frame the machine is no
+    /// longer at. This is the second half.
+    ///
+    /// Scheduled presses and motions need nothing beyond the counter: they are
+    /// pure functions of `frame` (see
+    /// [`apply_scheduled_input`](Self::apply_scheduled_input)), never consumed,
+    /// so moving the counter moves them with it. A bound movie does carry a
+    /// cursor, and it is re-pointed here.
+    ///
+    /// Moving *forward* is allowed and discards the skipped frames' movie
+    /// records, exactly as running forward through them would.
+    pub fn seek_frame(&mut self, frame: usize) {
+        self.frame = frame;
+        if let Some(player) = self.movie.as_mut() {
+            player.seek(frame as u32);
+        }
+    }
+
     /// Reset the machine to its power-on state and zero the frame counter.
     /// Scheduled presses and motions are left intact (they fire relative to
     /// frame 0 again).

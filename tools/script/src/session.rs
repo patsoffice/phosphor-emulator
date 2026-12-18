@@ -71,6 +71,69 @@ pub struct DebugSession {
     symbols: Symbols,
 }
 
+/// A point on the timeline, taken by [`DebugSession::snapshot`] and returned
+/// to by [`SessionMut::restore`].
+///
+/// Deliberately an opaque type rather than the `Vec<u8>` of
+/// [`save_state`](DebugSession::save_state), for two reasons.
+///
+/// The first is that it carries the session's position beside the machine's
+/// bytes. A restore has to move both or it moves neither usefully.
+///
+/// The second is that a bare byte array is indistinguishable from any other
+/// byte array, so nothing stops a caller restoring a save taken on a different
+/// machine and reading the result as emulation. The machine id travels with
+/// the bytes and [`restore`](SessionMut::restore) refuses a mismatch. The
+/// machine's own `load_state` checks the id too, but it reports a
+/// `SaveError`; catching it here lets the message say what a *script* did
+/// wrong.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// The machine's own save-state bytes.
+    machine: Vec<u8>,
+    /// Which machine they came from, so a restore can refuse a mismatch.
+    machine_id: String,
+    /// Frames completed when the snapshot was taken.
+    frame: usize,
+    /// Cycles into the frame then under way; 0 on a frame boundary.
+    frame_tick: u64,
+}
+
+impl Snapshot {
+    /// The machine the snapshot was taken on.
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    /// Frames completed when it was taken.
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+
+    /// Cycles into the frame then under way; 0 on a frame boundary.
+    pub fn frame_tick(&self) -> u64 {
+        self.frame_tick
+    }
+
+    /// Size of the machine state it holds, in bytes. What a caller keeping a
+    /// ring of these budgets against.
+    pub fn len(&self) -> usize {
+        self.machine.len()
+    }
+
+    /// Whether it holds no machine state.
+    ///
+    /// This is not the same question as "did the snapshot fail": a machine may
+    /// legitimately have nothing to save and still support save states, in
+    /// which case the snapshot is empty and restoring it is a correct no-op on
+    /// the machine (the position is still restored). A machine that does not
+    /// support them at all makes [`DebugSession::snapshot`] return an error
+    /// instead.
+    pub fn is_empty(&self) -> bool {
+        self.machine.is_empty()
+    }
+}
+
 /// One exception noticed since boot, with the frame it was noticed in.
 #[derive(Clone, Debug)]
 pub struct SeenException {
@@ -679,8 +742,50 @@ impl DebugSession {
 
     /// Snapshot complete machine state, or `None` if unsupported. Pair with
     /// [`load_state`](Self::load_state) to branch a run and restore.
+    ///
+    /// This is the *save file* product: bytes a caller can write to disk and
+    /// load in another session. For rewinding within a run, use
+    /// [`snapshot`](Self::snapshot), which also carries the session's position
+    /// on the timeline.
     pub fn save_state(&self) -> Option<Vec<u8>> {
         self.harness.machine().save_state()
+    }
+
+    /// Capture a point on the timeline that [`restore`](SessionMut::restore)
+    /// comes back to exactly: the machine's state *and* the session's position.
+    ///
+    /// The difference from [`save_state`](Self::save_state) is the position,
+    /// and it is not a convenience. A machine restored from bytes alone sits
+    /// wherever its state says while the harness's frame counter and the
+    /// session's `frame_tick` stay where they got to, so scheduled input, a
+    /// bound movie and every frame number a caller reports are measured against
+    /// a frame the machine is no longer at. The two halves are one position and
+    /// a snapshot carries both.
+    ///
+    /// Taking one is a full serialization of the machine's writable state (tens
+    /// of kilobytes on a System 1 board) and one allocation. Cheap next to
+    /// running the machine, which is the point: rewinding to a snapshot costs
+    /// the same whether it was taken at frame 10 or frame 10,000, where
+    /// replaying from power-on does not.
+    ///
+    /// How far into a frame the snapshot sits is recorded, but whether a
+    /// machine's own save state is correct mid-frame is that machine's
+    /// business: a board that saves its cycle-level clock (System 1 does, as
+    /// `clock`) comes back mid-frame intact, one that does not comes back at
+    /// the frame boundary its bytes describe with `frame_tick` saying
+    /// otherwise. Prefer a frame boundary where it is free.
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        let machine = self
+            .harness
+            .machine()
+            .save_state()
+            .ok_or("this machine does not support save states")?;
+        Ok(Snapshot {
+            machine,
+            machine_id: self.harness.machine().machine_id().to_string(),
+            frame: self.harness.frame_count(),
+            frame_tick: self.frame_tick,
+        })
     }
 
     /// Static DIP-switch bank metadata (names, options, choices): how a script
@@ -1295,6 +1400,43 @@ impl SessionMut<'_> {
             .load_state(data)
             .map_err(|e| e.to_string())?;
         self.session.frame_tick = 0;
+        Ok(())
+    }
+
+    /// Come back to a point [`DebugSession::snapshot`] took: the machine's
+    /// state and the session's position together.
+    ///
+    /// Unlike [`load_state`](Self::load_state) this restores the frame counter
+    /// and `frame_tick`, and re-points a bound movie's cursor, so scheduled
+    /// input and every frame number the session reports line up with the
+    /// machine again. Restoring the same snapshot twice is well defined and is
+    /// the ordinary case: measure one implementation, come back, measure
+    /// another, come back, carry on.
+    ///
+    /// What it deliberately does **not** touch is the observation
+    /// accumulators: watchpoint hits, trace events, exceptions and hang
+    /// reports all survive. They record what was seen, not where the machine
+    /// is, and a caller that restores after a measured run still needs to read
+    /// what that run produced. The consequence is that a caller comparing two
+    /// runs must drain them per window rather than trusting a restore to have
+    /// cleared them. [`reset`](Self::reset) is the method that clears them,
+    /// because a power-on genuinely invalidates them.
+    pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+        let session = &mut *self.session;
+        let open = session.harness.machine().machine_id();
+        if open != snapshot.machine_id {
+            return Err(format!(
+                "the snapshot was taken on {}, but {open} is open",
+                snapshot.machine_id
+            ));
+        }
+        session
+            .harness
+            .machine_mut()
+            .load_state(&snapshot.machine)
+            .map_err(|e| e.to_string())?;
+        session.harness.seek_frame(snapshot.frame);
+        session.frame_tick = snapshot.frame_tick;
         Ok(())
     }
 

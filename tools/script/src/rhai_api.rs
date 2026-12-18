@@ -25,7 +25,7 @@ use phosphor_core::core::watchpoint::{
     DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind,
 };
 
-use crate::session::{DebugSession, RunUntilOptions, SeenException, exception_line};
+use crate::session::{DebugSession, RunUntilOptions, SeenException, Snapshot, exception_line};
 
 /// A script-visible machine handle.
 ///
@@ -96,6 +96,9 @@ pub fn build_engine() -> Engine {
 /// (each entry maps 1:1 onto a [`DebugSession`] accessor).
 fn register_machine(engine: &mut Engine) {
     engine.register_type_with_name::<Machine>("Machine");
+    // Opaque to a script: it is passed back to `restore`, never inspected
+    // field by field. The readable parts are exposed as getters below.
+    engine.register_type_with_name::<Snapshot>("Snapshot");
 
     // Global constructor: open one — or several — machines.
     engine.register_fn(
@@ -674,6 +677,37 @@ fn register_machine(engine: &mut Engine) {
                 .and_then(|mut s| s.load_state(&data).map_err(|e| e.into()))
         },
     );
+
+    // --- Snapshot / restore ---
+    // `save_state`/`load_state` above are the save-file pair: a blob a script
+    // can write to disk. These are the rewind pair, and the snapshot is an
+    // opaque type rather than a blob so it can carry the session's position
+    // and refuse a restore onto the wrong machine.
+    engine.register_fn(
+        "snapshot",
+        |m: &mut Machine| -> Result<Snapshot, Box<EvalAltResult>> {
+            m.borrow().snapshot().map_err(|e| e.into())
+        },
+    );
+    engine.register_fn(
+        "restore",
+        |m: &mut Machine, snapshot: Snapshot| -> Result<(), Box<EvalAltResult>> {
+            m.borrow_mut()
+                .mutate()
+                .map_err(lock_err)
+                .and_then(|mut s| s.restore(&snapshot).map_err(|e| e.into()))
+        },
+    );
+    // What a script can read off a snapshot: enough to label a report or
+    // budget a ring of them, not enough to take it apart.
+    engine.register_fn("machine_id", |s: &mut Snapshot| -> String {
+        s.machine_id().to_string()
+    });
+    engine.register_fn("frame", |s: &mut Snapshot| -> i64 { s.frame() as i64 });
+    engine.register_fn("frame_tick", |s: &mut Snapshot| -> i64 {
+        s.frame_tick() as i64
+    });
+    engine.register_fn("len", |s: &mut Snapshot| -> i64 { s.len() as i64 });
     engine.register_fn(
         "reset",
         |m: &mut Machine| -> Result<(), Box<EvalAltResult>> {
@@ -1378,6 +1412,64 @@ mod tests {
         assert_eq!(h["cpu"].as_int().unwrap(), 0);
         assert_eq!(h["pc"].as_int().unwrap(), 0x1234);
         assert!(h["frames_stuck"].as_int().unwrap() >= 3);
+    }
+
+    /// The rewind pair through the bindings. A `Snapshot` is opaque: a script
+    /// holds it in a variable and hands it back, which is the whole surface.
+    #[test]
+    fn snapshot_restore_via_script() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let restored = engine
+            .eval_with_scope::<i64>(
+                &mut scope,
+                r#"
+                    m.poke(0, 0x50, 0xAA);
+                    let snap = m.snapshot();
+                    m.poke(0, 0x50, 0xBB);
+                    m.restore(snap);
+                    m.read(0, 0x50)
+                "#,
+            )
+            .unwrap();
+        assert_eq!(restored, 0xAA);
+    }
+
+    /// A script can label a report or budget a ring of snapshots without being
+    /// able to take one apart.
+    #[test]
+    fn a_snapshot_reports_where_and_how_big_via_script() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let out = engine
+            .eval_with_scope::<Map>(
+                &mut scope,
+                r#"
+                    m.run_frames(3);
+                    m.poke(0, 0x50, 0xAA);
+                    let snap = m.snapshot();
+                    #{ id: snap.machine_id(), frame: snap.frame(),
+                       tick: snap.frame_tick(), len: snap.len() }
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out["frame"].as_int().unwrap(), 3);
+        assert_eq!(out["tick"].as_int().unwrap(), 0);
+        assert!(out["len"].as_int().unwrap() > 0);
+        assert!(!out["id"].clone().into_string().unwrap().is_empty());
+    }
+
+    /// Both halves of the rewind pair are refused while the session is locked,
+    /// like every other mutating binding. `snapshot` reads, so it is not.
+    #[test]
+    fn restore_is_refused_while_locked() {
+        let (engine, mut scope, m) = engine_with_m(true);
+        let snap = m.borrow().snapshot().expect("stub supports save states");
+        m.borrow_mut().set_locked(true);
+        let err = engine
+            .run_with_scope(&mut scope, "m.restore(m.snapshot());")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked"), "got {err:?}");
+        let _ = snap;
     }
 
     #[test]

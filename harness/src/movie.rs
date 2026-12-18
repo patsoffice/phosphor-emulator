@@ -1031,6 +1031,24 @@ impl MoviePlayer {
         &self.movie.records[start..self.cursor]
     }
 
+    /// Point the cursor at the first record for `frame`, so the next
+    /// [`take_frame`](Self::take_frame) delivers that frame's records again.
+    ///
+    /// The counterpart of `take_frame`'s forward-only rule, for a caller that
+    /// has put the machine back to an earlier frame (a save-state restore).
+    /// Without it the cursor stays past the records a replayed frame needs and
+    /// they are never delivered, which reads as a movie that stopped working
+    /// rather than as a cursor left behind.
+    ///
+    /// Derived rather than stored: the cursor is a function of the frame, so
+    /// recomputing it here is what keeps a restore from carrying a cursor
+    /// inconsistent with the frame it restored. Records are in ascending frame
+    /// order by [`MovieError::FramesNotMonotonic`] at load, which is what makes
+    /// the partition point right.
+    pub fn seek(&mut self, frame: u32) {
+        self.cursor = self.movie.records.partition_point(|r| r.frame() < frame);
+    }
+
     /// Control index → `InputId` table, for turning a record into an event.
     pub fn ids(&self) -> &[InputId] {
         &self.ids
@@ -1135,6 +1153,46 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// `seek` undoes a consumed cursor, so a frame already taken is delivered
+    /// again. This is what makes a save-state restore replayable: without it
+    /// the cursor stays past the records a restored frame needs.
+    #[test]
+    fn seek_rewinds_the_cursor_so_a_frame_delivers_again() {
+        let mut p = MoviePlayer::bind(movie(), CONTROLS).expect("bind");
+
+        assert_eq!(p.take_frame(3).len(), 1, "the button record at frame 3");
+        // Forward-only: asking again without a seek delivers nothing, which is
+        // exactly the failure a restore would hit.
+        assert!(p.take_frame(3).is_empty(), "cursor is past frame 3");
+
+        p.seek(3);
+        assert_eq!(p.take_frame(3).len(), 1, "seek put it back");
+    }
+
+    /// Seeking forward discards the frames jumped over, matching `take_frame`'s
+    /// rule that a skipped frame's records are dropped rather than delivered
+    /// late.
+    #[test]
+    fn seek_forward_discards_the_frames_jumped_over() {
+        let mut p = MoviePlayer::bind(movie(), CONTROLS).expect("bind");
+
+        p.seek(7);
+        assert!(p.take_frame(0).is_empty(), "frame 0 was jumped over");
+        assert_eq!(p.take_frame(7).len(), 1, "the DIP record at frame 7");
+    }
+
+    /// A seek to a frame with no records of its own lands between them rather
+    /// than on the nearest one, so the next frame that does have records still
+    /// gets them.
+    #[test]
+    fn seek_to_a_frame_without_records_delivers_nothing_and_loses_nothing() {
+        let mut p = MoviePlayer::bind(movie(), CONTROLS).expect("bind");
+
+        p.seek(4);
+        assert!(p.take_frame(4).is_empty(), "no record at frame 4");
+        assert_eq!(p.take_frame(5).len(), 1, "the ReleaseAll at frame 5");
     }
 
     /// Re-stamp the trailing digest so a deliberately corrupted body reaches the
