@@ -357,6 +357,7 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
             clear_fallback,
             clear_all_tail,
             memory_map_fallback,
+            writable_fallback,
         ) = match &bus_field {
             Some(bus) => (
                 quote! { _ => phosphor_core::core::debug::BusDebug::peek(&self.#bus, cpu_index, addr) },
@@ -367,6 +368,7 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 quote! { _ => phosphor_core::core::debug::BusDebug::clear_watchpoint(&mut self.#bus, cpu_index, addr, kind) },
                 quote! { phosphor_core::core::debug::BusDebug::clear_all_watchpoints(&mut self.#bus); },
                 quote! { _ => phosphor_core::core::debug::BusDebug::memory_map(&self.#bus, cpu_index) },
+                quote! { _ => phosphor_core::core::debug::BusDebug::writable_regions(&self.#bus, cpu_index) },
             ),
             None => (
                 // No nested bus: fall back to the read()-based default semantics.
@@ -388,6 +390,9 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 quote! { _ => {} },
                 quote! {},
                 quote! { _ => None },
+                // A CPU without a map: this bus cannot say, which a caller
+                // reads as unknown rather than as "no writable memory".
+                quote! { _ => Vec::new() },
             ),
         };
         // take_watchpoint_hit: chain .or_else() across all maps (declaration order)
@@ -487,6 +492,14 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
             }
         });
 
+        // writable_regions: the same routing again. Width-neutral, so a 32-bit
+        // map answers it where `memory_map` cannot.
+        let writable_arms = map_entries.iter().map(|entry| {
+            let idx = entry.cpu_index;
+            let ident = &entry.field_ident;
+            quote! { #idx => self.#ident.debug_writable_regions() }
+        });
+
         quote! {
             fn peek(&self, cpu_index: usize, addr: u32) -> phosphor_core::core::DebugRead {
                 match cpu_index {
@@ -499,6 +512,13 @@ pub fn derive_bus_debug(input: TokenStream) -> TokenStream {
                 match cpu_index {
                     #(#access_arms,)*
                     #access_fallback,
+                }
+            }
+
+            fn writable_regions(&self, cpu_index: usize) -> Vec<phosphor_core::core::DebugRegion> {
+                match cpu_index {
+                    #(#writable_arms,)*
+                    #writable_fallback,
                 }
             }
 

@@ -17,7 +17,9 @@
 //! effective-address mask is CPU-variant behavior and is **not** applied
 //! here, so 68020+ class machines inherit correct semantics.
 
-use crate::core::address_space::{AccessKind, DebugRead, DebugWrite, MemoryBacking, RegionId};
+use crate::core::address_space::{
+    AccessKind, DebugRead, DebugRegion, DebugWrite, MemoryBacking, RegionId,
+};
 use crate::core::address_space16::ADDRESS_SPACE_SAVE_VERSION;
 use crate::core::bus::BusMaster;
 use crate::core::debug_trace::{DebugEvent, DebugEventKind, DebugTraceBuffer};
@@ -979,6 +981,55 @@ impl AddressSpace32 {
         ids
     }
 
+    /// Every writable region, with the address its backing store starts at:
+    /// [`saved_region_ids`](Self::saved_region_ids) placed in the address
+    /// space, so a save chunk's offset can be turned into an address.
+    ///
+    /// One entry per saved region, in id order, matching the order the save
+    /// writes them. A bank window or a mirror over bytes already accounted for
+    /// adds no entry, for the same reason it adds no chunk.
+    ///
+    /// `base` is worked back from the range's own `base_offset`, so a region
+    /// mapped part way into a fixed window still reports the address holding
+    /// its offset 0. A region targeted by more than one backing range is
+    /// banked, and reports no base: which address holds a given offset then
+    /// depends on how the windows are pointed, so there is no one answer. No
+    /// 32-bit board banks today (see this impl's `Saveable` note), so that arm
+    /// is a guard rather than a live case.
+    pub fn debug_writable_regions(&self) -> Vec<DebugRegion> {
+        self.saved_region_ids()
+            .into_iter()
+            .map(|id| {
+                let mut windows = self.map.regions().iter().filter(
+                    |r| matches!(r.target, RegionTarget::Backing { region_id, .. } if region_id == id),
+                );
+                let first = windows.next();
+                let banked = windows.next().is_some();
+                let name = first.map_or("unnamed region", |r| r.name);
+                let len = self.backing.region_data(id).len() as u64;
+                let base = match (banked, first.map(|r| (r.start, r.end, r.target))) {
+                    // One window, and it has to expose the whole backing: a
+                    // range shorter than the region leaves offsets past its end
+                    // with no address, which is the banked case by another
+                    // name.
+                    (
+                        false,
+                        Some((start, end, RegionTarget::Backing { base_offset, .. })),
+                    ) if u64::from(end) - u64::from(start) + 1 >= len => {
+                        Some(start.wrapping_sub(base_offset))
+                    }
+                    _ => None,
+                };
+                DebugRegion {
+                    id,
+                    name,
+                    base,
+                    len: len as u32,
+                }
+            })
+            .collect()
+    }
+
     fn region_name(&self, id: RegionId) -> &'static str {
         self.map
             .regions()
@@ -1354,6 +1405,43 @@ mod address_space32_tests {
                 AccessKind::ReadWrite,
             );
         space
+    }
+
+    /// ROM and I/O are not state, so neither is reported: the same predicate
+    /// that keeps them out of a save keeps them out of the region list.
+    #[test]
+    fn debug_writable_regions_reports_only_what_a_save_stores() {
+        let space = test_space();
+        let regions = space.debug_writable_regions();
+
+        assert_eq!(regions.len(), 1, "got {regions:?}");
+        assert_eq!(regions[0].name, "Work RAM");
+        assert_eq!(regions[0].base, Some(0x00FF_0000));
+        assert_eq!(regions[0].len, 0x1_0000);
+        assert!(!regions[0].is_banked());
+
+        // The two views agree by construction, which is the invariant worth
+        // pinning: a region reported here has a chunk in the save, and a chunk
+        // in the save has a region here.
+        let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
+        assert_eq!(ids, space.saved_region_ids());
+    }
+
+    /// `base` is the address holding offset 0, so a diff that reports an
+    /// offset into a region can name the address that holds it.
+    #[test]
+    fn debug_writable_regions_place_offsets_at_addresses() {
+        let space = test_space();
+        let ram = space.debug_writable_regions().remove(0);
+
+        assert_eq!(ram.address_of(0), Some(0x00FF_0000));
+        assert_eq!(ram.address_of(0x1C48), Some(0x00FF_1C48));
+        assert_eq!(ram.address_of(0xFFFF), Some(0x00FF_FFFF));
+        assert_eq!(ram.address_of(0x1_0000), None, "one past the end");
+
+        assert_eq!(ram.offset_of(0x00FF_1C48), Some(0x1C48));
+        assert_eq!(ram.offset_of(0x00FE_FFFF), None, "below the region");
+        assert_eq!(ram.offset_of(0x0100_0000), None, "above the region");
     }
 
     #[test]

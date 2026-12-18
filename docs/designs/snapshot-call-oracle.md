@@ -361,13 +361,26 @@ specific: the first substitution of `$15884`, or of `$158CC`, `sis_foestep`, or
 the respawn path that calls it. Stage 7 is unnecessary now and becomes necessary
 at that named moment, which is a better trigger than a standing uncertainty.
 
-**Consecutive identical ids, which survive even the delta form.** If the ROM
-delivers the same id the latch already holds, the delta is zero although a
-request happened, and the correspondence reads "neither changed" against a port
-side that did change. A write watch sees the write regardless of whether the
-value moved; a before-and-after comparison cannot. This is the narrower and more
-durable justification for stage 7, because unlike multiplicity it is not fixed
-by substituting a different set of routines.
+**Idempotent writes, which survive even the delta form, and which are not
+confined to the latch at all.** If the ROM delivers the same id the latch
+already holds, the delta is zero although a request happened, and the
+correspondence reads "neither changed" against a port side that did change.
+
+That was first written as a narrow point about consecutive identical sound ids.
+It is not narrow. Project Sisyphus's null test found the general case
+immediately: comparing `$160F6`'s effect region before against after reported
+**24 consecutive calls changing nothing**, while a write watch showed `$163E8`
+(`clr.b $36(A2)`) and `$163EC` (`clr.l $8(A2)`) firing on most of them. They are
+idempotent clears, storing zero into cells that already held zero. The
+routine's dominant behavior is exactly that shape.
+
+So the rule is general: **a before-and-after comparison is blind to any write
+that stores the value already present**, and such writes are common rather than
+exotic. See [What agreement does and does not mean](#what-agreement-does-and-does-not-mean)
+for what that costs the report, and treat it as the durable justification for
+the watch: unlike multiplicity it is not fixed by substituting a different set
+of routines, and unlike consecutive identical ids it is not confined to one
+device register.
 
 The flags do not rescue it. `write_command` sets both `command_pending` and
 `sound_nmi` on every delivery including a repeat
@@ -396,6 +409,40 @@ the snapshot. That makes the asymmetry **checkable rather than merely
 declarable**, which is what the fourth category below is for: the port's
 `$401C48` must hold the id the ROM's `soundlatch` holds. Same id is a pass,
 different id is a real bug, and no window alignment is needed to assert it.
+
+## What agreement does and does not mean
+
+A chunk diff answers one question: do these two snapshots hold the same bytes.
+Two measurements from Project Sisyphus show how far that is from the question
+the oracle is asked, and both need to reach the report rather than the design
+only.
+
+**"Nothing changed" and "nothing happened" are different claims.** A region
+reporting agreement with zero changed bytes is three situations at once:
+
+1. neither side wrote to it,
+2. both sides wrote, and wrote the same values,
+3. both sides wrote values that were already there.
+
+The chunk diff cannot tell them apart, and the third is not a corner case: see
+[Asymmetric effects](#asymmetric-effects) for `$160F6`'s idempotent clears
+firing on most calls while the comparison reported nothing. **So the vacuity
+reporting under stage 4 cannot be "bytes changed".** A row whose report reads
+"agreed, 0 bytes differ" has established that the two runs are consistent, not
+that either did the work. Only a write watch separates the three, which is what
+promotes stage 7 from optional to the thing that turns consistency into
+evidence.
+
+**A quiet machine makes a weak witness.** Over 300 attract frames on Marble
+Madness only 17 of 496 sampled work-RAM bytes move at all. A null test that
+passes on that is passing largely because little happened, so "the RAM chunk
+agrees" is a much weaker claim during attract than its wording suggests. Two
+things follow: a row should say how much state was in motion during its window,
+and a suite wants call sites in play rather than only in attract.
+
+Neither of these is an argument against the comparison. They are an argument
+against reading its silence as proof, and the fix is wording plus a watch rather
+than a different mechanism.
 
 ## Design
 
@@ -639,10 +686,22 @@ every call site is quadratic. Linear-but-not-free still beats quadratic, and
 that, not "the snapshot is noise", is the argument against the replay-based
 alternative.
 
-If it ever does need to be cheaper, the lever is already visible: the chunk map
-names each region, so a comparison or a snapshot can be scoped to the regions a
-routine could plausibly touch rather than carrying the megabyte. Not worth doing
-before a profile says so.
+If it ever does need to be cheaper, the lever is already visible and now
+measured. The chunk map names each region and
+[`writable_regions`](#layer-0-phosphor-core) places it, so a comparison or a
+snapshot can be scoped to the regions a routine could plausibly touch rather
+than carrying the megabyte. **On Marble Madness cartridge RAM looks dead**:
+Project Sisyphus found zero writes at 64 addresses sampled every 16 KB over
+1,200 post-boot frames, and neither the generated map nor the ported C
+references `$900000-$9FFFFF` at all. That is the region accounting for 97% of
+the snapshot, so scoping it out would take the per-call cost back down by
+roughly thirty times.
+
+Worth recording rather than acting on yet, and worth noting what the evidence is
+and is not: sampling 64 addresses at 16 KB spacing would miss a hot cell between
+samples, and a cartridge the port grows into could start using the window. The
+check to make before scoping it out is a write watch over the whole window
+across a run, not a wider sample.
 
 ## Phasing
 
@@ -667,11 +726,17 @@ is deferred (the consumer drives rhai) and stage 7 is optional.
    belongs here and not later: the de-transliteration pass is already in flight.
 6. *Deferred:* the four engine methods, `Logged::SetReg`, the history version
    bump, and the MCP declarations.
-7. *Deferred to a named trigger:* the latch write watch. No core change, and not
-   needed for ROM-side coverage. Build it when a substituted window first
-   contains two deliveries (`$15884`, `$158CC`, `sis_foestep`, or the respawn
-   path), or when a consecutive-identical-id delivery is suspected. See
-   [What a watch would still buy](#what-a-watch-would-still-buy).
+7. **The write watch, promoted.** Filed as optional and latch-specific, on the
+   reasoning that the snapshot already carried the sound id and the only gap
+   was consecutive identical deliveries. Project Sisyphus's null test showed
+   that reasoning was too narrow: a before-and-after comparison is blind to
+   *any* idempotent write, and `$160F6`'s dominant behavior is idempotent
+   clears, so 24 consecutive calls reported "nothing changed" while a watch saw
+   the writes. The watch is what separates "the two runs agree" from "the two
+   runs both did the work", so it belongs wherever a row needs the second. Still
+   no core change: `bus_write` already watches every write before its decode.
+   The multiplicity trigger (`$15884`, `$158CC`, `sis_foestep`, the respawn
+   path) stands as a separate, later reason.
 
 **The stopgap in stage 2.** The board is `#[save_tlv]`, and
 `AddressSpace32::save_state` writes each region as its own TLV keyed by region
@@ -719,6 +784,19 @@ reader who skips to Open questions should not re-raise them.
   call where neither side requests anything, because `soundlatch` carries the
   genuine run's history and the mailbox does not. See
   [The comparison boundary](#the-comparison-boundary).
+* **A region's base address is an `Option`, because of banking.** Stage 3
+  reports where each writable region's offset 0 lives, which is what turns
+  `Work RAM +0x1C48` into `$401C48`. Not every region can answer: Major Havoc's
+  "Paged RAM" is two 0x600-byte pages behind two windows, so half the backing
+  has no address until a window moves, and its declared start would both place
+  every offset wrongly and claim addresses "RAM 0800" owns. Such a region
+  reports its name and length and no base.
+  **Coverage, not uniqueness, is what distinguishes a bank from a mirror**: a
+  mirror exposes the whole region twice and has a perfectly good primary
+  address, and a first version of the detector that keyed on "two windows
+  disagree" called 39 of the registry's 199 regions unplaceable, Skyhook's own
+  sound RAM among them. Keying on "is there one window exposing all of it"
+  leaves exactly 2, both Major Havoc.
 * **Per-field granularity is already exposed, by `ChunkTrace`.** This was
   flagged as the open question most likely to stall stage 2, on the belief that
   the derive exposed no field-level unit. It does not, but it does not need to:

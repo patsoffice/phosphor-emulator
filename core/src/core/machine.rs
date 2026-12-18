@@ -4,6 +4,7 @@ use crate::device::dvg::VectorLine;
 use crate::gfx::GfxCache;
 pub use crate::gfx::Orientation;
 
+use super::address_space::DebugRegion;
 use super::address_space16::AddressSpace16;
 use super::clock_tree::ClockTree;
 use super::debug::BusDebug;
@@ -590,6 +591,18 @@ pub trait MachineDebug {
     /// Default: delegates to `BusDebug::memory_map()` via `debug_bus()`.
     fn memory_map(&self, cpu_index: usize) -> Option<&AddressSpace16> {
         self.debug_bus()?.memory_map(cpu_index)
+    }
+
+    /// Spans of a CPU's address space whose bytes a program can change, for a
+    /// caller turning a save chunk's offset into an address.
+    ///
+    /// Default: delegates to `BusDebug::writable_regions()` via `debug_bus()`,
+    /// and is empty for a machine with no debug bus.
+    fn writable_regions(&self, cpu_index: usize) -> Vec<DebugRegion> {
+        match self.debug_bus() {
+            Some(bus) => bus.writable_regions(cpu_index),
+            None => Vec::new(),
+        }
     }
 }
 

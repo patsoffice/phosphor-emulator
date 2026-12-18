@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use phosphor_core::core::address_space::DebugRead;
+use phosphor_core::core::address_space::{DebugRead, DebugRegion};
 use phosphor_core::core::debug::{DebugException, ExceptionKind};
 use phosphor_core::core::debug_hang::{HangDetector, HangReport};
 use phosphor_core::core::debug_trace::DebugEvent;
@@ -795,6 +795,22 @@ impl DebugSession {
             frame: self.harness.frame_count(),
             frame_tick: self.frame_tick,
         })
+    }
+
+    /// Spans of `cpu`'s address space whose bytes a program can change, with
+    /// the address each one's backing store starts at.
+    ///
+    /// What makes a chunk-level difference addressable. A
+    /// [`ChunkDiff`](crate::ChunkDiff) reports `Work RAM` and an offset; the
+    /// region of the same name reports the base, and the sum is the address.
+    /// The two come from one predicate (`AccessKind::is_cpu_writable`, which is
+    /// also what decides which regions a save stores), so a reported region and
+    /// a saved chunk cannot disagree about what counts as state.
+    ///
+    /// Empty for a machine whose bus cannot say, which is not the same as a
+    /// machine with no writable memory.
+    pub fn writable_regions(&self, cpu: usize) -> Vec<DebugRegion> {
+        self.harness.machine().writable_regions(cpu)
     }
 
     /// Static DIP-switch bank metadata (names, options, choices): how a script

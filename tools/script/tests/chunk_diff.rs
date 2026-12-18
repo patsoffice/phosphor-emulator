@@ -154,6 +154,70 @@ fn a_poke_is_attributed_to_its_region_and_offset() {
     assert_eq!(diffs[0].runs, vec![DiffRun { at: 0x40, len: 1 }]);
 }
 
+/// **The payoff of the regions.** A chunk diff reports a region name and an
+/// offset; the region of that name reports a base; the sum is the address. This
+/// is the join the whole design is building toward, so it is pinned end to end
+/// on a byte whose address is known independently.
+#[test]
+fn a_diff_offset_joins_to_an_address_through_the_regions() {
+    let mut s = bare_session();
+    s.mutate().unwrap().run_frames(1).unwrap();
+    let before = s.snapshot().unwrap();
+    let map = s.mutate().unwrap().chunk_map(&before).unwrap();
+
+    // The address the consumer's own sound mailbox lives at, chosen because it
+    // is the one this design has argued about most.
+    const MAILBOX: u32 = 0x40_1C48;
+    s.mutate().unwrap().poke(0, MAILBOX, 0x3A).unwrap();
+    let after = s.snapshot().unwrap();
+
+    let diffs = map.diff(&before, &after).unwrap();
+    assert_eq!(names(&diffs), vec!["Work RAM"]);
+    let run = diffs[0].runs[0];
+
+    let regions = s.writable_regions(0);
+    let work_ram = regions
+        .iter()
+        .find(|r| r.name == "Work RAM")
+        .expect("the board reports its work RAM");
+    assert!(
+        !work_ram.is_banked(),
+        "System 1 work RAM is a fixed window, so offsets have addresses"
+    );
+
+    assert_eq!(
+        work_ram.address_of(run.at as u32),
+        Some(MAILBOX),
+        "the diff's offset should name the address that was poked"
+    );
+    // And back again, which is how a caller turns a declared address into
+    // something it can look for in a diff.
+    assert_eq!(work_ram.offset_of(MAILBOX), Some(run.at as u32));
+}
+
+/// Every region a chunk diff can name has a chunk of the same name and length,
+/// so the join above cannot silently mismatch on this board.
+#[test]
+fn every_reported_region_has_a_chunk_of_the_same_name_and_length() {
+    let mut s = bare_session();
+    s.mutate().unwrap().run_frames(1).unwrap();
+    let snap = s.snapshot().unwrap();
+    let map = s.mutate().unwrap().chunk_map(&snap).unwrap();
+
+    for cpu in 0..2 {
+        for r in s.writable_regions(cpu) {
+            let chunk = map
+                .find(r.name)
+                .unwrap_or_else(|| panic!("cpu{cpu} region {:?} has no chunk", r.name));
+            assert_eq!(
+                chunk.len, r.len,
+                "cpu{cpu} region {:?}: chunk is {} bytes, region is {}",
+                r.name, chunk.len, r.len
+            );
+        }
+    }
+}
+
 /// The own-bytes rule: a difference inside a child is not also reported
 /// against the parent that frames it. Without this every work-RAM write would
 /// also blame `AtariSystem1Board.map`, and a report naming both a region and

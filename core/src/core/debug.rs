@@ -5,7 +5,7 @@
 //! - `DebugCpu` — CPU-specific capabilities (extends Debuggable)
 //! - `BusDebug` — bus-level discovery of all devices and CPUs
 
-use crate::core::address_space::{AccessKind, DebugRead};
+use crate::core::address_space::{AccessKind, DebugRead, DebugRegion};
 use crate::core::address_space16::AddressSpace16;
 use crate::core::watchpoint::{WatchpointCondition, WatchpointHit, WatchpointKind};
 use crate::cpu::disasm::DisassembledInstruction;
@@ -331,6 +331,26 @@ pub trait BusDebug {
     /// Get the memory map for a CPU's address space (for region introspection).
     fn memory_map(&self, _cpu_index: usize) -> Option<&AddressSpace16> {
         None
+    }
+
+    /// Contiguous spans of `cpu_index`'s address space whose bytes a program
+    /// can change: exactly what a save state stores, and what a debugger needs
+    /// in order to turn a save chunk's offset into an address.
+    ///
+    /// Deliberately not folded into [`memory_map`](Self::memory_map), whose
+    /// return type is `&AddressSpace16` and which therefore reports nothing at
+    /// all for a 68000-class board. This is width-neutral, so a 32-bit space
+    /// answers it too.
+    ///
+    /// Entries come in region-id order, the order a save writes its regions,
+    /// and a mirror or bank window over bytes already counted adds none: the
+    /// same `is_cpu_writable` rule that decides which regions are saved decides
+    /// which are reported, so the two cannot disagree.
+    ///
+    /// Defaults to empty, which a caller reads as "this bus cannot say" rather
+    /// than as "there is no writable memory".
+    fn writable_regions(&self, _cpu_index: usize) -> Vec<DebugRegion> {
+        Vec::new()
     }
 }
 

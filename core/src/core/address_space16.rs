@@ -19,7 +19,9 @@
 //! sibling (`AddressSpace32`) are described in
 //! `docs/designs/address-space-refactor.md`.
 
-use crate::core::address_space::{AccessKind, DebugRead, MemoryBacking, RegionId, UNMAPPED};
+use crate::core::address_space::{
+    AccessKind, DebugRead, DebugRegion, MemoryBacking, RegionId, UNMAPPED,
+};
 use crate::core::bus::BusMaster;
 use crate::core::debug_trace::{DebugEvent, DebugEventKind, DebugTraceBuffer};
 use crate::core::save_state::{SaveError, Saveable, StateReader, StateWriter};
@@ -1070,6 +1072,97 @@ impl AddressSpace16 {
         ids
     }
 
+    /// Every writable region, with the address its backing store starts at:
+    /// [`saved_region_ids`](Self::saved_region_ids) placed in the address
+    /// space, so a save chunk's offset can be turned into an address.
+    ///
+    /// One entry per saved region, in id order, matching the order the save
+    /// writes them. A mirror of a region already counted adds no entry, for
+    /// the same reason it adds no chunk.
+    ///
+    /// `base` is worked back from the live page table rather than from the
+    /// region's declared start, and is `None` for a banked region.
+    ///
+    /// The page table is the authority here because a 16-bit space is where
+    /// banking actually happens. A region is placed only if every page mapping
+    /// it agrees on one origin (`addr - region_offset(addr)`) *and* those pages
+    /// cover the backing store end to end. Major Havoc's "Paged RAM" fails
+    /// both: two windows onto two pages give two origins, and only one page is
+    /// reachable at a time, so half the backing has no address. Reporting its
+    /// declared start as a base would place every offset wrongly, and would
+    /// also claim addresses that "RAM 0800" owns.
+    pub fn debug_writable_regions(&self) -> Vec<DebugRegion> {
+        self.saved_region_ids()
+            .into_iter()
+            .map(|id| {
+                let len = self.backing.region_data(id).len() as u32;
+                DebugRegion {
+                    id,
+                    name: self.region_name(id),
+                    base: self.region_origin(id, len),
+                    len,
+                }
+            })
+            .collect()
+    }
+
+    /// The lowest address holding offset 0 of region `id` through a window
+    /// that exposes the *whole* region, or `None` when no window does.
+    ///
+    /// Coverage rather than uniqueness is the test, because two windows onto
+    /// one region mean two different things:
+    ///
+    /// - A **mirror** exposes the whole region twice, at two addresses. Every
+    ///   offset has an address through either one, so the region is placed and
+    ///   the lower window is the one reported. Galaxian's work RAM and
+    ///   Skyhook's sound RAM are this, and an earlier version of this function
+    ///   called them banked and refused to place them, which threw away a
+    ///   perfectly good answer for a fifth of the registry.
+    /// - A **bank** exposes part of the region, the rest reachable only after
+    ///   the window moves. Major Havoc's "Paged RAM" is two 0x600-byte pages
+    ///   behind two windows both pointed at page 0: half the backing has no
+    ///   address at all, so no base can be right.
+    ///
+    /// Walks pages rather than addresses: a page is 256 bytes and the offsets
+    /// within one are contiguous by construction, so one probe per page
+    /// settles which part of the region each window exposes.
+    fn region_origin(&self, id: RegionId, len: u32) -> Option<u32> {
+        // More backing than the space can show at once is banked by
+        // arithmetic, whatever the page table says.
+        if len == 0 || len > 0x1_0000 {
+            return None;
+        }
+        let pages_needed = len.div_ceil(256) as usize;
+
+        // Each distinct origin is one window; record which of the region's own
+        // pages that window exposes.
+        let mut windows: Vec<(u32, Vec<bool>)> = Vec::new();
+        for page in 0..=0xFFu32 {
+            let addr = (page << 8) as u16;
+            if self.map.page(addr).region_id != id {
+                continue;
+            }
+            let offset = self.region_offset(addr) as u32;
+            let origin = u32::from(addr).wrapping_sub(offset);
+            let slot = match windows.iter().position(|(o, _)| *o == origin) {
+                Some(i) => &mut windows[i],
+                None => {
+                    windows.push((origin, vec![false; pages_needed]));
+                    windows.last_mut()?
+                }
+            };
+            if let Some(seen) = slot.1.get_mut((offset / 256) as usize) {
+                *seen = true;
+            }
+        }
+
+        windows.sort_by_key(|(origin, _)| *origin);
+        windows
+            .into_iter()
+            .find(|(_, seen)| seen.iter().all(|s| *s))
+            .map(|(origin, _)| origin)
+    }
+
     fn region_name(&self, id: RegionId) -> &'static str {
         self.map
             .regions()
@@ -1344,6 +1437,78 @@ mod tests {
     const RAM: RegionId = 1;
     const ROM: RegionId = 2;
     const IO: RegionId = 3;
+
+    /// ROM and I/O are not state, so neither is reported: the same predicate
+    /// that keeps them out of a save keeps them out of the region list, and the
+    /// two views agree by construction.
+    #[test]
+    fn debug_writable_regions_reports_only_what_a_save_stores() {
+        let mut map = AddressSpace16::new();
+        map.region(RAM, "Work RAM", 0x0000, 0x1000, AccessKind::ReadWrite)
+            .region(ROM, "Program ROM", 0x1000, 0x1000, AccessKind::ReadOnly)
+            .region(IO, "I/O", 0x2000, 0x0100, AccessKind::Io);
+
+        let regions = map.debug_writable_regions();
+        assert_eq!(regions.len(), 1, "got {regions:?}");
+        assert_eq!(regions[0].name, "Work RAM");
+        assert_eq!(regions[0].base, Some(0x0000));
+        assert_eq!(regions[0].len, 0x1000);
+        assert_eq!(regions[0].address_of(0x42), Some(0x42));
+
+        let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
+        assert_eq!(ids, map.saved_region_ids());
+    }
+
+    /// A region behind two bank windows reports no base.
+    ///
+    /// Major Havoc's shape, reduced: two 0x600-byte pages in one region, with
+    /// two windows pointed at page 0. Its declared start would place every
+    /// offset wrongly and would claim addresses a later region owns, so the
+    /// honest answer is that it has no single placement. The state is still
+    /// reported, because it is still state.
+    #[test]
+    fn debug_writable_regions_declines_to_place_a_banked_region() {
+        const PAGED: RegionId = 7;
+        let page = 0x600u32;
+        let mut map = AddressSpace16::new();
+        map.region(PAGED, "Paged RAM", 0x0200, 2 * page, AccessKind::ReadWrite);
+        // Two windows, both onto page 0, which is what `select_ram_page` does.
+        map.remap_pages(0x02, 6, PAGED, 0);
+        map.remap_pages(0x0A, 6, PAGED, 0);
+
+        let paged = map
+            .debug_writable_regions()
+            .into_iter()
+            .find(|r| r.id == PAGED)
+            .expect("a writable region is still reported");
+
+        assert_eq!(paged.len, 2 * page, "the whole backing is still described");
+        assert!(paged.is_banked(), "two windows: no single base");
+        assert_eq!(paged.base, None);
+        assert_eq!(paged.address_of(0), None, "no confident wrong address");
+        assert_eq!(paged.offset_of(0x0200), None);
+    }
+
+    /// A region that does not start at address 0 reports the address holding
+    /// its offset 0, so `base + offset` is the address for every byte of it.
+    #[test]
+    fn debug_writable_regions_place_a_region_that_starts_high() {
+        let mut map = AddressSpace16::new();
+        map.region(ROM, "Program ROM", 0x0000, 0x8000, AccessKind::ReadOnly)
+            .region(RAM, "Work RAM", 0x8000, 0x0800, AccessKind::ReadWrite);
+
+        let ram = map
+            .debug_writable_regions()
+            .into_iter()
+            .find(|r| r.id == RAM)
+            .expect("work RAM is writable");
+        assert_eq!(ram.base, Some(0x8000));
+        assert_eq!(ram.address_of(0), Some(0x8000));
+        assert_eq!(ram.address_of(0x7FF), Some(0x87FF));
+        assert_eq!(ram.address_of(0x800), None);
+        assert_eq!(ram.offset_of(0x8123), Some(0x123));
+        assert_eq!(ram.offset_of(0x7FFF), None);
+    }
 
     /// The fast path answers for backed memory and declines for everything a
     /// board must decode itself.

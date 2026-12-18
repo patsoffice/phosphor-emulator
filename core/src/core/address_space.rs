@@ -41,6 +41,69 @@ impl AccessKind {
     }
 }
 
+/// One span of an address space whose bytes a program can change: where it
+/// starts, how long it is, and what it is called.
+///
+/// This is exactly the set a save state stores, by the same
+/// [`is_cpu_writable`](AccessKind::is_cpu_writable) predicate that decides
+/// which regions are saved, so a reported region and a saved chunk cannot
+/// disagree about what counts as state.
+///
+/// What it exists for is the other direction of that equivalence. A save
+/// chunk's bytes are a region's backing store, so an offset into the chunk is
+/// an offset into the region, and `base + offset` is the address: it is what
+/// turns "Work RAM +0x1C48 changed" into "$401C48 changed".
+///
+/// Not every region can answer that, which is why [`base`](Self::base) is an
+/// `Option`. A region reached through a **bank window** has no single address
+/// holding its offset 0: Major Havoc's "Paged RAM" is two 0x600-byte pages in
+/// one region behind two windows, and which address holds a given offset
+/// depends on which page each window is pointed at. Reporting a nominal base
+/// for one of those would produce confident wrong addresses, so such a region
+/// is reported with its name and length and no placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugRegion {
+    /// Region id, matching the tag its save chunk is filed under.
+    pub id: RegionId,
+    /// Human-readable name, the same one the save chunk carries.
+    pub name: &'static str,
+    /// Address that maps to offset 0 of the backing store, or `None` when the
+    /// region is reached through a bank window and no single address does.
+    ///
+    /// Where it is `Some`, it is worked back from the mapping rather than
+    /// taken from the declaring span's start, so a region mapped part way into
+    /// a fixed window still reports the address its offset 0 lands at.
+    pub base: Option<u32>,
+    /// Length of the backing store in bytes.
+    pub len: u32,
+}
+
+impl DebugRegion {
+    /// The address holding byte `offset` of this region.
+    ///
+    /// `None` when the offset is past the end, and `None` for a banked region
+    /// at any offset, because there is no one answer.
+    pub fn address_of(&self, offset: u32) -> Option<u32> {
+        self.base
+            .filter(|_| offset < self.len)
+            .map(|base| base.wrapping_add(offset))
+    }
+
+    /// The offset within this region holding `addr`, or `None` if the address
+    /// is outside it or the region is banked.
+    pub fn offset_of(&self, addr: u32) -> Option<u32> {
+        let base = self.base?;
+        addr.checked_sub(base).filter(|o| *o < self.len)
+    }
+
+    /// Whether this region is reached through a bank window, so an offset has
+    /// no single address. Such a region still has state worth comparing; it
+    /// just cannot be named by address.
+    pub fn is_banked(&self) -> bool {
+        self.base.is_none()
+    }
+}
+
 /// Result of a side-effect-free debug read from an address space.
 ///
 /// Canonical memory-result type shared with debug-observability (see
