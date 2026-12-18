@@ -13,13 +13,17 @@
 //!   inspection accessors (memory read, CPU pc/regs, disassemble, screenshot).
 //! - [`rhai_api`] — the Rhai engine builder, the `Machine` custom type, and the
 //!   global `open()` function.
+//! - [`chunks`] holds the chunk-level comparison of two snapshots: what differs
+//!   in a machine's saved state, attributed to the field that holds it.
 
+pub mod chunks;
 pub mod rhai_api;
 pub mod session;
 
 #[cfg(test)]
 mod test_support;
 
+pub use chunks::{Chunk, ChunkDiff, ChunkMap, Classification, Comparability, DiffRun};
 pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
     open_machine_set_lenient,

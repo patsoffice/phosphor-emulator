@@ -615,20 +615,34 @@ mechanism for its own purpose ([`rewind.md`](rewind.md)); this is not it.
 
 ## Cost
 
-A snapshot is the machine's writable state: tens of kilobytes, one allocation,
-a parse to restore. `rewind.md` measures a Williams save at about 50 KB; a
-System 1 board with its playfield, motion-object, alpha and palette RAMs will be
-larger but of the same order. Call it tens of microseconds.
+**Measured 2026-12-18, not estimated.** A System 1 save is **1,083,032 bytes**
+on Skyhook, 1,083,038 on Marble Madness and 1,084,022 on Road Runner: the board
+maps a 1 MB cartridge-RAM window at `900000-9FFFFF` and the region is sized to
+it, so one region is 97% of the snapshot.
 
-Against that, `run_until` steps by cycle, which its own doc comment measures at
-about 16.6 ms per frame on Marble Madness in a release build, against 4.1 ms
-through `run_frames`. The snapshot is noise. The cost is running the routine
-twice, which is a factor of two and not a function of how far into the run the
-call site is.
+An earlier draft of this section said "tens of kilobytes", reasoning from
+`rewind.md`'s measurement of a Williams save at about 50 KB. That was wrong by
+a factor of thirty, and the correction matters because it inverts the
+comparison: at four snapshot operations per call site (one snapshot, three
+restores) the oracle moves about 4 MB per call, which at memory bandwidth is
+some hundreds of microseconds. A leaf routine of around 1,200 cycles is about
+0.04 ms of `run_until` stepping, pricing from the 16.6 ms per frame its own doc
+comment measures. **So the snapshot dominates the per-call cost, by roughly an
+order of magnitude, rather than being noise.**
 
-That ratio is the entire argument against the replay-based alternative. With
-`mark` plus `reload {replay}`, a rewind costs a replay from boot, so rewinding
-at every call site is quadratic over a run. A real snapshot makes it linear.
+The conclusion survives the correction, but by a different argument than the
+one first given. Snapshot cost is *constant per call site* and independent of
+how far into the run that site is, so the oracle is linear in call sites: some
+hundreds of microseconds each, a few seconds for an attract run's worth. With
+`mark` plus `reload {replay}` a rewind costs a replay from boot, so rewinding at
+every call site is quadratic. Linear-but-not-free still beats quadratic, and
+that, not "the snapshot is noise", is the argument against the replay-based
+alternative.
+
+If it ever does need to be cheaper, the lever is already visible: the chunk map
+names each region, so a comparison or a snapshot can be scoped to the regions a
+routine could plausibly touch rather than carrying the megabyte. Not worth doing
+before a profile says so.
 
 ## Phasing
 
@@ -705,6 +719,31 @@ reader who skips to Open questions should not re-raise them.
   call where neither side requests anything, because `soundlatch` carries the
   genuine run's history and the mailbox does not. See
   [The comparison boundary](#the-comparison-boundary).
+* **Per-field granularity is already exposed, by `ChunkTrace`.** This was
+  flagged as the open question most likely to stall stage 2, on the belief that
+  the derive exposed no field-level unit. It does not, but it does not need to:
+  a `#[save_tlv]` struct frames every `#[save(id = N)]` field as its own TLV, so
+  a traced load reports `AtariSystem1SoundBus.soundlatch` and
+  `.command_pending` as separate 1-byte chunks at known offsets, and each
+  address-space region under its own name (`Work RAM`, `Cartridge RAM`, and so
+  on). The classification is therefore a list of chunk paths and no core or
+  macro change is needed for it. Verified by dumping Skyhook's tree.
+* **The CPU chunk needs a fifth treatment, not one of the four.** Its own bytes
+  are the registers, written inline with only `variant` framed, so a byte
+  comparison can only answer for all of them at once. Calling it cycle-derived
+  would hide a real bug (`movem.l` restores D2-D7 and A2-A6, so those must
+  agree) and calling it state would fail every comparison (the PC differs by
+  construction). Hence `Comparability::ComparedElsewhere`: registers are
+  compared by name through `regs()` against the ABI tiering, and the chunk is
+  skipped here. Found by the test that asserts nothing goes unclassified.
+* **The dead-stack mask needs a floor, not just a stack pointer.** A 68000
+  stack descends, so "dead" means below `sp`, but on System 1 the stack and the
+  program's globals share one region: the stack descends from the top of work
+  RAM while globals sit at the bottom. Masking everything below `sp` masks every
+  global in the region, which is most of what the comparison exists to check. So
+  the mask takes the lowest address the stack can reach, and the caller declares
+  it, because only the program's own layout knows where its stack ends and its
+  data begins. Found by a test expectation that contradicted the implementation.
 * **Watchpoints survive a restore.** `AddressSpace32::save_state` writes a
   version and its region TLVs and nothing else
   (`core/src/core/address_space32.rs:1024`); the `watchpoints` field (`:318`) is
@@ -715,12 +754,15 @@ reader who skips to Open questions should not re-raise them.
 
 ## Open questions
 
-* **How is the cycle-derived field list kept honest?** The proposal is to derive
-  it and assert on unclassified fields. Two things are unresolved: where the
-  assertion lives (a registry-driven test here would catch a board gaining a
-  counter, but the classification itself is the consumer's), and the granularity,
-  since `AtariSystem1Sound` proves the unit is a field rather than a chunk and
-  the derive currently exposes neither.
+* **Where does the classification live?** The mechanism and the
+  unclassified-is-loud assertion are built (`tools/script/src/chunks.rs`), and
+  the granularity question that looked hardest turned out to be answered
+  already (see Settled). What is still open is ownership. Cycle-derived-ness is
+  something the *board author* knows and a consumer can only guess at, which
+  argues for the classification living beside the board in `machines/`, so that
+  a board gaining a counter updates its own list. Against that, the design's
+  own position is that the classification is the consumer's. Stage 2 ships it
+  as a test fixture, which commits to neither.
 * **What does `CallOutcome` carry?** Cycles consumed and the stop reason at
   minimum. Whether it also carries the effect sets, or whether those stay a
   separate `read_regions` call, is a shape question better answered against a

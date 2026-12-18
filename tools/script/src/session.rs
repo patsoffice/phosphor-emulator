@@ -31,6 +31,8 @@ use phosphor_harness::Harness;
 use phosphor_harness::movie::Movie;
 use phosphor_symbols::{Symbols, number};
 
+use crate::chunks::ChunkMap;
+
 /// A booted machine plus the read-first inspection state layered on top of it.
 pub struct DebugSession {
     harness: Harness,
@@ -119,6 +121,13 @@ impl Snapshot {
     /// ring of these budgets against.
     pub fn len(&self) -> usize {
         self.machine.len()
+    }
+
+    /// The machine's saved bytes, for the chunk-level comparison in
+    /// [`crate::chunks`]. Crate-private: outside the crate a snapshot is a
+    /// rewind point, and `save_state` is how a caller gets bytes of its own.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.machine
     }
 
     /// Whether it holds no machine state.
@@ -1438,6 +1447,33 @@ impl SessionMut<'_> {
         session.harness.seek_frame(snapshot.frame);
         session.frame_tick = snapshot.frame_tick;
         Ok(())
+    }
+
+    /// Discover the chunk layout of `snapshot`: every saved field with the
+    /// byte range it occupies, for [`ChunkMap::diff`].
+    ///
+    /// Build one and reuse it. The layout is a property of the machine's type
+    /// and configuration rather than of any snapshot's bytes, so it is stable
+    /// for as long as the machine is open.
+    ///
+    /// Discovering it means *loading* the snapshot, because only the machine's
+    /// own reader knows where its chunks are: there is no way to derive the
+    /// names from the bytes alone. So this takes a scratch snapshot of where
+    /// the machine is now, replays the load to collect the trace, and restores
+    /// the scratch. The machine ends where it started, including when the
+    /// trace fails, because a half-loaded machine is worse than no chunk map.
+    ///
+    /// Going through the open machine rather than a bare one built from the
+    /// registry is deliberate: a layout can differ per ROM revision, and the
+    /// open machine is by construction the right type and revision, so there
+    /// is no revision to plumb through and none to get wrong.
+    pub fn chunk_map(&mut self, snapshot: &Snapshot) -> Result<ChunkMap, String> {
+        let here = self.session.snapshot()?;
+        let map = crate::chunks::trace_of(self.session.harness.machine_mut(), snapshot.bytes());
+        let restored = self.restore(&here);
+        let map = map?;
+        restored?;
+        Ok(map)
     }
 
     /// Reset the machine to power-on and zero the frame counter, clearing the
