@@ -336,7 +336,24 @@ for why the pieces are shaped this way.
 | `classification(#{...})` | `Classification`: chunk path to one of `state`, `cycle_derived`, `compared_elsewhere`, `correspondence`. Throws on any other word, naming the four |
 | `m.writable_regions(cpu)` | `array` of `#{name, base, len, banked}`; `base` is `()` for a banked region, which has no single placement |
 | `m.plant_call(#{...})` | `CallOutcome`: plant a call and run it to its return |
+| `m.run_until_observed(cpu, addr or [addr, ...], max_frames, #{feed_watchdog})` | `WindowOutcome`: the same, for a run that was not planted |
 | `m.compare(#{...})` | `EffectReport` |
+
+Both outcome types answer `frames_crossed()`, `traced()`, `discarded()`,
+`write_count()`, `writes()` and `writes_to(addr)`; `CallOutcome` adds
+`interrupts_masked()`. They exist as a pair so neither side of a comparison has
+to bracket the trace by hand: forgetting to drain it before a window inflates
+the count, which turns an `agreed_unwitnessed` into an `agreed`. `discarded()`
+says how many stale events the window dropped rather than counting them.
+
+Two things a snapshot comparison cannot see, and `writes_to` can:
+
+- **An idempotent store.** A routine storing the value already present changes
+  nothing and still did work. `$160F6`'s dominant behavior is clears of cells
+  that already hold zero.
+- **A second delivery to one register.** Two writes to a sound latch in one
+  window leave only the second behind, so the first is unrecoverable
+  afterwards. `sis_diesound` issues `$3A` then `$3B`.
 
 **`plant_call`** takes `entry`, `stack`, `sentinel` (required), plus optional
 `cpu`, `regs`, `mask_interrupts` (default `true`), `max_frames` (default 1) and
@@ -623,10 +640,14 @@ records it against the resolved region.)
 | `m.events()` | `[Map]` — drains the collected events |
 
 Each event is a map: `cycle`, `kind` (`"mem wr"`, `"io wr"`, `"dev wr"`, …),
-`source`, `cpu` (`-1` if n/a), `pc`, `addr`, `value`, `width`, `region`,
-`device`, `detail`. Like `hits()`, events accumulate across a run (drained after
-each frame/step) and `events()` drains them. Bus-event tracing is wired for
-`AddressSpace16/32` boards; a machine without it records nothing.
+`write`, `source`, `cpu` (`-1` if n/a), `pc`, `addr`, `value`, `width`,
+`region`, `device`, `detail`. Like `hits()`, events accumulate across a run
+(drained after each frame/step) and `events()` drains them. Bus-event tracing is
+wired for `AddressSpace16/32` boards; a machine without it records nothing.
+
+Filter writes on `write` rather than on the label. It is true for a store the
+CPU made (`mem wr`, `io wr`, `dev wr`) and false for `dma wr`, which is somebody
+else's write; the obvious guess of a label ending `wr` catches both.
 
 ```rhai
 m.run_frames(400);

@@ -22,7 +22,7 @@ use crate::effects::{
     RegisterRules, Verdict, Witness,
 };
 use crate::rhai_api::Machine;
-use crate::session::{CallOutcome, CallSpec, Snapshot};
+use crate::session::{CallOutcome, CallSpec, Snapshot, WindowOutcome};
 use crate::{ChunkMap, DebugSession};
 
 /// Register the oracle types and methods.
@@ -30,6 +30,7 @@ pub(crate) fn register(engine: &mut Engine) {
     engine.register_type_with_name::<ChunkMap>("ChunkMap");
     engine.register_type_with_name::<Classification>("Classification");
     engine.register_type_with_name::<CallOutcome>("CallOutcome");
+    engine.register_type_with_name::<WindowOutcome>("WindowOutcome");
     engine.register_type_with_name::<EffectReport>("EffectReport");
 
     // --- The chunk map ---
@@ -134,19 +135,70 @@ pub(crate) fn register(engine: &mut Engine) {
         o.writes.len() as i64
     });
     engine.register_fn("writes", |o: &mut CallOutcome| -> Array {
-        o.writes
-            .iter()
-            .map(|e| {
-                let mut out = Map::new();
-                out.insert("addr".into(), opt_int(e.addr.map(i64::from)));
-                out.insert("value".into(), opt_int(e.value.map(i64::from)));
-                out.insert("width".into(), Dynamic::from(i64::from(e.width)));
-                out.insert("pc".into(), opt_int(e.pc.map(i64::from)));
-                out.insert("region".into(), opt_str(e.region.map(str::to_string)));
-                out.insert("device".into(), opt_str(e.device.map(str::to_string)));
-                Dynamic::from(out)
-            })
-            .collect()
+        write_array(&o.writes)
+    });
+    engine.register_fn("writes_to", |o: &mut CallOutcome, addr: i64| -> i64 {
+        u32::try_from(addr).map_or(0, |a| o.writes_to(a) as i64)
+    });
+
+    // --- Observed runs: the reference side of a comparison ---
+    //
+    // The same four answers as a planted call, so neither side of a comparison
+    // has to bracket the trace by hand. Forgetting the drain is what inflates a
+    // witness and turns agreed_unwitnessed into agreed.
+    engine.register_fn(
+        "run_until_observed",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: i64,
+         max_frames: i64|
+         -> Result<WindowOutcome, Box<EvalAltResult>> {
+            observed(m, cpu, &[addr], max_frames, false)
+        },
+    );
+    engine.register_fn(
+        "run_until_observed",
+        |m: &mut Machine,
+         cpu: i64,
+         addrs: Array,
+         max_frames: i64|
+         -> Result<WindowOutcome, Box<EvalAltResult>> {
+            let addrs: Vec<i64> = addrs.iter().filter_map(|a| a.as_int().ok()).collect();
+            observed(m, cpu, &addrs, max_frames, false)
+        },
+    );
+    engine.register_fn(
+        "run_until_observed",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: i64,
+         max_frames: i64,
+         options: Map|
+         -> Result<WindowOutcome, Box<EvalAltResult>> {
+            observed(
+                m,
+                cpu,
+                &[addr],
+                max_frames,
+                opt_bool_field(&options, "feed_watchdog", false),
+            )
+        },
+    );
+    engine.register_fn("frames_crossed", |o: &mut WindowOutcome| -> i64 {
+        o.frames_crossed as i64
+    });
+    engine.register_fn("traced", |o: &mut WindowOutcome| -> bool { o.traced });
+    engine.register_fn("discarded", |o: &mut WindowOutcome| -> i64 {
+        o.discarded as i64
+    });
+    engine.register_fn("write_count", |o: &mut WindowOutcome| -> i64 {
+        o.writes.len() as i64
+    });
+    engine.register_fn("writes", |o: &mut WindowOutcome| -> Array {
+        write_array(&o.writes)
+    });
+    engine.register_fn("writes_to", |o: &mut WindowOutcome, addr: i64| -> i64 {
+        u32::try_from(addr).map_or(0, |a| o.writes_to(a) as i64)
     });
 
     // --- The comparison ---
@@ -213,6 +265,46 @@ pub(crate) fn register(engine: &mut Engine) {
     engine.register_fn("to_debug", |r: &mut EffectReport| -> String {
         r.to_string()
     });
+}
+
+/// Run to `addrs` while observing, shared by the `run_until_observed` arities.
+fn observed(
+    m: &mut Machine,
+    cpu: i64,
+    addrs: &[i64],
+    max_frames: i64,
+    feed_watchdog: bool,
+) -> Result<WindowOutcome, Box<EvalAltResult>> {
+    let addrs: Vec<u32> = addrs
+        .iter()
+        .map(|a| u32::try_from(*a).map_err(|_| err(format!("address {a} is out of range"))))
+        .collect::<Result<_, _>>()?;
+    m.borrow_mut().mutate().map_err(err).and_then(|mut s| {
+        s.run_until_observed(
+            cpu.max(0) as usize,
+            &addrs,
+            max_frames.max(0) as u64,
+            crate::session::RunUntilOptions { feed_watchdog },
+        )
+        .map_err(err)
+    })
+}
+
+/// A trace event's write fields, as a script reads them.
+fn write_array(writes: &[phosphor_core::core::debug_trace::DebugEvent]) -> Array {
+    writes
+        .iter()
+        .map(|e| {
+            let mut out = Map::new();
+            out.insert("addr".into(), opt_int(e.addr.map(i64::from)));
+            out.insert("value".into(), opt_int(e.value.map(i64::from)));
+            out.insert("width".into(), Dynamic::from(i64::from(e.width)));
+            out.insert("pc".into(), opt_int(e.pc.map(i64::from)));
+            out.insert("region".into(), opt_str(e.region.map(str::to_string)));
+            out.insert("device".into(), opt_str(e.device.map(str::to_string)));
+            Dynamic::from(out)
+        })
+        .collect()
 }
 
 fn register_array(diffs: &[crate::effects::RegisterDiff]) -> Array {

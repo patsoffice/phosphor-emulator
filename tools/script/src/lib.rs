@@ -38,5 +38,5 @@ pub use rhai_api::{
 };
 pub use session::{
     CallOutcome, CallSpec, DebugSession, RunUntilOptions, SeenException, SessionMut, Snapshot,
-    exception_line,
+    WindowOutcome, exception_line,
 };

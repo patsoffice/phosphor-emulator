@@ -291,11 +291,71 @@ impl CallOutcome {
     /// doing real work, so "the snapshots match" is only evidence when
     /// something saw the work happen.
     pub fn witnessed(&self) -> crate::effects::Witness {
-        match self.traced {
-            true => crate::effects::Witness::Writes(self.writes.len()),
-            false => crate::effects::Witness::None,
-        }
+        witness_of(self.traced, self.writes.len())
     }
+
+    /// How many of the writes landed on `addr`.
+    ///
+    /// For counting deliveries to a device register, where a second one in the
+    /// same window is invisible to a before-and-after comparison: the latch
+    /// holds only the last value written to it.
+    pub fn writes_to(&self, addr: u32) -> usize {
+        writes_to(&self.writes, addr)
+    }
+}
+
+/// What an observed stretch of execution did.
+///
+/// The counterpart of [`CallOutcome`] for a run that was not planted: the
+/// reference side of a comparison, where the game's own routine is reached by
+/// running to its `rts` rather than by entering it.
+///
+/// Separate from `CallOutcome` rather than shared with it because the two
+/// genuinely differ in what they can say: a planted call chose whether to mask
+/// interrupts, and an observed run took whatever the machine was already
+/// doing. Both compute [`witnessed`](Self::witnessed) through the same path, so
+/// the two sides of a comparison cannot disagree about what counts as evidence.
+#[derive(Clone, Debug)]
+pub struct WindowOutcome {
+    /// Frame boundaries crossed.
+    pub frames_crossed: u64,
+    /// Writes performed, newest last, when the trace was on.
+    pub writes: Vec<DebugEvent>,
+    /// Whether the trace was on, and so whether `writes` means anything.
+    pub traced: bool,
+    /// Trace events already pending when the window opened, which it discarded
+    /// so that `writes` covers this window alone.
+    pub discarded: usize,
+}
+
+impl WindowOutcome {
+    /// Whether anything observed this window. See
+    /// [`CallOutcome::witnessed`], which this matches by construction.
+    pub fn witnessed(&self) -> crate::effects::Witness {
+        witness_of(self.traced, self.writes.len())
+    }
+
+    /// How many of the writes landed on `addr`.
+    pub fn writes_to(&self, addr: u32) -> usize {
+        writes_to(&self.writes, addr)
+    }
+}
+
+/// The one place either outcome turns "was anything looking, and how much did
+/// it see" into a verdict input.
+///
+/// Shared so a planted call and an observed run cannot answer it differently:
+/// a comparison between two windows judged by different rules would be worse
+/// than one with no witness at all, because it would look rigorous.
+fn witness_of(traced: bool, writes: usize) -> crate::effects::Witness {
+    match traced {
+        true => crate::effects::Witness::Writes(writes),
+        false => crate::effects::Witness::None,
+    }
+}
+
+fn writes_to(writes: &[DebugEvent], addr: u32) -> usize {
+    writes.iter().filter(|e| e.addr == Some(addr)).count()
 }
 
 /// `$017CB8`, or `any of $017CB8, $017D00` for several stop addresses.
@@ -1609,20 +1669,71 @@ impl SessionMut<'_> {
         self.set_reg(spec.cpu, "a7", u64::from(spec.stack))?;
         self.set_reg(spec.cpu, "pc", u64::from(spec.entry))?;
 
+        let (frames_crossed, writes, traced, discarded) = self.observing(|s| {
+            s.run_until_with(
+                spec.cpu,
+                &[spec.sentinel],
+                spec.max_frames,
+                RunUntilOptions {
+                    feed_watchdog: spec.feed_watchdog,
+                },
+            )
+        })?;
+
+        Ok(CallOutcome {
+            frames_crossed,
+            interrupts_masked: spec.mask_interrupts,
+            writes,
+            traced,
+            discarded,
+        })
+    }
+
+    /// [`run_until`](Self::run_until) while observing the writes it makes: the
+    /// reference side of a comparison, matching what
+    /// [`call`](Self::call) reports for the candidate side.
+    ///
+    /// Exists so neither side of a comparison has to bracket the trace by
+    /// hand. Draining before a window and filtering after it is three lines
+    /// that are easy to get subtly wrong, and the way to get it wrong is to
+    /// forget the drain: the count then includes whatever preceded the window,
+    /// which inflates the witness and turns an `agreed_unwitnessed` into an
+    /// `agreed`. That is precisely the conclusion the witness exists to
+    /// prevent, so the bracketing belongs here rather than in every caller.
+    pub fn run_until_observed(
+        &mut self,
+        cpu: usize,
+        addrs: &[u32],
+        max_frames: u64,
+        options: RunUntilOptions,
+    ) -> Result<WindowOutcome, String> {
+        let (frames_crossed, writes, traced, discarded) =
+            self.observing(|s| s.run_until_with(cpu, addrs, max_frames, options))?;
+        Ok(WindowOutcome {
+            frames_crossed,
+            writes,
+            traced,
+            discarded,
+        })
+    }
+
+    /// Run `body` with the trace bracketed around it, returning its value, the
+    /// CPU writes it made, whether the trace was on, and how many pending
+    /// events were discarded to make the count attributable.
+    ///
+    /// DMA writes are left out: they are somebody else's store, not the
+    /// routine's.
+    fn observing<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Vec<DebugEvent>, bool, usize), String> {
         let traced = self.session.harness.machine_mut().trace_enabled();
         let discarded = match traced {
             true => self.take_events()?.len(),
             false => 0,
         };
 
-        let frames_crossed = self.run_until_with(
-            spec.cpu,
-            &[spec.sentinel],
-            spec.max_frames,
-            RunUntilOptions {
-                feed_watchdog: spec.feed_watchdog,
-            },
-        )?;
+        let value = body(self)?;
 
         let writes = match traced {
             true => self
@@ -1632,14 +1743,7 @@ impl SessionMut<'_> {
                 .collect(),
             false => Vec::new(),
         };
-
-        Ok(CallOutcome {
-            frames_crossed,
-            interrupts_masked: spec.mask_interrupts,
-            writes,
-            traced,
-            discarded,
-        })
+        Ok((value, writes, traced, discarded))
     }
 
     /// Discover the chunk layout of `snapshot`: every saved field with the

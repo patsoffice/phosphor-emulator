@@ -755,17 +755,29 @@ is deferred (the consumer drives rhai) and stage 7 is optional.
    belongs here and not later: the de-transliteration pass is already in flight.
 6. *Deferred:* the four engine methods, `Logged::SetReg`, the history version
    bump, and the MCP declarations.
-7. **The write watch, promoted.** Filed as optional and latch-specific, on the
-   reasoning that the snapshot already carried the sound id and the only gap
-   was consecutive identical deliveries. Project Sisyphus's null test showed
-   that reasoning was too narrow: a before-and-after comparison is blind to
-   *any* idempotent write, and `$160F6`'s dominant behavior is idempotent
-   clears, so 24 consecutive calls reported "nothing changed" while a watch saw
-   the writes. The watch is what separates "the two runs agree" from "the two
-   runs both did the work", so it belongs wherever a row needs the second. Still
-   no core change: `bus_write` already watches every write before its decode.
-   The multiplicity trigger (`$15884`, `$158CC`, `sis_foestep`, the respawn
-   path) stands as a separate, later reason.
+7. **The write watch.** Filed as optional and latch-specific, on the reasoning
+   that the snapshot already carried the sound id and the only gap was
+   consecutive identical deliveries. Project Sisyphus's null test showed that
+   reasoning was too narrow: a before-and-after comparison is blind to *any*
+   idempotent write, and `$160F6`'s dominant behavior is idempotent clears, so
+   24 consecutive calls reported "nothing changed" while a watch saw the
+   writes. The watch is what separates "the two runs agree" from "the two runs
+   both did the work".
+
+   Built on the trace rather than on watchpoints, because `bus_write` already
+   records every write before its address decode, so no core change was needed
+   beyond a `DebugEventKind::is_cpu_write` predicate. What the stage actually
+   added was **symmetry**: `CallOutcome` for a planted call and `WindowOutcome`
+   for an observed run, both bracketing the trace themselves and both computing
+   the witness through one shared path. A caller bracketing by hand gets it
+   wrong by forgetting the drain, and the count then includes whatever preceded
+   the window, which inflates the witness and turns an `agreed_unwitnessed`
+   into an `agreed`: the one conclusion the witness exists to prevent. Each
+   outcome reports what it discarded rather than counting it.
+
+   `writes_to(addr)` covers the multiplicity case as well, so the trigger it
+   was gated on (`$15884`, `$158CC`, `sis_foestep`, the respawn path) no longer
+   gates anything: two deliveries to one latch are already counted.
 
 **The stopgap in stage 2.** The board is `#[save_tlv]`, and
 `AddressSpace32::save_state` writes each region as its own TLV keyed by region

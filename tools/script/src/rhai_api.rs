@@ -1033,6 +1033,10 @@ fn event_to_map(event: &DebugEvent) -> Dynamic {
     let mut map = Map::new();
     map.insert("cycle".into(), (event.cycle as i64).into());
     map.insert("kind".into(), event.kind.label().into());
+    // Whether the CPU stored something. A script filtering on the label would
+    // have to know the taxonomy, and the obvious guess (a label ending "wr")
+    // also catches "dma wr", which is not the routine's write.
+    map.insert("write".into(), event.kind.is_cpu_write().into());
     map.insert("source".into(), source_str(event.source).into());
     map.insert(
         "cpu".into(),

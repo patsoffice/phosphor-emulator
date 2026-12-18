@@ -373,6 +373,82 @@ fn a_report_formats_for_printing() {
     assert!(text.contains("nothing else moved"), "{text}");
 }
 
+/// The reference side of a comparison, from a script: run to a return address
+/// and get the same four answers a planted call gives.
+#[test]
+fn an_observed_run_reports_its_writes_to_a_script() {
+    let out: Map = eval(
+        r#"
+        // MOVE.B D0,(A0) ; RTS
+        m.write_bytes(0, 0x400000, [0x10, 0x80, 0x4E, 0x75]);
+        m.write_bytes(0, 0x401F00, [0x00, 0x40, 0x1A, 0x00]);  // return address
+        m.trace(true);
+        m.set_reg(0, "sr", 0x2700);
+        m.set_reg(0, "d0", 0x5A);
+        m.set_reg(0, "a0", 0x400900);
+        m.set_reg(0, "a7", 0x401F00);
+        m.set_reg(0, "pc", 0x400000);
+
+        let out = m.run_until_observed(0, 0x401A00, 2);
+        #{
+            "traced": out.traced(), "frames": out.frames_crossed(),
+            "writes": out.write_count(), "to_target": out.writes_to(0x400900),
+        }
+    "#,
+    );
+
+    assert!(out["traced"].as_bool().unwrap());
+    assert_eq!(out["frames"].as_int().unwrap(), 0);
+    assert!(out["writes"].as_int().unwrap() >= 1);
+    assert_eq!(
+        out["to_target"].as_int().unwrap(),
+        1,
+        "the store should be attributed to its address"
+    );
+}
+
+/// Two deliveries to one device register, counted from a script. A snapshot
+/// keeps only the second, so this is the case a comparison cannot see.
+#[test]
+fn a_script_can_count_two_deliveries_to_one_latch() {
+    let n: i64 = eval(
+        r#"
+        // MOVE.B D0,(A0) ; MOVE.B D1,(A0) ; RTS
+        m.write_bytes(0, 0x400000, [0x10, 0x80, 0x10, 0x81, 0x4E, 0x75]);
+        m.trace(true);
+        let out = m.plant_call(#{
+            "entry": 0x400000, "stack": 0x401F00, "sentinel": 0x401A00,
+            "regs": #{ "d0": 0x3A, "d1": 0x3B, "a0": 0xFE0001 },
+        });
+        out.writes_to(0xFE0001)
+    "#,
+    );
+    assert_eq!(n, 2, "both deliveries, where the latch holds only the last");
+}
+
+/// A script can tell a CPU write from any other event without knowing the
+/// label taxonomy. Filtering on a label ending "wr" would also catch "dma wr".
+#[test]
+fn trace_events_say_whether_they_are_a_cpu_write() {
+    let out: Map = eval(
+        r#"
+        m.trace(true);
+        m.poke(0, 0x400040, 0x11);
+        let evs = m.events();
+        let writes = evs.filter(|e| e.write);
+        #{ "any": evs.len() > 0, "writes": writes.len(),
+           "kind": if writes.len() > 0 { writes[0].kind } else { "" } }
+    "#,
+    );
+    assert!(out["any"].as_bool().unwrap(), "the poke should be traced");
+    assert!(out["writes"].as_int().unwrap() >= 1);
+    assert!(
+        out["kind"].clone().into_string().unwrap().contains("wr"),
+        "got {:?}",
+        out["kind"]
+    );
+}
+
 /// Writable regions are readable from a script, so a row can resolve an
 /// address itself when it needs to.
 #[test]
