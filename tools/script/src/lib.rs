@@ -15,8 +15,11 @@
 //!   global `open()` function.
 //! - [`chunks`] holds the chunk-level comparison of two snapshots: what differs
 //!   in a machine's saved state, attributed to the field that holds it.
+//! - [`effects`] turns that into an addressed report, joins the declared
+//!   correspondences, and qualifies what agreement is allowed to mean.
 
 pub mod chunks;
+pub mod effects;
 pub mod rhai_api;
 pub mod session;
 
@@ -24,6 +27,10 @@ pub mod session;
 mod test_support;
 
 pub use chunks::{Chunk, ChunkDiff, ChunkMap, Classification, Comparability, DiffRun};
+pub use effects::{
+    Correspondence, CorrespondenceVerdict, Effect, EffectReport, Location, Verdict, Witness,
+    compare_runs,
+};
 pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
     open_machine_set_lenient,

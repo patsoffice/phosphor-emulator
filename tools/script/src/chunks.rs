@@ -404,9 +404,18 @@ impl Classification {
 
     /// How `diff`'s chunk is classified, or `None` if nobody has said.
     pub fn of(&self, diff: &ChunkDiff) -> Option<Comparability> {
+        self.of_named(&diff.path, &diff.name)
+    }
+
+    /// How the chunk at `path` (leaf name `name`) is classified.
+    ///
+    /// The form a caller wants when it is asking about a chunk that did *not*
+    /// differ, and so has no [`ChunkDiff`] to ask with: which is how the report
+    /// lists the comparable fields that held still.
+    pub fn of_named(&self, path: &str, name: &str) -> Option<Comparability> {
         self.rules
             .iter()
-            .find(|(p, _)| *p == diff.path || *p == diff.name)
+            .find(|(p, _)| p == path || p == name)
             .map(|(_, how)| *how)
     }
 

@@ -523,14 +523,14 @@ Two reasons this is a type rather than the existing `Blob`:
 A snapshot must also capture the scheduled-input table and the movie cursor, or
 a restore across a coin pulse re-applies or skips it.
 
-**(b) Bulk region reads.**
-
-```rust
-pub fn read_regions(&self) -> Vec<(DebugRegion, Vec<u8>)>;
-```
-
-One `region_data` copy per region. Not `bus.read` per byte: eight kilobytes of
-work RAM through the debug bus is 8,192 virtual calls per side per call site.
+**(b) Bulk region reads.** *Not built, and not needed.* The plan was
+`read_regions() -> Vec<(DebugRegion, Vec<u8>)>`, one `region_data` copy per
+region, on the reasoning that reading them per byte through the debug bus would
+cost 8,192 virtual calls per side per call site. Stage 2 took a better route:
+the comparison runs over the two **snapshots**, whose bytes are already the
+regions' backing stores, so the read is free and there is nothing to copy. The
+snapshot is the region read. Recorded so nobody adds the method later looking
+for a hole that was filled from the other side.
 
 **(c) The diff.**
 
@@ -784,6 +784,15 @@ reader who skips to Open questions should not re-raise them.
   call where neither side requests anything, because `soundlatch` carries the
   genuine run's history and the mailbox does not. See
   [The comparison boundary](#the-comparison-boundary).
+* **A debug poke does not drive I/O.** It goes through `BusDebug::write`
+  rather than the board's `bus_write` decode, so it stores bytes without any
+  device side effect: a poke to the sound command window leaves `soundlatch`
+  untouched. A test staging a device state has to execute a store, and on
+  System 1 a *byte* store reaches `write_command` only at the odd address
+  (`$FE0001`), because the 8-bit latch sits on the low half of a 16-bit bus. A
+  word store of an 8-bit id also lands in the odd byte, which is how a
+  correspondence aimed at `$401C48` found nothing while the id sat at
+  `$401C49`. All three were found by stage 4's tests failing.
 * **A region's base address is an `Option`, because of banking.** Stage 3
   reports where each writable region's offset 0 lives, which is what turns
   `Work RAM +0x1C48` into `$401C48`. Not every region can answer: Major Havoc's
