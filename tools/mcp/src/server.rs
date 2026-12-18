@@ -15,8 +15,9 @@ use phosphor_debugger::remote::{Canceler, DebugClient, HOST_GONE};
 use phosphor_debugger::tools::{
     self, CpuArgs, DisassembleArgs, EventsArgs, ExceptionsArgs, HistoryArgs, InputArgs,
     LoadImageArgs, LoadMovieArgs, MarkArgs, OpenArgs, ReadMemoryArgs, ReadVarArgs, ReloadArgs,
-    ReplayArgs, RunFramesArgs, RunToFrameArgs, RunUntilArgs, SymbolsArgs, TraceArgs, TrackballArgs,
-    UnwatchArgs, VideoArgs, WatchArgs, WhereArgs, WriteMemoryArgs,
+    ReplayArgs, RunFramesArgs, RunToFrameArgs, RunUntilArgs, SetRegisterArgs, SnapshotArgs,
+    SymbolsArgs, TraceArgs, TrackballArgs, UnwatchArgs, VideoArgs, WatchArgs, WhereArgs,
+    WriteMemoryArgs,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -433,6 +434,46 @@ impl PhosphorServer {
         Parameters(a): Parameters<WriteMemoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.route("write_memory", a, None).await
+    }
+
+    #[tool(
+        description = "Name a point on the timeline that restore comes back to exactly, machine state and clock together. Unlike mark, this keeps the bytes, so coming back costs the same whether the point is at frame 10 or frame 10,000. At most 8 are held, each the machine's whole writable state; reuse a label to replace one."
+    )]
+    async fn snapshot(
+        &self,
+        Parameters(a): Parameters<SnapshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.route("snapshot", a, None).await
+    }
+
+    #[tool(
+        description = "Come back to a snapshot, machine and clock together. No replay reproduces a snapshot, so run_to_frame and reload {replay} are refused afterwards until a rebuild starts a new timeline."
+    )]
+    async fn restore(
+        &self,
+        Parameters(a): Parameters<SnapshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.route("restore", a, None).await
+    }
+
+    #[tool(
+        description = "What has changed in the machine's saved state since a snapshot, named by the field that holds it and addressed where that field is a memory region. No judgment about which fields matter: a board's clocks and its sound subtree differ in any diff spanning real execution. Nothing differing is not proof nothing ran, since a comparison cannot see a write that stored the value already there."
+    )]
+    async fn diff(
+        &self,
+        Parameters(a): Parameters<SnapshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.route("diff", a, None).await
+    }
+
+    #[tool(
+        description = "Write one CPU register by the name cpu_state reports it under, then read it back. Refused unless the CPU is between instructions. Logged for replay like write_memory, so run_to_frame repeats it."
+    )]
+    async fn set_register(
+        &self,
+        Parameters(a): Parameters<SetRegisterArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.route("set_register", a, None).await
     }
 
     #[tool(

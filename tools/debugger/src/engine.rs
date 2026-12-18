@@ -37,7 +37,7 @@ use phosphor_core::core::watchpoint::{WatchpointCondition, WatchpointHit, Watchp
 use phosphor_machines::MarbleSystem;
 use phosphor_machines::registry;
 use phosphor_machines::rom_loader::RomSet;
-use phosphor_script::DebugSession;
+use phosphor_script::{ChunkMap, DebugSession, Snapshot};
 use sha2::{Digest, Sha256};
 
 use crate::args::Num;
@@ -560,6 +560,17 @@ enum Logged {
         bank: usize,
         value: u8,
     },
+    /// A debugger register write, the setup half of a planted call.
+    ///
+    /// Logged, unlike a snapshot restore, because it is a small deterministic
+    /// event exactly like a [`Poke`](Logged::Poke): replaying it reproduces the
+    /// same machine. That is what keeps `write_memory`'s "logged for replay"
+    /// promise true for the register half of a call as well as the memory half.
+    SetReg {
+        cpu: usize,
+        name: String,
+        value: u64,
+    },
 }
 
 impl std::fmt::Display for Logged {
@@ -581,6 +592,9 @@ impl std::fmt::Display for Logged {
             Logged::ReleaseAll => write!(f, "release every control"),
             Logged::Reset => write!(f, "reset button"),
             Logged::Dip { bank, value } => write!(f, "DIP bank {bank} = ${value:02X}"),
+            Logged::SetReg { cpu, name, value } => {
+                write!(f, "set {name} = ${value:X} on cpu {cpu}")
+            }
         }
     }
 }
@@ -613,7 +627,14 @@ struct History {
     events: Vec<HistoryEvent>,
 }
 
-const HISTORY_VERSION: u32 = 1;
+/// Format version of a `history {json}` export.
+///
+/// 2 added [`Logged::SetReg`]. A version 1 history has no register writes in
+/// it, so reading one would be sound, but `replay` compares the version for
+/// equality and refusing is the safe direction: a *newer* history fed to an
+/// older server would silently drop the register half of a planted call and
+/// replay a different machine.
+const HISTORY_VERSION: u32 = 2;
 /// Most events the `history` listing shows; the JSON export has them all.
 pub const MAX_HISTORY: usize = 500;
 
@@ -864,7 +885,24 @@ pub struct Engine {
     /// Called after each frame a tool call runs, so a host with a window can
     /// show an agent's run as it goes. Not called for the host's own frames.
     frame_hook: Option<FrameHook>,
+    /// Snapshots an agent has taken, by label, oldest first.
+    ///
+    /// Bounded at [`MAX_SNAPSHOTS`] because these are the machine's whole
+    /// writable state: on a System 1 board about 1.08 MB each, and an agent
+    /// that takes one per experiment will not think to drop them.
+    snapshots: Vec<(String, Snapshot)>,
 }
+
+/// How many snapshots the engine will hold for an agent at once.
+///
+/// Small on purpose. A snapshot is the machine's entire writable state, so a
+/// generous limit is a slow memory leak an agent cannot see; a tight one makes
+/// it say which it is finished with.
+const MAX_SNAPSHOTS: usize = 8;
+
+/// Differing runs listed per field in a `diff` report, before it says how many
+/// more there were.
+const MAX_DIFF_RUNS: usize = 8;
 
 /// A host's per-frame callback, given the session after each frame.
 pub type FrameHook = Box<dyn FnMut(&DebugSession)>;
@@ -941,6 +979,7 @@ impl Engine {
             host_notes: Vec::new(),
             unreplayable: None,
             frame_hook: None,
+            snapshots: Vec::new(),
         };
         engine.track_fresh_machine();
         Ok(engine)
@@ -1238,6 +1277,7 @@ impl Engine {
                 }
                 Ok(())
             }
+            Logged::SetReg { cpu, name, value } => m.set_reg(*cpu, name, *value),
         }
     }
 
@@ -2986,6 +3026,183 @@ impl Engine {
         note_dropped(&mut s, dropped);
 
         text(s)
+    }
+
+    /// `snapshot`: name a point on the timeline that `restore` comes back to
+    /// exactly, machine state and clock together.
+    ///
+    /// Unlike `mark`, which records a place for a *replay* to reach again,
+    /// this keeps the bytes, so coming back costs the same whether the point
+    /// is at frame 10 or frame 10,000. That is what makes it usable at every
+    /// call site of a routine; `mark` plus `reload {replay}` is a replay from
+    /// power-on each time.
+    pub fn snapshot(&mut self, label: &str) -> ToolResult {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("label is empty: give the snapshot a name".to_string());
+        }
+        let snapshot = self.s().snapshot()?;
+
+        let replaced = self.snapshots.iter().any(|(l, _)| l == label);
+        if !replaced && self.snapshots.len() >= MAX_SNAPSHOTS {
+            return Err(format!(
+                "{MAX_SNAPSHOTS} snapshots are already held ({}); each is the machine's whole \
+                 writable state, so drop one by reusing its label before taking another",
+                self.labels().join(", ")
+            ));
+        }
+        self.snapshots.retain(|(l, _)| l != label);
+        let (frame, cycle) = (snapshot.frame(), snapshot.frame_tick());
+        let size = snapshot.len();
+        self.snapshots.push((label.to_string(), snapshot));
+
+        let mut s = format!(
+            "snapshot {label:?} at frame {frame} cycle {cycle} ({} KB); restore {{{label:?}}} \
+             comes back here with the clock",
+            size.div_ceil(1024)
+        );
+        if replaced {
+            s.push_str("\nreplaced the snapshot that had this label");
+        }
+        let _ = write!(
+            s,
+            "\nheld: {} of {MAX_SNAPSHOTS} ({})",
+            self.snapshots.len(),
+            self.labels().join(", ")
+        );
+        text(s)
+    }
+
+    /// `restore`: come back to a snapshot, machine and clock together.
+    ///
+    /// This is the one thing the replay log cannot describe. A snapshot is
+    /// opaque bytes, so no sequence of logged events reproduces it, and the
+    /// timeline therefore stops being replayable until a rebuild starts a new
+    /// one. `host_unreplayable` is the existing machinery for exactly that: it
+    /// was built for a save state being loaded in the frontend.
+    ///
+    /// Logging the bytes as a replay event would make the history replayable
+    /// again, and is deliberately not done: a history would become megabytes
+    /// and specific to one build. Recorded here so it is not re-derived as a
+    /// good idea.
+    pub fn restore(&mut self, label: &str) -> ToolResult {
+        let snapshot = self.snapshot_named(label)?.clone();
+        let was = self.pos();
+        self.s().mutate()?.restore(&snapshot)?;
+        self.stop_at = None;
+        self.host_unreplayable("a snapshot was restored");
+
+        text(format!(
+            "restored {label:?}: frame {} cycle {} (was at frame {} cycle {})\n\
+             run_to_frame and reload {{replay}} are refused until a rebuild, because no replay \
+             reproduces a snapshot",
+            snapshot.frame(),
+            snapshot.frame_tick(),
+            was.0,
+            was.1
+        ))
+    }
+
+    /// `set_register`: write one CPU register by name.
+    ///
+    /// The setup half of a planted call, and logged for replay like a poke,
+    /// because it is the same kind of thing: a small deterministic event that
+    /// replaying reproduces.
+    pub fn set_register(&mut self, cpu: usize, name: &str, value: u64) -> ToolResult {
+        self.check_cpu(cpu)?;
+        let dropped = self.log_inputs(
+            Logged::SetReg {
+                cpu,
+                name: name.to_string(),
+                value,
+            },
+            Vec::new(),
+        )?;
+
+        let back = self
+            .s()
+            .regs(cpu)
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(n, v)| format!("{n} = ${v:X}"))
+            .unwrap_or_else(|| format!("{name} (not reported by this CPU)"));
+        let mut s = format!(
+            "set {name} on cpu {cpu}\nread back: {back}\nlogged for replay: run_to_frame repeats \
+             this write at this frame"
+        );
+        note_dropped(&mut s, dropped);
+        text(s)
+    }
+
+    /// `diff`: what has changed in the machine's saved state since a snapshot,
+    /// by the field that holds it.
+    ///
+    /// Reports every saved field whose own bytes differ, with an address where
+    /// the field is a placed memory region. There is no classification here:
+    /// which fields are state and which only advance with cycles is a judgment
+    /// about a particular board and a particular question, so the report says
+    /// what moved and leaves the reading to the caller. Expect the board's
+    /// clocks and its sound subtree in any diff spanning real execution.
+    pub fn diff(&mut self, label: &str) -> ToolResult {
+        let before = self.snapshot_named(label)?.clone();
+        let now = self.s().snapshot()?;
+        let map: ChunkMap = self.s().mutate()?.chunk_map(&before)?;
+        let diffs = map.diff(&before, &now)?;
+        let regions = self.s().writable_regions(0);
+
+        if diffs.is_empty() {
+            return text(format!(
+                "nothing in the machine's saved state differs from {label:?}\n(a comparison \
+                 cannot see a write that stored the value already there, so this is not proof \
+                 that nothing ran)"
+            ));
+        }
+
+        let mut s = format!("{} saved field(s) differ from {label:?}", diffs.len());
+        let mut shown = 0usize;
+        for d in &diffs {
+            let region = regions.iter().find(|r| r.name == d.name);
+            let _ = write!(s, "\n{} ({} byte(s))", d.path, d.bytes());
+            for run in d.runs.iter().take(MAX_DIFF_RUNS) {
+                match region.and_then(|r| r.address_of(run.at as u32)) {
+                    Some(addr) => {
+                        let _ = write!(s, "\n  ${addr:06X}  {} byte(s)", run.len);
+                    }
+                    None => {
+                        let _ = write!(s, "\n  +{:#X}  {} byte(s)", run.at, run.len);
+                    }
+                }
+                shown += 1;
+            }
+            if d.runs.len() > MAX_DIFF_RUNS {
+                let _ = write!(s, "\n  ({} more run(s))", d.runs.len() - MAX_DIFF_RUNS);
+            }
+            if shown >= MAX_DIFF_RUNS * 4 {
+                break;
+            }
+        }
+        text(s)
+    }
+
+    /// The snapshot stored under `label`, or an error naming the ones there
+    /// are.
+    fn snapshot_named(&self, label: &str) -> Result<&Snapshot, String> {
+        let label = label.trim();
+        self.snapshots
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, s)| s)
+            .ok_or_else(|| match self.snapshots.is_empty() {
+                true => format!("no snapshot {label:?}: none is held (snapshot takes one)"),
+                false => format!(
+                    "no snapshot {label:?}; the snapshots are {}",
+                    self.labels().join(", ")
+                ),
+            })
+    }
+
+    fn labels(&self) -> Vec<&str> {
+        self.snapshots.iter().map(|(l, _)| l.as_str()).collect()
     }
 
     /// `watch`: arm a watch over `len` bytes from `addr`.

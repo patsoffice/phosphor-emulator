@@ -227,6 +227,23 @@ pub struct ReadMemoryArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct SnapshotArgs {
+    /// Name for the snapshot. Reusing a name replaces that snapshot.
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct SetRegisterArgs {
+    /// CPU whose register to write. Default 0.
+    #[serde(default)]
+    pub cpu: usize,
+    /// Register name, as `cpu_state` reports it (case-insensitive).
+    pub name: String,
+    /// Value to write; masked to the register's width.
+    pub value: Num,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct WriteMemoryArgs {
     /// CPU whose address space to write. Default 0.
     #[serde(default)]
@@ -478,6 +495,22 @@ pub fn dispatch(e: &mut Engine, name: &str, value: Value) -> ToolResult {
                 .map(|(i, b)| b.byte(&format!("bytes[{i}]")))
                 .collect::<Result<Vec<u8>, String>>()?;
             e.write_memory(a.cpu, addr, &bytes)
+        }
+        "snapshot" => {
+            let a: SnapshotArgs = args(name, value)?;
+            e.snapshot(&a.label)
+        }
+        "restore" => {
+            let a: SnapshotArgs = args(name, value)?;
+            e.restore(&a.label)
+        }
+        "diff" => {
+            let a: SnapshotArgs = args(name, value)?;
+            e.diff(&a.label)
+        }
+        "set_register" => {
+            let a: SetRegisterArgs = args(name, value)?;
+            e.set_register(a.cpu, &a.name, a.value.value("value")?)
         }
         "trace" => {
             let a: TraceArgs = args(name, value)?;

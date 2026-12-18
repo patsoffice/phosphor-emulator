@@ -683,11 +683,20 @@ shape has settled, not before.
 Declarations only. One `#[tool]` in `server.rs`, an args struct and a `dispatch`
 arm in `tools.rs`, per method.
 
-**Decided: these are `local_only`** (`tools/mcp/src/server.rs:258`). `remote.rs`
-forwards calls to an attached frontend, and a snapshot store lives on whichever
+**Reversed on implementation: these are not `local_only`.** The recorded
+decision was that they had to be, because "a snapshot store lives on whichever
 side holds the engine, so forwarding them would put the store and the machine on
-opposite sides of the attach boundary. The frontend has its own checkpoint
-mechanism for its own purpose ([`rewind.md`](rewind.md)); this is not it.
+opposite sides of the attach boundary". That premise is wrong. The remote side
+runs its own `Engine` (`tools/mcp/src/worker.rs:20`), and the store is a field
+on `Engine`, so the store and the machine are always on the same side and
+forwarding is coherent. They forward like every other tool.
+
+One wrinkle worth knowing rather than guarding against: `diff` builds a chunk
+map, which loads a snapshot and restores it, so against an attached frontend it
+perturbs the live machine for an instant before putting it back. A player
+watching the window would see a hitch. That is a cosmetic cost of asking the
+question, not a correctness problem, and refusing the tool over it would be a
+worse trade.
 
 ## Cost
 
@@ -753,8 +762,12 @@ is deferred (the consumer drives rhai) and stage 7 is optional.
 5. **`CallSpec`, `call`**, including the register tiering from
    [The ROM's ABI](#the-roms-abi). The report classification for D1, A0 and A1
    belongs here and not later: the de-transliteration pass is already in flight.
-6. *Deferred:* the four engine methods, `Logged::SetReg`, the history version
-   bump, and the MCP declarations.
+6. **The four engine methods, `Logged::SetReg`, the history version bump
+   (1 to 2), and the MCP declarations.** Built after the oracle rather than
+   before it, since the consumer drives rhai and nothing here was on its path.
+   `diff` deliberately carries no classification: which fields are state and
+   which only advance with cycles is a judgment about one board and one
+   question, so the tool says what moved and leaves the reading to the caller.
 7. **The write watch.** Filed as optional and latch-specific, on the reasoning
    that the snapshot already carried the sound id and the only gap was
    consecutive identical deliveries. Project Sisyphus's null test showed that

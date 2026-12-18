@@ -140,6 +140,10 @@ nothing listens on the network.
 | `disassemble` | `cpu`, `addr` (default PC), `count` | Instructions, with the PC marked `>` |
 | `read_memory` | `cpu`, `addr`, `len` | Hexdump; unmapped and I/O bytes show as `--` |
 | `write_memory` | `cpu`, `addr`, `bytes` | Debugger poke (logged for replay), then a read back |
+| `set_register` | `cpu`, `name`, `value` | Write one register by name (logged for replay), then a read back |
+| `snapshot` | `label` | Keep a point on the timeline: machine state and clock. At most 8 |
+| `restore` | `label` | Come back to one exactly; makes the timeline unreplayable |
+| `diff` | `label` | Saved fields that differ from a snapshot, addressed where they are memory |
 | `trace` | `cpu`, `count`, `skip` | Step one CPU through `count` instructions, listing each |
 | `watch` | `cpu`, `addr`, `len`, `kind`, `equals`, `mask`, `changed` | Arm a watchpoint over a range |
 | `unwatch` | `id` | Remove one watch, or all |
@@ -307,16 +311,35 @@ or poke drops anything logged for later, so going back and trying something
 else branches the timeline instead of inheriting the old one's future. Watches
 are re-armed on every rebuild.
 
-Nothing here saves and loads machine state. A load restarts the 68000's
-instruction in progress, and a frame boundary almost always cuts one, so a
-machine that was saved and loaded ends a few clocks off the timeline it left.
-Replay is the only way back that is exact.
+A **marker** is the replay way back: `mark {label}` names the current frame and
+cycle in the log without changing anything, and `run_to_frame {marker}` rebuilds
+and replays to exactly there, mid-frame included. `history` lists the log, with
+each event's place and the ones still to come starred.
 
-That is also why there are no save slots. A **marker** does their job:
-`mark {label}` names the current frame and cycle in the log without changing
-anything, and `run_to_frame {marker}` rebuilds and replays to exactly there,
-mid-frame included. `history` lists the log, with each event's place and the
-ones still to come starred.
+`snapshot {label}` and `restore {label}` are the other way back, and they trade
+differently. A snapshot keeps the machine's writable state and the clock, so
+coming back costs the same whether the point is at frame 10 or frame 10,000,
+where a replay to frame 10,000 runs ten thousand frames. That is what makes a
+snapshot usable at every call site of a routine rather than once a session. The
+cost is that a restore cannot be replayed: nothing in the log reproduces opaque
+bytes, so `run_to_frame` and `reload {replay}` are refused afterwards until a
+rebuild starts a new timeline. At most 8 are held, each being the machine's
+entire writable state (about 1 MB on an Atari System 1 board).
+
+One accuracy note, which is why replay came first and still has its place. A
+load restarts the CPU's instruction in progress, because the execution state
+between instructions is deliberately not saved. A snapshot taken **at an
+instruction boundary** therefore comes back exactly, and `run_until` and
+`trace` both stop on one; a snapshot taken at an arbitrary cycle mid-instruction
+comes back a few clocks off the timeline it left. Replay has no such caveat at
+any point.
+
+`diff {label}` reports which saved fields differ from a snapshot, addressed
+where the field is a memory region. It makes no judgment about which fields
+matter: a board's clocks and its sound subtree differ in any diff spanning real
+execution, because they count cycles. And nothing differing is not proof that
+nothing ran, since a comparison cannot see a write that stored the value already
+present.
 
 ### Across rebuilds
 
