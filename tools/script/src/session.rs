@@ -177,6 +177,14 @@ impl DebugSession {
         Ok(Self::wrap(harness))
     }
 
+    /// Frames the bound input movie spans, if one is bound: the default
+    /// target for running a loaded movie to its end. A pure read, so it
+    /// lives on the session rather than behind the [`mutate`](Self::mutate)
+    /// lock with the verbs.
+    pub fn movie_span(&self) -> Option<u64> {
+        self.harness.movie_span()
+    }
+
     /// Lenient counterpart of [`open_set`](Self::open_set).
     pub fn open_set_lenient(
         machine_name: &str,

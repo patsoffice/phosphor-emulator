@@ -385,6 +385,11 @@ impl Harness {
         self.source.as_ref()
     }
 
+    /// Frames the bound input movie spans, if one is bound.
+    pub fn movie_span(&self) -> Option<u64> {
+        self.movie.as_ref().map(|m| u64::from(m.header().frames))
+    }
+
     /// Schedule sustained relative motion on an already-resolved control.
     ///
     /// [`build`](Self::build) is the normal path (it resolves stable names for

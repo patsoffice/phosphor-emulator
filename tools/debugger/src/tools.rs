@@ -99,6 +99,24 @@ pub struct ReplayArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct LoadMovieArgs {
+    /// Absolute path to the input movie (`.phmi`), read on the server's
+    /// side. The machine must already be open from its ROM set.
+    pub path: String,
+    /// ROM revision to boot, as for disasm replay --rom-set: a set name from
+    /// the machine's declared revisions. Default: the movie's own.
+    pub rom_set: Option<String>,
+    /// Run to this frame of the recording. Default: its full span; running
+    /// longer simply continues with no further input.
+    pub to_frame: Option<u64>,
+    /// Replay a movie recorded against a different dump of the same machine
+    /// (the digest check is skipped). Divergence past the bind is the
+    /// caller's problem. Default false.
+    #[serde(default)]
+    pub no_verify: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct EventsArgs {
     /// Frames to run with the event trace on.
     pub n: u64,
@@ -364,6 +382,15 @@ pub fn dispatch(e: &mut Engine, name: &str, value: Value) -> ToolResult {
             let a: ReplayArgs = args(name, value)?;
             let to = Target::from_args(a.to_frame, a.marker)?;
             e.replay(&a.history, to, a.allow_different_build)
+        }
+        "load_movie" => {
+            let a: LoadMovieArgs = args(name, value)?;
+            e.load_movie(
+                &a.path,
+                a.rom_set.as_deref(),
+                a.no_verify,
+                Target::from_args(a.to_frame, None)?,
+            )
         }
         "events" => {
             let a: EventsArgs = args(name, value)?;

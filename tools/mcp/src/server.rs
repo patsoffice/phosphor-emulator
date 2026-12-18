@@ -14,8 +14,8 @@ use base64::Engine as _;
 use phosphor_debugger::remote::{Canceler, DebugClient, HOST_GONE};
 use phosphor_debugger::tools::{
     self, CpuArgs, DisassembleArgs, EventsArgs, ExceptionsArgs, HistoryArgs, InputArgs,
-    LoadImageArgs, MarkArgs, OpenArgs, ReadMemoryArgs, ReadVarArgs, ReloadArgs, ReplayArgs,
-    RunFramesArgs, RunToFrameArgs, RunUntilArgs, SymbolsArgs, TraceArgs, TrackballArgs,
+    LoadImageArgs, LoadMovieArgs, MarkArgs, OpenArgs, ReadMemoryArgs, ReadVarArgs, ReloadArgs,
+    ReplayArgs, RunFramesArgs, RunToFrameArgs, RunUntilArgs, SymbolsArgs, TraceArgs, TrackballArgs,
     UnwatchArgs, VideoArgs, WatchArgs, WhereArgs, WriteMemoryArgs,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -332,6 +332,17 @@ impl PhosphorServer {
         ct: CancellationToken,
     ) -> Result<CallToolResult, ErrorData> {
         self.route("replay", a, Some(ct)).await
+    }
+
+    #[tool(
+        description = "Bind a recorded input movie (.phmi) onto the open machine and run it from power-on, the counterpart of disasm replay. The machine must already be open from its ROM set. The movie's NVRAM image and power-on DIP bytes are applied and its per-frame input fed, so the run is the recording; reload rebuilds onto the same movie. The replay log is cleared and watches stay armed: arm a watch, load the movie, run. no_verify skips the ROM digest check, for a movie recorded against another dump of the same machine."
+    )]
+    async fn load_movie(
+        &self,
+        Parameters(a): Parameters<LoadMovieArgs>,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.route("load_movie", a, Some(ct)).await
     }
 
     #[tool(

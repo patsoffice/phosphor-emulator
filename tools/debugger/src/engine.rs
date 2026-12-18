@@ -213,6 +213,27 @@ pub enum Boot {
         description: String,
         build: HostBuild,
     },
+    /// A registered machine booted from its ROM set with a recorded input
+    /// movie bound (`load_movie`): the bind applies the movie's NVRAM image
+    /// and power-on DIP bytes and feeds its per-frame input, so a rebuild
+    /// replays the same recording from power-on. `movie_digest` pins the
+    /// `.phmi` the way `Flat` pins its image: a recording swapped under a
+    /// timeline would run different inputs as if they were the same run.
+    Movie {
+        machine: String,
+        /// Absolute: resolved when the movie was loaded.
+        movie: PathBuf,
+        movie_digest: [u8; 32],
+        /// The ROM set the movie boots: carried over from the `Rom` boot
+        /// `load_movie` replaced.
+        rom_path: String,
+        /// Optional revision override, as for `replay --rom-set`.
+        rom_set: Option<String>,
+        /// Skip the ROM digest check, for a movie recorded against another
+        /// dump of the same machine. Divergence past the bind is the caller's
+        /// problem, the same caveat `load_movie_lenient` carries.
+        lenient: bool,
+    },
 }
 
 /// A host's cold boot, for [`Boot::Host`].
@@ -262,6 +283,38 @@ impl Boot {
                 let target = flat_target(machine)?;
                 Ok(DebugSession::from_machine((target.build)(&bytes)))
             }
+            Boot::Movie {
+                machine,
+                movie,
+                movie_digest,
+                rom_path,
+                rom_set,
+                lenient,
+            } => {
+                let bytes = std::fs::read(movie)
+                    .map_err(|e| format!("reading movie {}: {e}", movie.display()))?;
+                let now: [u8; 32] = Sha256::digest(&bytes).into();
+                if now != *movie_digest {
+                    return Err(format!(
+                        "movie {} has changed since it was loaded (sha256 {} then, {} now), so \
+                         a rebuild would run different inputs; load it again",
+                        movie.display(),
+                        short_hex(movie_digest),
+                        short_hex(&now)
+                    ));
+                }
+                let mut session = match rom_set {
+                    Some(set) => DebugSession::open_set(machine, rom_path, set)?,
+                    None => DebugSession::open(machine, rom_path)?,
+                };
+                let path = movie.display().to_string();
+                if *lenient {
+                    session.mutate()?.load_movie_lenient(&path)?;
+                } else {
+                    session.mutate()?.load_movie(&path)?;
+                }
+                Ok(session)
+            }
             Boot::Host { build, .. } => (build.0)().map(DebugSession::from_machine),
         }
     }
@@ -278,6 +331,25 @@ impl Boot {
                     digest,
                 })
             }
+            Boot::Movie {
+                machine,
+                movie,
+                rom_path,
+                rom_set,
+                lenient,
+                ..
+            } => {
+                let bytes = std::fs::read(movie)
+                    .map_err(|e| format!("reading movie {}: {e}", movie.display()))?;
+                Ok(Boot::Movie {
+                    machine: machine.clone(),
+                    movie: movie.clone(),
+                    movie_digest: Sha256::digest(&bytes).into(),
+                    rom_path: rom_path.clone(),
+                    rom_set: rom_set.clone(),
+                    lenient: *lenient,
+                })
+            }
             other => Ok(other.clone()),
         }
     }
@@ -287,6 +359,7 @@ impl Boot {
             Boot::Rom { machine, .. }
             | Boot::Bare { machine }
             | Boot::Flat { machine, .. }
+            | Boot::Movie { machine, .. }
             | Boot::Host { machine, .. } => machine,
         }
     }
@@ -298,9 +371,13 @@ impl Boot {
     fn build_digest(&self) -> Option<[u8; 32]> {
         match self {
             Boot::Flat { digest, .. } => Some(*digest),
-            Boot::Rom { rom_path, .. } if Path::new(rom_path).is_file() => std::fs::read(rom_path)
-                .ok()
-                .map(|b| Sha256::digest(&b).into()),
+            Boot::Rom { rom_path, .. } | Boot::Movie { rom_path, .. }
+                if Path::new(rom_path).is_file() =>
+            {
+                std::fs::read(rom_path)
+                    .ok()
+                    .map(|b| Sha256::digest(&b).into())
+            }
             _ => None,
         }
     }
@@ -316,6 +393,21 @@ impl Boot {
                 match modified(rom_path).and_then(|t| t.elapsed().ok()) {
                     Some(age) => format!("ROM set {shown} (modified {} ago)", ago(age)),
                     None => format!("ROM set {shown}"),
+                }
+            }
+            Boot::Movie {
+                movie, rom_path, ..
+            } => {
+                let shown = std::fs::canonicalize(movie)
+                    .map_or_else(|_| movie.display().to_string(), |p| p.display().to_string());
+                match modified(rom_path).and_then(|t| t.elapsed().ok()) {
+                    Some(age) => {
+                        format!(
+                            "movie {shown} on ROM set {rom_path} (modified {} ago)",
+                            ago(age)
+                        )
+                    }
+                    None => format!("movie {shown} on ROM set {rom_path}"),
                 }
             }
             Boot::Bare { .. } => "bare (no ROMs loaded)".to_string(),
@@ -343,7 +435,9 @@ impl Boot {
     /// nothing about the files in it.
     fn staleness(&self, elfs: &[PathBuf]) -> Option<String> {
         let (path, what) = match self {
-            Boot::Rom { rom_path, .. } => (Path::new(rom_path), "ROM zip"),
+            Boot::Rom { rom_path, .. } | Boot::Movie { rom_path, .. } => {
+                (Path::new(rom_path), "ROM zip")
+            }
             Boot::Flat { image, .. } => (image.as_path(), "image"),
             Boot::Bare { .. } | Boot::Host { .. } => return None,
         };
@@ -1970,6 +2064,88 @@ impl Engine {
         let report = match to {
             Some(t) => self.run_to_target(&t, None)?,
             None => self.run_to_target(&Target::Frame(exported.0), Some(exported))?,
+        };
+        s.push_str(&report);
+        text(s)
+    }
+
+    /// `load_movie`: bind a recorded input movie (`.phmi`) onto the open
+    /// machine and run it, the engine counterpart of `disasm replay` and
+    /// `disasm trace --movie`. The machine must already be open from its ROM
+    /// set; the boot becomes a `Boot::Movie`, so `reload` and `run_to_frame`
+    /// rebuild onto the same recording. The replay log is cleared, since its
+    /// events belonged to the previous timeline, while watches stay armed:
+    /// arm a watch, load the movie, run.
+    pub fn load_movie(
+        &mut self,
+        path: &str,
+        rom_set: Option<&str>,
+        lenient: bool,
+        to: Option<Target>,
+    ) -> ToolResult {
+        if matches!(to, Some(Target::Marker(_))) {
+            return Err(
+                "a movie runs to a frame: the recording's markers are not addressable".to_string(),
+            );
+        }
+        let rom_path = match &self.boot {
+            Boot::Rom { rom_path, .. } | Boot::Movie { rom_path, .. } => rom_path.clone(),
+            Boot::Bare { .. } => {
+                return Err(
+                    "load_movie needs a machine open from its ROM set; a bare machine has no \
+                     dump to check the recording against"
+                        .to_string(),
+                );
+            }
+            Boot::Flat { .. } => {
+                return Err(
+                    "load_movie needs a machine open from its ROM set; a flat image is not one"
+                        .to_string(),
+                );
+            }
+            Boot::Host { .. } => {
+                return Err(
+                    "load_movie is not available on a frontend-attached machine: the window's \
+                     machine is the one open"
+                        .to_string(),
+                );
+            }
+        };
+        // Read before touching any state: a missing file must not disturb
+        // the open machine.
+        let movie =
+            std::fs::canonicalize(path).map_err(|e| format!("reading movie {path}: {e}"))?;
+        let bytes =
+            std::fs::read(&movie).map_err(|e| format!("reading movie {}: {e}", movie.display()))?;
+        let old_build = self.build;
+        let boot = Boot::Movie {
+            machine: self.boot.machine().to_string(),
+            movie,
+            movie_digest: Sha256::digest(&bytes).into(),
+            rom_path,
+            rom_set: rom_set.map(str::to_string),
+            lenient,
+        };
+        // `fresh_build` inlined: it would swap the boot before building, so
+        // a movie recorded for another machine would leave a `Movie` boot on
+        // the old session. Build first, swap only on success.
+        let symbols = Symbols::load(&self.elfs)?;
+        let session = boot.build()?;
+        self.symbols = symbols;
+        self.build = boot.build_digest();
+        self.boot = boot;
+        self.log.clear();
+        self.unreplayable = None;
+        self.pending_hits.clear();
+        self.install(session)?;
+        let span = self.s().movie_span().ok_or_else(|| {
+            "loaded the movie, but the bound recording reports no span".to_string()
+        })?;
+        let mut s = "loaded the movie and replayed it from power-on\n".to_string();
+        s.push_str(&self.build_change(old_build, "the previously open build"));
+        let report = match to {
+            Some(t) => self.run_to_target(&t, None)?,
+            None => self.run_to_target(&Target::Frame(span), None)?,
         };
         s.push_str(&report);
         text(s)
