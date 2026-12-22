@@ -53,6 +53,14 @@ fn system1_classification() -> Classification {
         // comparison here could only answer for the PC and D2-D7 together.
         .with("System1.cpu", Comparability::ComparedElsewhere)
         .with("AtariSystem1Sound.cpu", Comparability::ComparedElsewhere)
+        // The 68000's body capture, which became a chunk of its own when
+        // `BodyState` was given a `Saveable` impl so that a mid-instruction
+        // restore could be exact. It is not covered by the `System1.cpu` rule
+        // above, because that one answers for the registers and this is a
+        // nested component beside them. Cycle-derived rather than compared
+        // elsewhere: `regs()` does not reach it, and two runs of different cost
+        // are part way through different instructions here by construction.
+        .with("System1.cpu/M68000.body", Comparability::CycleDerived)
 }
 
 /// Where Skyhook's supervisor stack sits: the top of work RAM, descending.

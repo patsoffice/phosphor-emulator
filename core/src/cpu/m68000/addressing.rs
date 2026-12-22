@@ -30,6 +30,7 @@
 
 use super::M68000;
 use crate::core::{Bus16, BusMaster};
+use crate::prelude::Saveable;
 
 /// Operand size of an instruction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -75,7 +76,7 @@ impl Size {
 /// vector 3). Raised at the access site and propagated out of the
 /// instruction handler, aborting the instruction exactly where real
 /// hardware does; `enter_address_error` builds the group-0 frame from it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) struct AddressError {
     /// The faulting (odd) address.
     pub(crate) addr: u32,

@@ -1,3 +1,5 @@
+use crate::prelude::Saveable;
+
 /// Identifies who is accessing the bus (for multi-CPU/DMA arbitration)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BusMaster {
@@ -22,7 +24,7 @@ pub enum BusMaster {
 /// the cycles before and after the change name different address spaces, and a
 /// consumer reading the status register at the instruction boundary would be
 /// asking a question whose answer has already moved.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Saveable)]
 pub struct BusSignals {
     /// A write cycle rather than a read.
     pub is_write: bool,

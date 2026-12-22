@@ -211,6 +211,37 @@ impl StateWriter {
         }
     }
 
+    /// Bytes written so far.
+    ///
+    /// For measuring how wide a piece of encoding came out, which is what
+    /// `#[save_pad]` needs to know how much padding to add after it. Not a
+    /// seek: the writer only appends.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Whether nothing has been written yet. Present because clippy asks for it
+    /// beside `len`; a writer that is empty is one nobody has used.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Append zero bytes until `len()` reaches `end`.
+    ///
+    /// Padding an enum's payload out to a fixed width, so that a chunk's size
+    /// does not depend on which variant is live. That property is what lets a
+    /// `ChunkMap` built from one snapshot describe another of the same machine,
+    /// which the run-comparison tools rely on: see `#[save_pad]`.
+    pub fn pad_to(&mut self, end: usize) {
+        debug_assert!(
+            self.data.len() <= end,
+            "save_pad: wrote {} bytes into a field padded to {end}, so the pad \
+             is too small for its own payload",
+            self.data.len()
+        );
+        self.data.resize(end.max(self.data.len()), 0);
+    }
+
     pub fn write_u8(&mut self, v: u8) {
         self.data.push(v);
     }

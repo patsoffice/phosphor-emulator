@@ -253,6 +253,7 @@ pub(crate) enum BusPending {
 /// decision came back negative, kept because it says what event lifts it: the
 /// queue being full is lifted by the EU taking a byte out, and nothing else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
+#[save_pad(1)]
 pub(crate) enum FetchState {
     #[default]
     Normal,
@@ -362,6 +363,7 @@ pub(crate) enum RequestStage {
 /// `execute` itself is still one indivisible step. What has moved out of it is
 /// the bus traffic on either side, and the address arithmetic in front of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
+#[save_pad(3)]
 pub(crate) enum Eu {
     /// Taking instruction bytes out of the queue.
     #[default]
@@ -487,6 +489,7 @@ pub(crate) struct Servicing {
 /// whether there is an immediate at all comes from the ModR/M byte too. See
 /// [`format`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
+#[save_pad(1)]
 pub(crate) enum Stage {
     /// The opcode, or one of the prefixes ahead of it. The loader stays here
     /// for as long as the bytes arriving are prefixes.

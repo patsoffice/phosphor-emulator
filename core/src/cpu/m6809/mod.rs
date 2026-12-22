@@ -131,7 +131,11 @@ pub struct M6809 {
 /// reordering these is a save-format change. `M6809` is TLV, so the field
 /// holding this is `default` and an older save still loads; a reorder would
 /// still need a version bump.
+/// Padded so every variant costs the same two payload bytes, which keeps a
+/// `ChunkMap` built from one snapshot able to describe another: see
+/// `#[save_pad]`.
 #[derive(Clone, Debug, Default, Saveable)]
+#[save_pad(2)]
 pub(crate) enum ExecState {
     #[default]
     Fetch,

@@ -70,7 +70,8 @@ pub enum M68kVariant {
 /// asks a question whose answer may have moved, and it does: a `BSR` that
 /// pushes in user mode and then faults would otherwise report its push at
 /// supervisor privilege, because the exception got there first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Saveable)]
+#[save_pad(12)]
 pub(crate) enum PendingCycle {
     /// Fill the next hole in the prefetch queue. The address is deliberately
     /// *not* latched: it is wherever the queue's hole is when the cycle runs.
@@ -92,6 +93,27 @@ pub(crate) enum PendingCycle {
     /// handler are six clocks apart, not four, because a step sits between
     /// them.
     Idle { clocks: u32 },
+}
+
+/// Hand-written because every variant carries fields, so Rust's `Default`
+/// derive has no unit variant to fall back on.
+///
+/// The value is the one the save format used to default the whole `pending`
+/// array to, kept so that an unwritten slot reads the same as it always did.
+/// Nothing depends on it: `pending_len` says how many slots are live, and a
+/// slot past that is never driven.
+impl Default for PendingCycle {
+    fn default() -> Self {
+        PendingCycle::Refill {
+            signals: BusSignals {
+                is_write: false,
+                program: true,
+                supervisor: true,
+                byte: false,
+                rmw: false,
+            },
+        }
+    }
 }
 
 impl PendingCycle {
@@ -127,7 +149,12 @@ const MAX_PENDING: usize = 40;
 ///
 /// See [`M68000::run_body`] for why a body runs more than once, and
 /// [`M68000::must_suspend`] for what stops it.
-#[derive(Clone, Copy, Debug)]
+/// `Default` is what lets the replay log's derive read an entry back into a
+/// local before rebuilding it. It falls on `Handed` only because Rust's
+/// `Default` derive wants a unit variant and that is the one; an unwritten slot
+/// means nothing either way, since `replay_len` says how many entries are live.
+#[derive(Clone, Copy, Debug, Default, Saveable)]
+#[save_pad(2)]
 pub(crate) enum ReplayedCycle {
     /// A word read, and what the bus returned.
     Read(u16),
@@ -140,6 +167,7 @@ pub(crate) enum ReplayedCycle {
     /// A write handed to the bus unit. It may already have been driven, so
     /// replaying must neither queue it again nor drive it, and there is
     /// nothing to give back.
+    #[default]
     Handed,
 }
 
@@ -161,7 +189,7 @@ const MAX_REPLAY: usize = 16;
 /// count, the cycles handed to the bus unit, and the replay log itself. Those
 /// record cycles that really happened, and unwinding the body does not unhappen
 /// them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Saveable)]
 pub(crate) struct BodyState {
     d: [u32; 8],
     a: [u32; 8],
@@ -187,18 +215,27 @@ pub(crate) struct BodyState {
 /// clock, which is the whole faulting side of the per-cycle gate's position
 /// rung. Giving it a state capture and a replay log of its own costs nothing at
 /// run time and makes it suspend exactly the way an instruction does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, Saveable)]
+#[save_pad(10)]
 pub(crate) enum BodyKind {
     /// The decoded instruction.
+    #[default]
     Instruction,
     /// Address-error entry, carrying the fault it is stacking a frame for.
     AddressError(addressing::AddressError),
 }
 
 /// Execution state machine for multi-cycle instructions.
-#[derive(Clone, Debug)]
+///
+/// Serialized, like the prefetch queue beside it and for the same reason
+/// (`phosphor-emulator-ltu8`): a frame boundary can fall inside an instruction,
+/// and a load that reset this to `Fetch` restarted it. Boards whose boundary
+/// falls between instructions never noticed; Food Fight's does not.
+#[derive(Clone, Debug, Default, Saveable)]
+#[save_pad(8)]
 pub(crate) enum ExecState {
     /// Ready to fetch the next instruction.
+    #[default]
     Fetch,
     /// Executing an instruction: (remaining_cycles). The instruction has
     /// already been decoded and its effect applied on the first cycle;
@@ -248,14 +285,20 @@ pub(crate) enum ExecState {
     Halted,
 }
 
-/// Fields are ordered to match the save-state serialization layout (version 2).
+/// Fields are ordered to match the save-state serialization layout (version 3).
 #[derive(Saveable)]
 /// 2 added the prefetch queue and its length, without which a restore resumed
 /// a few clocks off the run it was taken from. A version 1 save has no queue in
 /// it, and loading one would leave the queue empty beside a `pc` that assumes
-/// it is full, so the version is compared for equality and an older save is
-/// refused rather than read.
-#[save_version(2)]
+/// it is full.
+///
+/// 3 added the execution pipeline: `state`, the per-instruction counters, the
+/// pending bus-cycle list, the body capture and the replay log. 2 was enough
+/// for a boundary that falls between instructions, which is almost all of them;
+/// Food Fight's falls inside one, and only the pipeline covers that. Both
+/// versions are compared for equality and an older save is refused rather than
+/// read.
+#[save_version(3)]
 pub struct M68000 {
     /// Data registers D0-D7.
     pub d: [u32; 8],
@@ -289,16 +332,16 @@ pub struct M68000 {
     /// Double bus fault or external halt; only reset recovers.
     pub(crate) halted: bool,
 
-    // Execution temporaries — not saved, reset to defaults on load
-    #[save_skip(default = ExecState::Fetch)]
+    // Execution state, serialized: a frame boundary can fall inside an
+    // instruction, and a load that reset these restarted it. Most boards never
+    // noticed because their boundary falls between instructions; Food Fight's
+    // does not.
     pub(crate) state: ExecState,
     /// Opcode word of the instruction currently executing.
     #[allow(dead_code)]
-    #[save_skip(default)]
     pub(crate) opcode: u16,
     /// Address of that opcode word (PC before the fetch). Exception frames
     /// that point at the faulting instruction push this value.
-    #[save_skip(default)]
     pub(crate) instr_pc: u32,
     /// The instruction prefetch queue: the word at `pc` and the word after it.
     ///
@@ -332,7 +375,6 @@ pub struct M68000 {
     /// away from the bus. Instructions timed through [`Self::finish_from_bus`]
     /// charge from this count rather than from a table total, which is what
     /// stops a right total from hiding wrong bus activity.
-    #[save_skip(default)]
     pub(crate) transfers: u32,
     /// Words the instruction now executing has taken out of the queue,
     /// including its opcode.
@@ -344,7 +386,6 @@ pub struct M68000 {
     /// the comparison belongs in the gate, where it runs over both corpora at
     /// full speed, instead of in the hot path where it would have to be
     /// compiled out to be affordable and would then check nothing.
-    #[save_skip(default)]
     pub(crate) words_consumed: u32,
     /// Of those, how many were taken without refilling behind them, because
     /// the instruction was about to discard the queue.
@@ -353,11 +394,9 @@ pub struct M68000 {
     /// [`Self::words_consumed`] keeps the word count honest: a loader hoists
     /// exactly these fetches out of the instruction bodies, so the table and
     /// the bodies have to agree about which instructions make them.
-    #[save_skip(default)]
     pub(crate) words_without_refill: u32,
     /// Clocks of address arithmetic burned before this instruction's first bus
     /// cycle, from [`format::leading_internal`].
-    #[save_skip(default)]
     pub(crate) lead_burned: u32,
     /// Clocks this instruction has spent away from the bus so far.
     ///
@@ -371,7 +410,6 @@ pub struct M68000 {
     /// It starts at whatever the loader burned in front of the instruction and
     /// grows as a body declares time it spends before an access that can fault.
     /// See [`Self::spend_internal`].
-    #[save_skip(default)]
     pub(crate) internal_spent: u32,
     /// The clock the instruction body ran on, counted from the instruction's
     /// first.
@@ -380,55 +418,34 @@ pub struct M68000 {
     /// now, on address arithmetic and on the refill behind the opcode. The
     /// finish measures from here rather than from zero, which is what keeps an
     /// instruction's length the same while its transfers move.
-    #[save_skip(default)]
     pub(crate) exec_clock: u32,
     /// Transfers already made when the body started, so the ones the body
     /// itself makes can be counted apart from the loader's.
-    #[save_skip(default)]
     pub(crate) pre_exec_transfers: u32,
     /// The effective address just resolved names program space, because it was
     /// formed from PC. Set by `decode_ea` and taken by `ea_read`.
-    #[save_skip(default)]
     pub(crate) ea_program_space: bool,
     /// Cycles the body handed to the bus unit, in the order it handed them
     /// over, waiting for their clocks.
-    #[save_skip(default = [PendingCycle::Refill {
-        signals: BusSignals {
-            is_write: false,
-            program: true,
-            supervisor: true,
-            byte: false,
-            rmw: false,
-        },
-    }; MAX_PENDING])]
     pub(crate) pending: [PendingCycle; MAX_PENDING],
     /// How many of `pending` are live, and how many have been driven.
-    #[save_skip(default)]
     pub(crate) pending_len: u8,
-    #[save_skip(default)]
     pub(crate) pending_pos: u8,
     /// The body's state before it first ran, restored whenever it suspends.
-    #[save_skip(default)]
     pub(crate) body: BodyState,
     /// The bus cycles the body has run so far, in the order it ran them.
-    #[save_skip(default = [ReplayedCycle::Handed; MAX_REPLAY])]
     pub(crate) replay: [ReplayedCycle; MAX_REPLAY],
     /// How many of `replay` are live, and how far the current attempt has
     /// walked through them.
-    #[save_skip(default)]
     pub(crate) replay_len: u8,
-    #[save_skip(default)]
     pub(crate) replay_pos: u8,
     /// Bus cycles driven on this clock. One is all the part can drive, so a
     /// body that wants a second one suspends instead.
-    #[save_skip(default)]
     pub(crate) tick_cycles: u32,
     /// Whether a body is running, and can therefore be unwound.
-    #[save_skip(default)]
     pub(crate) in_body: bool,
     /// Which body [`Self::run_body`] runs: the instruction, or the exception
     /// entry that replaced it when the instruction faulted.
-    #[save_skip(default = BodyKind::Instruction)]
     pub(crate) body_kind: BodyKind,
     /// Where a `MOVEM` load has got to, when one is part way through its list.
     ///

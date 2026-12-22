@@ -54,6 +54,19 @@ fn rules() -> Classification {
         )
         .with("System1.cpu", Comparability::ComparedElsewhere)
         .with("AtariSystem1Sound.cpu", Comparability::ComparedElsewhere)
+        // The 68000's execution pipeline, which became chunks of its own when
+        // it was serialized so that a mid-instruction restore could be exact.
+        // The `System1.cpu` rule above answers for the registers, compared by
+        // name through `regs()`, and does not reach these nested components.
+        //
+        // Cycle-derived is the honest category: two runs that spent different
+        // numbers of clocks are part way through different instructions here, so
+        // these differ by construction and a byte comparison of them says
+        // nothing about whether the two runs behaved the same.
+        .with("System1.cpu/M68000.state", Comparability::CycleDerived)
+        .with("System1.cpu/M68000.pending", Comparability::CycleDerived)
+        .with("System1.cpu/M68000.body", Comparability::CycleDerived)
+        .with("System1.cpu/M68000.replay", Comparability::CycleDerived)
 }
 
 /// A harness holding the three snapshots a comparison needs, plus the map and

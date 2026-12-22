@@ -84,7 +84,11 @@ pub struct M6502 {
 /// The derive tags a payload-carrying variant by its **position**, so
 /// reordering these is a save-format change and wants a `#[save_version]` bump
 /// on `M6502`. Adding one at the end is free.
+/// Padded so every variant costs the same two payload bytes, which keeps a
+/// `ChunkMap` built from one snapshot able to describe another: see
+/// `#[save_pad]`.
 #[derive(Clone, Debug, Default, Saveable)]
+#[save_pad(2)]
 pub(crate) enum ExecState {
     #[default]
     Fetch,

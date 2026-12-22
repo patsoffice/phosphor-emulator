@@ -1057,7 +1057,15 @@ fn pascal_to_screaming_snake(s: &str) -> String {
 /// `#[save_version(N)]` still works, and means what it does on a struct.
 #[proc_macro_derive(
     Saveable,
-    attributes(save_version, save_skip, save_tlv, save, save_retired, save_after_load)
+    attributes(
+        save_version,
+        save_skip,
+        save_tlv,
+        save,
+        save_retired,
+        save_after_load,
+        save_pad
+    )
 )]
 pub fn derive_saveable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -1068,6 +1076,7 @@ pub fn derive_saveable(input: TokenStream) -> TokenStream {
     let tlv = input.attrs.iter().any(|a| a.path().is_ident("save_tlv"));
     let retired = parse_save_retired(&input.attrs);
     let after_load = parse_save_after_load(&input.attrs);
+    let pad = parse_save_pad(&input.attrs);
 
     let fields = match &input.data {
         syn::Data::Struct(data) => match &data.fields {
@@ -1080,7 +1089,7 @@ pub fn derive_saveable(input: TokenStream) -> TokenStream {
             if !after_load.is_empty() {
                 panic!("{struct_name}: #[save_after_load] has no meaning on an enum");
             }
-            return gen_enum(struct_name, data, version, tlv, &retired);
+            return gen_enum(struct_name, data, version, tlv, &retired, pad);
         }
         _ => panic!("Saveable can only be derived on structs and enums"),
     };
@@ -1178,6 +1187,7 @@ fn gen_enum(
     version: Option<u8>,
     tlv: bool,
     retired: &[u16],
+    pad: Option<usize>,
 ) -> TokenStream {
     if tlv {
         panic!(
@@ -1197,7 +1207,14 @@ fn gen_enum(
         .iter()
         .any(|v| !matches!(v.fields, Fields::Unit))
     {
-        return gen_data_enum(name, data, version);
+        return gen_data_enum(name, data, version, pad);
+    }
+
+    if pad.is_some() {
+        panic!(
+            "{name}: #[save_pad] has no meaning on a fieldless enum. It is one byte \
+             whichever variant is live, so its width is already fixed."
+        );
     }
 
     let mut next: u8 = 0;
@@ -1288,9 +1305,41 @@ fn gen_enum(
 /// the same reason a positional struct body has none: both sides of the wire
 /// are generated from the same declaration, so there is nothing for a length to
 /// protect against that reordering would not already have broken.
-fn gen_data_enum(name: &syn::Ident, data: &syn::DataEnum, version: Option<u8>) -> TokenStream {
+fn gen_data_enum(
+    name: &syn::Ident,
+    data: &syn::DataEnum,
+    version: Option<u8>,
+    pad: Option<usize>,
+) -> TokenStream {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
+
+    // `#[save_pad(N)]` makes every variant cost the same: the tag, then exactly
+    // N bytes of payload whatever the variant put there. The measurement is
+    // taken around the payload writes and reads rather than computed from the
+    // types, because a payload may be a nested `Saveable` whose width the macro
+    // cannot see.
+    let padded_name = name.to_string();
+    let (pad_open, pad_close, pad_open_read, pad_close_read) = match pad {
+        Some(n) => (
+            quote! { let __pad_at = w.len(); },
+            quote! { w.pad_to(__pad_at + #n); },
+            quote! { let __pad_rem = r.remaining(); },
+            quote! {
+                let __pad_read = __pad_rem.saturating_sub(r.remaining());
+                if __pad_read > #n {
+                    return Err(phosphor_core::prelude::SaveError::InvalidFormat(
+                        format!(
+                            "{} read {} payload bytes from a field padded to {}",
+                            #padded_name, __pad_read, #n
+                        )
+                    ));
+                }
+                r.skip((#n - __pad_read) as u32)?;
+            },
+        ),
+        None => (quote! {}, quote! {}, quote! {}, quote! {}),
+    };
 
     for (index, variant) in data.variants.iter().enumerate() {
         let ident = &variant.ident;
@@ -1329,8 +1378,20 @@ fn gen_data_enum(name: &syn::Ident, data: &syn::DataEnum, version: Option<u8>) -
 
         match &variant.fields {
             Fields::Unit => {
-                writes.push(quote! { Self::#ident => { w.write_u8(#tag); } });
-                reads.push(quote! { #tag => Self::#ident, });
+                writes.push(quote! {
+                    Self::#ident => {
+                        w.write_u8(#tag);
+                        #pad_open
+                        #pad_close
+                    }
+                });
+                reads.push(quote! {
+                    #tag => {
+                        #pad_open_read
+                        #pad_close_read
+                        Self::#ident
+                    }
+                });
             }
             Fields::Unnamed(fields) => {
                 let (binds, saves, loads) =
@@ -1338,12 +1399,16 @@ fn gen_data_enum(name: &syn::Ident, data: &syn::DataEnum, version: Option<u8>) -
                 writes.push(quote! {
                     Self::#ident(#(#binds),*) => {
                         w.write_u8(#tag);
+                        #pad_open
                         #(#saves)*
+                        #pad_close
                     }
                 });
                 reads.push(quote! {
                     #tag => {
+                        #pad_open_read
                         #(#loads)*
+                        #pad_close_read
                         Self::#ident(#(#binds),*)
                     }
                 });
@@ -1354,12 +1419,16 @@ fn gen_data_enum(name: &syn::Ident, data: &syn::DataEnum, version: Option<u8>) -
                 writes.push(quote! {
                     Self::#ident { #(#binds),* } => {
                         w.write_u8(#tag);
+                        #pad_open
                         #(#saves)*
+                        #pad_close
                     }
                 });
                 reads.push(quote! {
                     #tag => {
+                        #pad_open_read
                         #(#loads)*
+                        #pad_close_read
                         Self::#ident { #(#binds),* }
                     }
                 });
@@ -1766,6 +1835,36 @@ fn parse_save_version(attrs: &[syn::Attribute]) -> Option<u8> {
             return Some(
                 lit.base10_parse::<u8>()
                     .expect("#[save_version] value must be u8"),
+            );
+        }
+    }
+    None
+}
+
+/// `#[save_pad(N)]`: pad a data-carrying enum's payload out to `N` bytes.
+///
+/// Without it a variant costs the tag plus whatever its own fields come to, so
+/// the chunk's width depends on which variant is live. That is correct on the
+/// wire, since the reader reads the tag before the payload, but it breaks the
+/// property a [`ChunkMap`](phosphor_core::core::ChunkMap) depends on: that a map
+/// built from one snapshot of a machine describes another of the same machine.
+/// The run-comparison tools build one map and diff two later snapshots against
+/// it, so they fail outright, and they fail exactly when the two runs differ,
+/// which is when they are being asked a question.
+///
+/// `N` counts the payload only, not the tag, and must be at least the widest
+/// variant's payload. A debug build asserts that; a release build would write a
+/// short field and corrupt everything after it, which is why the assert exists
+/// rather than a silent `max`.
+fn parse_save_pad(attrs: &[syn::Attribute]) -> Option<usize> {
+    for attr in attrs {
+        if attr.path().is_ident("save_pad") {
+            let lit: syn::LitInt = attr
+                .parse_args()
+                .expect("#[save_pad] expects an integer literal");
+            return Some(
+                lit.base10_parse::<usize>()
+                    .expect("#[save_pad] value must fit in a usize"),
             );
         }
     }
