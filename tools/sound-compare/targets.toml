@@ -107,7 +107,7 @@ the reference does not, as before."""
 [[target]]
 id = "donkeykong-discrete"
 machines = ["donkeykong"]
-device = "machines/src/donkeykong_sound.rs"
+device = "machines/src/tkg04/donkeykong_sound.rs"
 adapter = "donkeykong-discrete"
 status = "implemented-needs-validation"
 scenarios = ["donkeykong/walk", "donkeykong/jump", "donkeykong/stomp"]
@@ -120,7 +120,7 @@ than re-fitted."""
 [[target]]
 id = "donkeykongjunior-discrete"
 machines = ["donkeykongjunior"]
-device = "machines/src/donkeykongjunior_sound.rs"
+device = "machines/src/tkg04/donkeykongjunior_sound.rs"
 adapter = "donkeykongjunior-discrete"
 status = "implemented-needs-validation"
 scenarios = [
@@ -595,7 +595,7 @@ status = "partial"
 notes = """
 MODELED 2026-09-18. The MB8844 runs its own firmware (core/src/device/namco54.rs)
 and its three channels reach the summing amplifier through the ladders and
-band-passes in machines/src/namco_wsg_output.rs. Transcribed at
+band-passes in machines/src/namco/wsg_output.rs. Transcribed at
 docs/schematics/namco-54xx-explosion.md. Tracked as phosphor-emulator-uxi9.
 
 COMPARED AGAINST THE REFERENCE, which is what this row exists for, on Galaga's
@@ -699,7 +699,7 @@ This is the ONLY analog path these three boards have, and the row that used to
 put Scramble and Scobra on the Galaxian sound board was simply wrong. They run
 `KonamiSound`: a second Z80 with two AY-8910s behind an 8255 PPI, which is not a
 discrete board and belongs in this catalog only for the filters that follow it.
-Nothing had checked; `machines/src/scramble.rs` names the device in its imports."""
+Nothing had checked; `machines/src/galaxian/scramble.rs` names the device in its imports."""
 
 # ---------------------------------------------------------------------------
 # Unexamined: a machine exists, nobody has read its board's audio drawing
@@ -719,7 +719,7 @@ Nothing had checked; `machines/src/scramble.rs` names the device in its imports.
 [[target]]
 id = "williams-output"
 machines = ["joust", "robotron", "sinistar"]
-device = "machines/src/williams.rs"
+device = "machines/src/williams/board.rs"
 status = "partial"
 notes = """
 EXAMINED. D-8224-3006 sound board schematic, transcribed at
@@ -931,7 +931,7 @@ id = "namco-galaga-output"
 machines = ["digdug", "galaga", "xevious"]
 status = "partial"
 notes = """
-MODELED 2026-09-17 in machines/src/namco_wsg_output.rs, the stage Pac-Man got
+MODELED 2026-09-17 in machines/src/namco/wsg_output.rs, the stage Pac-Man got
 first, now shared: both ladders, the node's shunt and the coupling, with each
 board's bias arm as a constant. All three machines here are wired to it and each
 carries its own parameters.
@@ -1073,7 +1073,7 @@ id = "namco-mappy-output"
 machines = ["mappy", "digdug2"]
 status = "partial"
 notes = """
-MODELED 2026-10-10 in machines/src/namco_mappy.rs, as `MappyAudio` on the
+MODELED 2026-10-10 in machines/src/namco/mappy_board.rs, as `MappyAudio` on the
 DiscreteCircuit runtime, from the CPU board drawing (sheet 8-5, transcribed in
 docs/schematics/mappy-board.md).
 
@@ -1101,7 +1101,7 @@ id = "namco-superpac-output"
 machines = ["superpacman"]
 status = "partial"
 notes = """
-MODELED 2026-10-08 on the shared stage in machines/src/namco_wsg_output.rs, as
+MODELED 2026-10-08 on the shared stage in machines/src/namco/wsg_output.rs, as
 `BoardParams::SUPERPAC`, from the CPU board drawing (sheet 9-5, transcribed in
 docs/schematics/superpacman-board.md).
 
@@ -1136,7 +1136,7 @@ id = "namco-pac-output"
 machines = ["pacman", "mspacman"]
 status = "partial"
 notes = """
-MODELED 2026-09-17 in machines/src/namco_pac_sound.rs, on the DiscreteCircuit
+MODELED 2026-09-17 in machines/src/namco/wsg_output.rs, on the DiscreteCircuit
 runtime: both resistor ladders, C1, and the C46 coupling. The WSG's voices reach
 it as the two latch fields through `NamcoWsg::tick_voices`, because the product
 `sample * volume` is the one quantity this board never forms.
@@ -1149,7 +1149,7 @@ it had the largest error: A VOICE PLAYING ALONE CAME OUT 7.2 dB QUIET, and the
 shunt's corner ran at 8.95 kHz where the drawing gives 3.33 kHz at full volume,
 which on this board is squarely in the audible band rather than above it. Both are
 one topology change, described in the `namco-galaga-output` row and at `SLOT_DUTY`
-in machines/src/namco_wsg_output.rs, with duty cycles read off the sequencer PROM
+in machines/src/namco/wsg_output.rs, with duty cycles read off the sequencer PROM
 (`82s126.3m` here, the same part as the rest of the family).
 
 Ms. Pac-Man's spectral centroid fell 272 Hz and Pac-Man's 27 Hz over the committed
@@ -1648,7 +1648,7 @@ phosphor-emulator-4056."""
 [[target]]
 id = "gottlieb-output"
 machines = ["qbert", "qbertsqubes"]
-device = "machines/src/gottlieb.rs"
+device = "machines/src/gottlieb/board.rs"
 status = "partial"
 notes = """
 EXAMINED. Sound/Speech Assy. A6 schematic, transcribed at

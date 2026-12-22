@@ -86,14 +86,36 @@ not done until all six are swept:
 6. **`docs/`**, which cites implementation files by path and line
    (`machines/src/williams/board.rs:648`), sometimes as a Markdown link whose
    target needs the same edit as its text.
+7. **Tooling config that names source files as data.**
+   `tools/sound-compare/targets.toml` carries a `device = "machines/src/..."`
+   per row, and `docs/schematics/netlists/*.derive.toml` carries both a
+   `device` and an `out` that `netlist derive` *writes to*. A stale `out` does
+   not fail: it regenerates the moved file at its old path.
 
 The MCR pilot shipped a broken build once because the sweep stopped at `harness`,
 `tools` and `frontend` and forgot the crate's own test directory, where
 `clock_tree_test.rs` names boards by path. Worse, the first three moves all
 shipped with stale `docs/` paths, because nothing in the build or the test suite
-reads them: 25 references across 15 files had to be repaired afterward. Nothing
-checks this one for you, so grep for `machines/src/<oldname>.rs` across `docs/`
-before committing.
+reads them: 25 references across 15 files had to be repaired afterward. Category
+7 then went unnoticed for four moves on top of that, which is the stronger
+warning: a `device =` path in `targets.toml` is read by `sndcmp`, not by rustc,
+so williams, gottlieb, tkg04 and namco each shipped pointing at a file that no
+longer existed.
+
+Categories 6 and 7 are the ones nothing checks for you. Sweep them by existence
+rather than by eye, because a path that merely *looks* plausible still fails:
+
+```bash
+for p in $(sak fs grep -o 'machines/src/[a-z_0-9]*\.rs' \
+    tools/sound-compare/targets.toml docs/schematics/netlists/*.derive.toml \
+    | sak fs cut -d : -f 2- | sort -u); do
+  [ -f "$p" ] || echo "STALE $p"
+done
+```
+
+Strip the `line:` prefix with that `cut`, or every path is tested as
+`12:machines/src/x.rs`, nothing exists, and the check reports the whole file
+stale. A test that flags everything is as useless as one that flags nothing.
 
 ### Board audio goes with its board, not in an audio tree
 
