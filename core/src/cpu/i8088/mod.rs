@@ -515,9 +515,13 @@ pub(crate) enum InterruptType {
     Software = 2,
 }
 
-/// Fields are ordered to match the save-state serialization layout (version 1).
+/// Fields are ordered to match the save-state serialization layout (version 2).
 #[derive(Saveable)]
-#[save_version(1)]
+/// 2 added the prefetch queue, its length and `prefetch_ip`. A version 1 save
+/// has none of them, and loading one would leave the bus unit fetching from
+/// address zero, so the version is compared for equality and an older save is
+/// refused rather than read.
+#[save_version(2)]
 pub struct I8088 {
     // General-purpose registers (accessible as 16-bit or 8-bit halves)
     pub ax: u16,
@@ -712,10 +716,16 @@ pub struct I8088 {
 
     // -- BIU and prefetch queue --------------------------------------------
     /// The instruction queue, oldest byte first.
-    #[save_skip(default = [0; QUEUE_LEN])]
+    ///
+    /// Serialized, for the reason the 68000's queue is
+    /// (`phosphor-emulator-ltu8`): a part that prefetches has a full queue
+    /// between instructions, not an empty one, so a load that defaults it
+    /// spends fetches the run before the save had already spent.
     pub(crate) queue: [u8; QUEUE_LEN],
     /// How many bytes of `queue` are live.
-    #[save_skip(default)]
+    ///
+    /// Serialized with the queue it measures: a restored queue with a defaulted
+    /// length describes a machine that never existed.
     pub(crate) queue_len: u8,
     /// The address the BIU will fetch next.
     ///
@@ -724,7 +734,10 @@ pub struct I8088 {
     /// other way round, because the value the test vectors report as `ip` is
     /// the architectural one: `ip` trails, and this runs ahead of it by however
     /// many bytes are queued or already loaded.
-    #[save_skip(default)]
+    ///
+    /// Serialized, and of the three it is the one that cannot be defaulted:
+    /// zero does not mean "refill from `ip`", it means the bus unit fetches
+    /// from the bottom of the address space.
     pub(crate) prefetch_ip: u16,
     /// Which T-state of a bus cycle the part is in. `Ti` when none is running.
     ///

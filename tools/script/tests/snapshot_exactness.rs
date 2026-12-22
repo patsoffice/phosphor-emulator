@@ -229,28 +229,113 @@ fn a_mid_instruction_snapshot_still_restarts_the_instruction() {
     );
 }
 
-/// The same question on the one shipped I8088 board, because the comment this
-/// fix corrected cited that core's queue as its precedent. It has the same
-/// gap, and a worse one.
+/// Which registered machines restore exactly from a frame-boundary snapshot,
+/// and which do not.
 ///
-/// Q*Bert's i8088 skips `queue`, `queue_len` and `prefetch_ip`, and that last
-/// one is the part's real instruction pointer: the architectural `ip` is
-/// derived from it by subtracting the queue length, so defaulting it to zero
-/// does not merely cost a refill. It also skips the bus T-state (`t_cycle`,
-/// `ta`), so the subset that would fix it is not obvious the way the 68000's
-/// was.
+/// This is `ltu8`'s "check the other CPU cores for the same assumption" turned
+/// into something that keeps checking. A core that skips state carried across
+/// an instruction is invisible to `machines/tests/save_state_tests.rs`, which
+/// compares restores against each other, so without a sweep like this the next
+/// such core is found by accident years later, which is how the i8088 was
+/// found.
 ///
-/// **The divergence escapes the CPU**, which the 68000's never did: it reaches
-/// the sound CPU and then NVRAM, so a restored Q*Bert writes different bytes
-/// into battery-backed RAM within two frames. Nothing had noticed because
-/// `save_state_tests.rs` compares restores against each other, and they agree
-/// on being wrong together.
-///
-/// Left asserting the gap rather than fixed here, with its own issue, because
-/// guessing at a sufficient subset for a second core, mid-conversion to
-/// per-cycle, does not belong in the change that fixed the first.
+/// The expected list is spelled out rather than derived. Fixing a core makes
+/// this fail, which is the point: come and delete its row, and say in the
+/// commit which core got exact.
 #[test]
-fn the_i8088_board_diverges_and_the_divergence_reaches_nvram() {
+fn every_machine_is_surveyed_for_restore_exactness() {
+    // Machines whose frame-boundary restore is known to diverge. Everything
+    // else in the registry must come back exact.
+    //
+    // This is not a per-machine fault, it is a per-CPU one: a core that leaves
+    // state carried across an instruction out of its save format puts every
+    // board using it on this list. The 68000 was the first fixed, which is why
+    // no System 1 board is here; the Z80 boards were already exact and are not
+    // here either. What remains spans the M6502, M6809, M6800, I8035 and I8088
+    // families, and the i8088's own bus unit is the deepest of them.
+    //
+    // Tracked as phosphor-emulator-i8088-save-exactness-cjox, which this sweep
+    // has outgrown: the issue was filed about one core before the sweep showed
+    // how many share it.
+    const KNOWN: &[&str] = &[
+        "asteroids",
+        "asteroidsdeluxe",
+        "battlezone",
+        "burgertime",
+        "crystalcastles",
+        "dorunrun",
+        "foodfight",
+        "gyruss",
+        "joust",
+        "lunarlander",
+        "majorhavoc",
+        "majorhavocreturntovax",
+        "mariobros",
+        "missilecommand",
+        "mrdoscastle",
+        "mrdoswildride",
+        "qbert",
+        "qbertsqubes",
+        "robotron",
+        "satanshollow",
+        "sinistar",
+        "starwars",
+        "tapper",
+        "timepilot",
+        "toobin",
+        "zaxxon",
+    ];
+
+    let mut diverged: Vec<String> = Vec::new();
+    for entry in registry::all() {
+        let mut s = session_for(entry.name);
+        if s.save_state().is_none() {
+            continue;
+        }
+        s.mutate().expect("unlocked").run_frames(3).expect("frames");
+        let Ok(snapshot) = s.snapshot() else { continue };
+        let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
+        if !differing_fields(&mut s, &straight, &restored).is_empty() {
+            diverged.push(entry.name.to_string());
+        }
+    }
+
+    let expected: Vec<String> = KNOWN.iter().map(|m| m.to_string()).collect();
+    assert_eq!(
+        diverged, expected,
+        "the set of machines whose restore is inexact has changed. A machine \
+         that left the list got fixed, so delete its row and say in the commit \
+         which core got exact. A machine that joined it has a core skipping \
+         state carried across an instruction, which is this file's whole \
+         subject, and a new board inherits its core's place here"
+    );
+}
+
+/// What is left on the I8088 board after its queue was serialized, and what
+/// that bought.
+///
+/// Serializing the queue, its length and `prefetch_ip` **stopped the
+/// divergence escaping into NVRAM**, which is the part that mattered. Before
+/// it, a restored Q*Bert wrote a different byte into battery-backed RAM within
+/// two frames; now the drift stays inside the two CPUs.
+///
+/// `prefetch_ip` is why that mattered so much: it is the part's real
+/// instruction pointer, with the architectural `ip` derived from it by
+/// subtracting the queue length, so defaulting it to zero did not cost a
+/// refill, it pointed the bus unit at the bottom of the address space.
+///
+/// What remains is the bus unit: `t_cycle`, `ta`, the bus-status latches,
+/// `address_latch`, `data_bus`, `bus_req` and `fetch`, several of them behind
+/// payload-carrying enums the `Saveable` derive cannot take as they stand. The
+/// sound CPU's byte is plausibly downstream of the main one rather than its
+/// own fault, since the M6502 skips only four fields and does not prefetch, but
+/// that is untested either way.
+///
+/// So this pins the improvement and the remaining gap together: it fails if
+/// NVRAM starts diverging again, and it fails if the whole thing goes exact,
+/// and both are things to come and read about.
+#[test]
+fn the_i8088_divergence_no_longer_reaches_nvram() {
     let mut s = session_for("qbert");
     s.mutate().unwrap().run_frames(3).unwrap();
 
@@ -260,14 +345,18 @@ fn the_i8088_board_diverges_and_the_divergence_reaches_nvram() {
 
     assert!(
         !fields.is_empty(),
-        "the i8088 board now restores exactly, so its queue must have been \
-         serialized too: fold this into the tests above and delete it"
+        "the i8088 board now restores exactly, so the bus unit must have been \
+         serialized too: delete its rows from the survey above and fold this in"
     );
     assert!(
-        fields.iter().any(|f| f.contains("NVRAM")),
-        "the divergence used to reach NVRAM, which is what made this worse than \
-         the 68000's. If it no longer does, something improved and this test \
-         should say what: {}",
+        !fields.iter().any(|f| f.contains("NVRAM")),
+        "the divergence has reached battery-backed RAM again, which is the \
+         regression this fix exists to prevent: {}",
+        fields.join(", ")
+    );
+    assert!(
+        fields.iter().all(|f| f.contains("cpu")),
+        "the divergence is supposed to stay inside the two CPUs: {}",
         fields.join(", ")
     );
 }
