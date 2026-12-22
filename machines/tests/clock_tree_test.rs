@@ -272,7 +272,7 @@ fn the_migrated_dividers_kept_their_ratios() {
         // sound 6502 at master/4, was ClockDivider::new(1, 4)
         (
             "atari_system1",
-            phosphor_machines::atari_system1::clock_tree(),
+            phosphor_machines::atari::system1::board::clock_tree(),
             Clk::SoundCpu,
             (1, 4),
         ),

@@ -4,7 +4,7 @@
 //! shared hardware (the MC68010, the M6502 sound board, the Slapstic, the
 //! EEPROM, and the tilemap + motion-object video pipeline) lives in
 //! [`AtariSystem1Board`], and the machine around it is the wrapper every
-//! System 1 cartridge shares (`atari_system1_machine`). This module adds only
+//! System 1 cartridge shares (`atari::system1::machine`). This module adds only
 //! Skyhook's ROM manifest and loader. The cartridge hardware is Marble's: its
 //! slapstic chip (137412-103), and its 45-degree-mounted **trackball** ports at
 //! `0xF20000`, which are [`MarbleTrackballs`] itself rather than a copy.
@@ -51,10 +51,10 @@
 
 use phosphor_core::core::machine::InputControl;
 
-use crate::atari_system1::AtariSystem1Board;
-use crate::atari_system1_machine::{System1, System1Cartridge, impl_system1_delegation};
+use crate::atari::system1::board::AtariSystem1Board;
+use crate::atari::system1::machine::{System1, System1Cartridge, impl_system1_delegation};
+use crate::atari::system1::marblemadness::{MARBLE_CONTROLS, MarbleTrackballs};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::marblemadness::{MARBLE_CONTROLS, MarbleTrackballs};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -257,7 +257,7 @@ impl System1Cartridge for Skyhook {
         // yet, so a set without the Marble alpha ROM keeps the blank font
         // (all pen 0, transparent) and still boots. Drop the real dump in
         // and it applies itself with no code change.
-        match crate::marblemadness::MARBLE_ALPHA_ROM.load(rom_set) {
+        match crate::atari::system1::marblemadness::MARBLE_ALPHA_ROM.load(rom_set) {
             Ok(alpha) => board.load_alpha(&alpha),
             Err(RomLoadError::MissingFile(_)) => {}
             Err(other) => return Err(other),
@@ -311,16 +311,16 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_system1::{self, Region, VBLANK_SCANLINE};
-    use crate::atari_system1_machine::{INPUT_START1, System1Ports};
-    use crate::marblemadness::{CTRL_P1_TRACK_X, CTRL_P1_TRACK_Y};
+    use crate::atari::system1::board::{self, Region, VBLANK_SCANLINE};
+    use crate::atari::system1::machine::{INPUT_START1, System1Ports};
+    use crate::atari::system1::marblemadness::{CTRL_P1_TRACK_X, CTRL_P1_TRACK_Y};
     use phosphor_core::core::BusMaster;
     use phosphor_core::core::machine::{
         InputConfigurable, InputEvent, InputId, MachineCore, SaveState,
     };
     use phosphor_core::cpu::m68000::M68kVariant;
 
-    const TIMING: phosphor_core::core::TimingConfig = atari_system1::TIMING;
+    const TIMING: phosphor_core::core::TimingConfig = board::TIMING;
     const M: BusMaster = BusMaster::Cpu(0);
 
     /// `files` plus a blank chip for every tile ROM [`SKYHOOK_TILE_ROM`]

@@ -2,7 +2,7 @@
 //!
 //! Road Runner shares all of the System 1 hardware in [`AtariSystem1Board`] with
 //! Marble Madness, and the machine around it is the wrapper every System 1
-//! cartridge shares (`atari_system1_machine`). This module contributes the
+//! cartridge shares (`atari::system1::machine`). This module contributes the
 //! cartridge: Road Runner's ROM manifest, its slapstic chip (137412-108), the
 //! fact that its sound board carries speech (a TMS5220 behind a VIA6522,
 //! currently stubbed), and its joystick ports.
@@ -20,8 +20,8 @@ use phosphor_core::core::machine::{
 };
 use phosphor_core::device::adc0809::Adc0809;
 
-use crate::atari_system1::{ALPHA_LAYOUT, ALPHA_TILE_COUNT, AtariSystem1Board};
-use crate::atari_system1_machine::{
+use crate::atari::system1::board::{ALPHA_LAYOUT, ALPHA_TILE_COUNT, AtariSystem1Board};
+use crate::atari::system1::machine::{
     INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1, System1Cartridge, System1Ports,
     impl_system1_delegation,
 };
@@ -376,7 +376,7 @@ fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
 // ---------------------------------------------------------------------------
 
 // Start 1 and 2, service and coin are the motherboard's, shared by every
-// System 1 cartridge (see `atari_system1_machine`). On Road Runner the two
+// System 1 cartridge (see `atari::system1::machine`). On Road Runner the two
 // start buttons double as Left Hop and Right Hop in play.
 
 /// Analog-joystick direction keys (keyboard fallback for the Hall-effect stick).
@@ -798,7 +798,7 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_system1::Region;
+    use crate::atari::system1::board::Region;
     use phosphor_core::core::Bus;
     use phosphor_core::core::machine::{InputConfigurable, MachineCore, SaveState};
     use phosphor_core::cpu::m68000::M68kVariant;

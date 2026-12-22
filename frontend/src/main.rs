@@ -790,7 +790,7 @@ mod tests {
     /// through `boot_resolve(..., no_verify = true)`.
     #[test]
     fn no_verify_boots_modified_roms_strict_rejects_them() {
-        use phosphor_machines::marblemadness::{
+        use phosphor_machines::atari::system1::marblemadness::{
             MARBLE_ALPHA_ROM, MARBLE_PROGRAM_ROM, MARBLE_PROM, MARBLE_SOUND_ROM, MARBLE_TILE_ROM,
         };
 

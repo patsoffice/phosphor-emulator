@@ -1487,7 +1487,7 @@ impl MachineCore for IrobotSystem {
         "irobot"
     }
 
-    crate::machine_clock_declaration!(TIMING, crate::irobot::clock_tree);
+    crate::machine_clock_declaration!(TIMING, crate::atari::irobot::clock_tree);
 }
 
 impl SaveState for IrobotSystem {

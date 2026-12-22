@@ -469,7 +469,7 @@ rather than resolved."""
 [[target]]
 id = "atari-system1-audio"
 machines = ["marblemadness", "roadrunner", "skyhook"]
-device = "machines/src/atari_system1_sound.rs"
+device = "machines/src/atari/system1/sound.rs"
 status = "implemented-unvalidated"
 notes = """
 THE REASON THIS FILE EXISTS. An implemented discrete device with no adapter, no
@@ -1381,7 +1381,7 @@ gap in the way Pac-Man's is, because nothing establishes what the board did."""
 [[target]]
 id = "irobot-output"
 machines = ["irobot"]
-device = "machines/src/irobot.rs"
+device = "machines/src/atari/irobot.rs"
 status = "partial"
 notes = """
 MODELED under phosphor-emulator-2u1j, as far as the connector. The four chips
@@ -1825,12 +1825,12 @@ checked. The schematics are a separate Drawing Package Supplement."""
 [[target]]
 id = "toobin-output"
 machines = ["toobin"]
-device = "machines/src/atari_jsa.rs"
+device = "machines/src/atari/jsa.rs"
 status = "partial"
 notes = """
 EXAMINED AND BUILT FROM THE DRAWING. Transcribed at
 docs/schematics/toobin-audio-output.md from SP-320 sheets 21 and 22, and
-machines/src/atari_jsa.rs now implements the output stage rather than a wire
+machines/src/atari/jsa.rs now implements the output stage rather than a wire
 with two volume taps on it. `partial` and not higher because the board is
 stereo and the model downmixes to mono, and because nothing has been compared
 against a reference.

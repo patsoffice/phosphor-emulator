@@ -96,7 +96,7 @@ Four properties of the bare board make this work:
 
 ## Board facts the tests are derived from
 
-All from `machines/src/atari_system1.rs` and `machines/src/roadrunner.rs`.
+All from `machines/src/atari/system1/board.rs` and `machines/src/atari/system1/roadrunner.rs`.
 
 | Quantity | Value | Source |
 |---|---|---|
@@ -902,10 +902,10 @@ Tracked as `phosphor-emulator-roadrunner-video-conformance-wfop`.
 
 ## References
 
-- `machines/src/atari_system1.rs` - memory map `:553-605`, `begin_scanline`
+- `machines/src/atari/system1/board.rs` - memory map `:553-605`, `begin_scanline`
   `:1128`, `read_f60000` `:764`, `timer_irq_at_scanline` `:797`,
   `advance_watchdog` `:1195`, bus decode `:1271`, `:1300`
-- `machines/src/roadrunner.rs` - `run_frame` `:765`, `reset` `:780`
+- `machines/src/atari/system1/roadrunner.rs` - `run_frame` `:765`, `reset` `:780`
 - `core/src/core/address_space32.rs:466` - `debug_poke`, the loading mechanism
 - `core/src/cpu/m68000/mod.rs:443` - `reset`, the vector fetch
 - `core/src/cpu/m68000/README.md` - the 68010 format $0 exception frame

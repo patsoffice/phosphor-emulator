@@ -17,7 +17,7 @@
 use std::path::Path;
 
 use phosphor_core::core::machine::{MachineCore, Renderable};
-use phosphor_machines::marblemadness::MarbleSystem;
+use phosphor_machines::atari::system1::marblemadness::MarbleSystem;
 use phosphor_machines::rom_loader::RomSet;
 
 fn main() {

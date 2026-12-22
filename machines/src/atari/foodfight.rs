@@ -7,7 +7,7 @@
 //! sprites. This module exists primarily to exercise the `M68000` core inside a
 //! full board — see `core/src/cpu/m68000/`.
 //!
-//! Structurally this mirrors [`crate::crystalcastles`] (single Atari CPU + POKEY +
+//! Structurally this mirrors [`crate::atari::crystalcastles`] (single Atari CPU + POKEY +
 //! analog stick + NVRAM + GfxCache sprite decode), swapping `AddressSpace16` →
 //! `AddressSpace32`, the 6502 → `M68000`, and the bitmap pipeline → a tilemap +
 //! sprite pipeline.
@@ -1478,7 +1478,7 @@ impl InputConfigurable for FoodFightSystem {
 }
 
 impl MachineCore for FoodFightSystem {
-    crate::machine_core_metadata!("foodfight", TIMING, crate::foodfight::clock_tree);
+    crate::machine_core_metadata!("foodfight", TIMING, crate::atari::foodfight::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;

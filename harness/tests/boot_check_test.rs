@@ -445,7 +445,7 @@ fn toobin_runs_its_sound_board_and_makes_sound() {
         AudioSource, InputConfigurable, InputEvent, InputId, MachineCore,
     };
 
-    let mut sys = phosphor_machines::toobin::ToobinSystem::new();
+    let mut sys = phosphor_machines::atari::toobin::ToobinSystem::new();
     sys.load_rom_set(&rom_set).expect("toobin ROM load");
     sys.reset();
 

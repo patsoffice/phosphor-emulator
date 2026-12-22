@@ -2,7 +2,7 @@
 
 What I, Robot's CPU board does between its quad-POKEY and the cabinet. Read for
 `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide audit. The
-model is `machines/src/irobot.rs`.
+model is `machines/src/atari/irobot.rs`.
 
 Notable for being the first board in this sweep where a constant the model
 already had turned out to be **right**, and for a reason nobody had written down.

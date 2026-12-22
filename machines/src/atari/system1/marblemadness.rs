@@ -8,7 +8,7 @@
 //! chip (137412-103), and its 45°-mounted **trackball** input at `0xF20000`.
 //!
 //! The machine itself is the System 1 wrapper every cartridge shares
-//! (`atari_system1_machine`); this module supplies the cartridge: its ROMs and
+//! (`atari::system1::machine`); this module supplies the cartridge: its ROMs and
 //! [`MarbleTrackballs`], the ports that intercept the trackball (and the unused
 //! joystick/ADC window) ahead of the board. Skyhook uses the same ports.
 
@@ -19,8 +19,8 @@ use phosphor_core::core::machine::{
 };
 use phosphor_core::core::{BusMaster, select_byte};
 
-use crate::atari_system1::AtariSystem1Board;
-use crate::atari_system1_machine::{
+use crate::atari::system1::board::AtariSystem1Board;
+use crate::atari::system1::machine::{
     INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1, System1Cartridge, System1Ports,
     impl_system1_delegation,
 };
@@ -359,7 +359,7 @@ fn assemble_maincpu_image(chips: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 // Start 1 and 2, service and coin are the motherboard's, shared by every
-// System 1 cartridge: see `atari_system1_machine`.
+// System 1 cartridge: see `atari::system1::machine`.
 
 /// P1 trackball direction keys (the keyboard way to roll the ball).
 pub const INPUT_P1_TRACK_LEFT: u8 = 4;
@@ -790,7 +790,7 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_system1::{
+    use crate::atari::system1::board::{
         self, GfxBank, Region, VBLANK_SCANLINE, build_tile_gfx, irgb4444_to_rgb,
     };
     use phosphor_core::core::machine::{
@@ -800,7 +800,7 @@ mod tests {
     use phosphor_core::cpu::m68000::M68kVariant;
     use phosphor_core::gfx::decode::GfxCache;
 
-    const TIMING: phosphor_core::core::TimingConfig = atari_system1::TIMING;
+    const TIMING: phosphor_core::core::TimingConfig = board::TIMING;
 
     /// A supervisor data read, which is what the CPU drives when it touches the
     /// slapstic window for an operand. The chip decodes address lines only, so
@@ -824,7 +824,7 @@ mod tests {
         }
     }
 
-    /// The W4 tests on `atari_system1` drive `begin_scanline` by hand, which
+    /// The W4 tests on `board` drive `begin_scanline` by hand, which
     /// proves nothing about whether the frame loop ever calls it. This walks the
     /// real `tick` and `run_scanlines` paths, and lives here because the bus
     /// view they take is the game wrapper's.
@@ -875,7 +875,7 @@ mod tests {
         // And the hoisted loop a whole frame actually runs through draws too.
         {
             let (cpu, mut bus) = sys.split();
-            atari_system1::run_scanlines(cpu, &mut bus, TIMING.cycles_per_scanline);
+            board::run_scanlines(cpu, &mut bus, TIMING.cycles_per_scanline);
         }
         assert_eq!(px(&sys, 0, 1), GREEN, "run_scanlines() draws row 1");
     }
@@ -1035,7 +1035,7 @@ mod tests {
             3,
             "folded on the frame's first cycle"
         );
-        for _ in 1..atari_system1::TIMING.cycles_per_frame() {
+        for _ in 1..board::TIMING.cycles_per_frame() {
             stepped.step_cycle();
         }
         assert_eq!(

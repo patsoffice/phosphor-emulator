@@ -56,7 +56,7 @@ one-scanline resolution.
 The motion-object list carries timer entries: an entry whose second word is
 `$FFFF` is not a sprite, it is a request to raise IRQ3 when the beam reaches that
 entry's Y position (`atarisy1_v.cpp:411`, `atarisy1r_state::update_timers`, and
-`machines/src/atari_system1.rs:683` on our side). `int3_callback` asserts IRQ3
+`machines/src/atari/system1/board.rs:683` on our side). `int3_callback` asserts IRQ3
 and schedules `int3off_callback` one scan period later, so the line is high for
 exactly one scanline (`atarisy1_v.cpp:362-384`). The CPU can read that state back
 at `$2E0000` bit 7 (`int3state_r`, `:394`).
@@ -182,7 +182,7 @@ and nothing else.
   `atari/foodf.cpp` `:322-341`; `dataeast/btime.cpp` `:1030`, `:1258`;
   `namco/galaga.cpp` `:786-799`; `gottlieb/gottlieb.cpp` `gottlieb_base_map`;
   `universal/mrdo.cpp` `main_map`
-- Ours: `machines/src/atari_system1.rs:683` (`timer_irq_at_scanline`),
+- Ours: `machines/src/atari/system1/board.rs:683` (`timer_irq_at_scanline`),
   `machines/src/namco/galaga_board.rs:684`, `machines/src/mcr/mcr2.rs:380`
 - [`raster-sampling-fidelity.md`](raster-sampling-fidelity.md) W3, for the board
   list and the latch-versus-live question this feeds

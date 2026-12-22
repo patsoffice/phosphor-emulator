@@ -82,7 +82,7 @@ struct Speech {
     tms: Tms5220,
     /// The board's clock tree, stepped in *sound-CPU* cycles.
     ///
-    /// The declaration in [`clock_tree`](crate::atari_system1::clock_tree) is
+    /// The declaration in [`clock_tree`](crate::atari::system1::board::clock_tree) is
     /// the same one the registry test checks; only the reference differs.
     /// `set_step_domain` renominates the sound 6502 as the domain ratios are
     /// expressed against, because that is what this section's loop counts in:
@@ -99,7 +99,7 @@ struct Speech {
 
 impl Speech {
     fn new() -> Self {
-        let mut clocks = crate::atari_system1::clock_tree();
+        let mut clocks = crate::atari::system1::board::clock_tree();
         let sound = clocks.find(Clk::SoundCpu).expect("declared sound domain");
         clocks.set_step_domain(sound);
         let tms_dom = clocks.find(Clk::Speech).expect("declared speech domain");

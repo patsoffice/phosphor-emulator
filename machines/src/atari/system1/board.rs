@@ -15,7 +15,7 @@
 //! | `System I Main PCB Schematic Diagram`, SP-277 1st printing, sheet 9A | `arcade-museum.com/manuals-videogames/A/Atari-System-1-SP277-1st-Printing.pdf` | PDF p17, read |
 //! | same package, sheet 8B | same | PDF p16, read at the block level |
 //!
-//! Read 2026-08-28 from a 400 dpi render. Transcribed in the `atari_system1`
+//! Read 2026-08-28 from a 400 dpi render. Transcribed in the `atari/system1`
 //! section of
 //! [`docs/schematics/sprite-list-scan.md`](../../docs/schematics/sprite-list-scan.md).
 //!
@@ -48,7 +48,7 @@
 //! applied here; and the rest of the package, including all of the sound board.
 //!
 //! This module owns everything that is identical across the catalog (Marble
-//! Madness, Road Runner, …). A per-game wrapper (see [`crate::marblemadness`]) holds
+//! Madness, Road Runner, …). A per-game wrapper (see [`crate::atari::system1::marblemadness`]) holds
 //! only the cartridge ROM manifest, the slapstic chip id, and the game's own
 //! input ports; its [`Bus`] intercepts those ports and forwards the rest to the
 //! board's [`bus_read`](AtariSystem1Board::bus_read)/[`bus_write`](AtariSystem1Board::bus_write),
@@ -99,7 +99,7 @@ use phosphor_core::device::slapstic::{Slapstic, SlapsticEvent};
 use phosphor_core::gfx::decode::{GfxCache, GfxLayout, decode_gfx};
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
 
-use crate::atari_system1_sound::AtariSystem1Sound;
+use crate::atari::system1::sound::AtariSystem1Sound;
 use crate::scanline::ScanlineDriven;
 
 // ---------------------------------------------------------------------------

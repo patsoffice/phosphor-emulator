@@ -774,82 +774,67 @@ pub use support::{disasm_registry, gfx_registry, registry, rom_loader, simple_sy
 pub(crate) use support::{input_defaults, scanline};
 
 pub mod atari;
-pub mod atari_jsa;
-
-pub mod atari_system1;
-pub(crate) mod atari_system1_machine;
-pub mod atari_system1_sound;
 
 pub mod btime;
 pub mod burgertime;
 pub mod congo_bongo;
 pub mod congo_sound;
-pub mod crystalcastles;
 
 pub mod docastle;
 
-pub mod foodfight;
 pub mod galaxian;
 pub mod gottlieb;
 
 pub mod gridlee;
 pub mod gyruss;
 pub mod gyruss_sound;
-pub mod irobot;
 
-pub mod marblemadness;
 pub mod mario_bros;
 pub mod mario_sound;
 pub mod mcr;
-pub mod missile_command;
 
 pub mod mrdo;
 pub mod namco;
 
-pub mod roadrunner;
-
 pub mod sega_zaxxon;
-
-pub mod skyhook;
 
 pub mod timepilot;
 pub mod timepilot_sound;
 pub mod tkg04;
 
-pub mod toobin;
 pub mod williams;
 
 pub mod zaxxon;
 pub mod zaxxon_sound;
 
+pub use atari::crystalcastles::CrystalCastlesSystem;
+pub use atari::foodfight::FoodFightSystem;
+pub use atari::irobot::IrobotSystem;
+pub use atari::missile_command::MissileCommandSystem;
+pub use atari::system1::board::AtariSystem1Board;
+pub use atari::system1::marblemadness::MarbleSystem;
+pub use atari::system1::roadrunner::RoadRunnerSystem;
+pub use atari::system1::skyhook::SkyhookSystem;
 pub use atari::vector::asteroids::AsteroidsSystem;
 pub use atari::vector::asteroidsdeluxe::AsteroidsDeluxeSystem;
 pub use atari::vector::dvg::AtariDvgBoard;
 pub use atari::vector::lunarlander::LunarLanderSystem;
 pub use atari::vector::quantum::QuantumSystem;
 pub use atari::vector::tempest::TempestSystem;
-pub use atari_system1::AtariSystem1Board;
 pub use burgertime::BurgertimeSystem;
-pub use crystalcastles::CrystalCastlesSystem;
-pub use foodfight::FoodFightSystem;
 pub use galaxian::board::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
 pub use gridlee::GridleeSystem;
-pub use irobot::IrobotSystem;
-pub use marblemadness::MarbleSystem;
 pub use mario_bros::MarioBrosSystem;
 pub use mcr::satans_hollow::SatansHollowSystem;
-pub use missile_command::MissileCommandSystem;
 pub use namco::digdug::DigDugSystem;
 pub use namco::mspacman::MsPacmanSystem;
 pub use namco::pacman::PacmanSystem;
 pub use namco::xevious::XeviousSystem;
-pub use roadrunner::RoadRunnerSystem;
 pub use simple_system::{
     Simple6502System, Simple6800System, Simple6809System, SimpleI8035System, SimpleI8088System,
     SimpleSystem, SimpleSystem32, SimpleZ80System,
 };
-pub use skyhook::SkyhookSystem;
 pub use tkg04::donkey_kong::DkongSystem;
 pub use tkg04::donkey_kong_jr::DkongJrSystem;
 pub use williams::joust::JoustSystem;

@@ -2,7 +2,7 @@
 
 What Atari's Crystal Castles PCB does between its two POKEYs and the cabinet.
 Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide
-audit. The model is `machines/src/crystalcastles.rs`.
+audit. The model is `machines/src/atari/crystalcastles.rs`.
 
 This one confirms more than it refutes. The two POKEYs are mixed **1:1**, which
 is `samples1 + samples2`; the coupling capacitor the model's comment reasons

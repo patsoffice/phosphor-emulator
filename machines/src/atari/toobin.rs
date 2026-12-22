@@ -20,7 +20,7 @@
 //! this module fills is presented through [`Orientation::ROT270`].
 //!
 //! The sound board is Atari's Stand-Alone Audio PCB (a 6502 with a YM2151, a
-//! POKEY and a speech socket), modeled in [`crate::atari_jsa`] as [`AtariJsa1`]
+//! POKEY and a speech socket), modeled in [`crate::atari::jsa`] as [`AtariJsa1`]
 //! and driven from this board's `sound_w`/`sound_r`.
 //!
 //! # Schematics
@@ -87,7 +87,7 @@ use phosphor_core::cpu::m68000::{M68kVariant, M68000};
 use phosphor_core::gfx::decode::{GfxCache, GfxLayout, decode_gfx};
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
 
-use crate::atari_jsa::{AtariJsa1, JsaPokey};
+use crate::atari::jsa::{AtariJsa1, JsaPokey};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::scanline::ScanlineDriven;

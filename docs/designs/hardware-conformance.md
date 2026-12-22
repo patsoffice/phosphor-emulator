@@ -188,7 +188,7 @@ cargo run -p phosphor-disasm --bin disasm -- gfxview \
     --machine roadrunner --region alpha --cols 16 --scale 4 /path/to/roms
 ```
 
-Two codes are traps, and both are recorded in `machines/src/atari_system1.rs`
+Two codes are traps, and both are recorded in `machines/src/atari/system1/board.rs`
 beside `alpha_hex_code`. Code `0x20` is a **solid block** rather than a space,
 so blanks are code 0, which is also what clearing alpha RAM paints. And codes
 `0x01-0x1A` are a **second A-Z alphabet**, which is the one the CI-safe suite's

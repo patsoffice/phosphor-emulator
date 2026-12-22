@@ -2,7 +2,7 @@
 
 What Atari's Food Fight game PCB does between its three POKEYs and the cabinet.
 Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide
-audit. The model is `machines/src/foodfight.rs`.
+audit. The model is `machines/src/atari/foodfight.rs`.
 
 Two results, and they point in opposite directions. The **mixing law is
 confirmed**: three equal 330k legs, so the model's `/ 3.0` is the board's

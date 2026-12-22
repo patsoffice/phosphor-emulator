@@ -28,8 +28,8 @@
 //!   `phosphor-emulator-raster-sampling-6kae.3`; see [`KNOWN_DEFECTS`].
 
 use phosphor_core::core::machine::FrontendMachine;
+use phosphor_machines::atari::system1::roadrunner::RoadRunnerSystem;
 use phosphor_machines::registry;
-use phosphor_machines::roadrunner::RoadRunnerSystem;
 
 mod common;
 

@@ -31,8 +31,8 @@
 
 use phosphor_core::core::machine::FrontendMachine;
 use phosphor_core::gfx::GfxLayout;
+use phosphor_machines::atari::toobin::{ALPHA_LAYOUT, MO_LAYOUT, PLAYFIELD_LAYOUT, ToobinSystem};
 use phosphor_machines::registry;
-use phosphor_machines::toobin::{ALPHA_LAYOUT, MO_LAYOUT, PLAYFIELD_LAYOUT, ToobinSystem};
 
 mod common;
 

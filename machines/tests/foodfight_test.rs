@@ -8,7 +8,7 @@ use phosphor_core::core::BusMaster;
 use phosphor_core::core::machine::{
     AudioSource, InputConfigurable, InputEvent, InputId, MachineCore, Nvram, Renderable, SaveState,
 };
-use phosphor_machines::foodfight::{
+use phosphor_machines::atari::foodfight::{
     FoodFightSystem, INPUT_COIN1, INPUT_P1_LEFT, INPUT_P1_THROW, INPUT_START1,
 };
 use phosphor_machines::rom_loader::RomSet;

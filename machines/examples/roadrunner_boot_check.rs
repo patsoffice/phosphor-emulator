@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use phosphor_core::core::machine::{MachineCore, Renderable};
-use phosphor_machines::roadrunner::RoadRunnerSystem;
+use phosphor_machines::atari::system1::roadrunner::RoadRunnerSystem;
 use phosphor_machines::rom_loader::RomSet;
 
 fn main() {

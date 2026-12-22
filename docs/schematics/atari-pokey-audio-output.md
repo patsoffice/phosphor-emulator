@@ -2,7 +2,7 @@
 
 What two Atari POKEY games do between the chip and the cabinet. Read for
 `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide audit. The
-models are `machines/src/missile_command.rs` and `machines/src/atari/vector/tempest.rs`.
+models are `machines/src/atari/missile_command.rs` and `machines/src/atari/vector/tempest.rs`.
 
 They are in the catalog as two rows and they turn out to share the second half of
 the path: the same **Regulator/Audio II PCB, 035435-02**, at two revisions. What

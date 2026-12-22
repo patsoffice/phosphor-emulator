@@ -27,7 +27,7 @@ use phosphor_core::core::save_state::Saveable;
 use phosphor_core::core::{Bus, Bus16, BusMaster, BusSignals};
 use phosphor_core::cpu::m68000::M68000;
 
-use crate::atari_system1::{AtariSystem1Board, AtariSystem1Bus};
+use crate::atari::system1::board::{AtariSystem1Board, AtariSystem1Bus};
 use crate::rom_loader::{RomLoadError, RomSet};
 use crate::set_bit_active_low;
 
@@ -293,7 +293,7 @@ impl<C: System1Cartridge> System1<C> {
     /// `run_frame` does.
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        crate::atari_system1::tick(cpu, &mut bus);
+        crate::atari::system1::board::tick(cpu, &mut bus);
         let mask = AtariSystem1Board::instruction_boundaries(&self.cpu, &self.board.sound);
         if self.board.at_frame_start() {
             self.end_frame();
@@ -361,7 +361,7 @@ impl<C: System1Cartridge> Default for System1<C> {
 /// bus); DebugTrace reads the board map's write-event ring.
 macro_rules! impl_system1_delegation {
     ($type:ty) => {
-        $crate::impl_board_renderable!($type, board, $crate::atari_system1::TIMING);
+        $crate::impl_board_renderable!($type, board, $crate::atari::system1::board::TIMING);
         $crate::impl_board_audio!($type, board);
         $crate::impl_map_debug_trace!($type, board.map);
     };
@@ -378,7 +378,7 @@ impl<C: System1Cartridge> MachineDebug for System1<C> {
         Some(self)
     }
     fn cycles_per_frame(&self) -> u64 {
-        crate::atari_system1::TIMING.cycles_per_frame()
+        crate::atari::system1::board::TIMING.cycles_per_frame()
     }
     fn debug_tick(&mut self) -> u32 {
         self.step_cycle()
@@ -391,14 +391,14 @@ impl<C: System1Cartridge> MachineDebug for System1<C> {
 impl<C: System1Cartridge> MachineCore for System1<C> {
     crate::machine_core_metadata!(
         C::MACHINE_ID,
-        crate::atari_system1::TIMING,
-        crate::atari_system1::clock_tree
+        crate::atari::system1::board::TIMING,
+        crate::atari::system1::board::clock_tree
     );
 
     fn run_frame(&mut self) {
         {
             let (cpu, mut bus) = self.split();
-            crate::atari_system1::run_frame(cpu, &mut bus);
+            crate::atari::system1::board::run_frame(cpu, &mut bus);
         }
         self.end_frame();
     }

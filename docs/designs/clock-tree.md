@@ -19,7 +19,7 @@ The codebase already knows this. Every board's timing block documents its
 crystal in a comment:
 
 ```rust
-// machines/src/crystalcastles.rs:338          // machines/src/tkg04/board.rs:45
+// machines/src/atari/crystalcastles.rs:338          // machines/src/tkg04/board.rs:45
 // Master clock: 10 MHz XTAL             // Master clock:  61.44 MHz
 // CPU clock: 10 MHz / 8 = 1.25 MHz      // CPU clock:     61.44 / 5 / 4 = 3.072 MHz
 // Pixel clock: 10 MHz / 2 = 5 MHz       // Pixel clock:   61.44 / 10 = 6.144 MHz

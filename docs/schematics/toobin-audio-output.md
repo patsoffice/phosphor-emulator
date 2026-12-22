@@ -2,7 +2,7 @@
 
 What Atari's Stand-Alone Audio PCB does between its YM2151, POKEY and speech
 socket and the cabinet. Read for `phosphor-emulator-fuqb.1`. The model is
-`machines/src/atari_jsa.rs`, shared by every JSA-I game, of which Toobin' is the
+`machines/src/atari/jsa.rs`, shared by every JSA-I game, of which Toobin' is the
 only one in the registry today.
 
 Three results.

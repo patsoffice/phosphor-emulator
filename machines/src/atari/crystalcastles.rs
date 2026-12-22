@@ -1445,7 +1445,7 @@ impl MachineCore for CrystalCastlesSystem {
         "crystalcastles"
     }
 
-    crate::machine_clock_declaration!(TIMING, crate::crystalcastles::clock_tree);
+    crate::machine_clock_declaration!(TIMING, crate::atari::crystalcastles::clock_tree);
 }
 
 impl SaveState for CrystalCastlesSystem {

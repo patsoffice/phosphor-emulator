@@ -87,7 +87,7 @@ including PC and A7" as emulator features Phosphor does not expose. For
 |---|---|
 | Real snapshot and restore (not replay) | **Exists.** `DebugSession::save_state` / `load_state` (`tools/script/src/session.rs:682`, `:1291`) over `core::save_state`: CPU registers, CPU-writable RAM regions, device state, CRC trailer. |
 | Register writes including `pc`, `a7`, `sr` | **Exists** in script (`session.rs:1003`), waiting for an instruction boundary first. Implemented in core by the M68000 only (`core/src/cpu/m68000/mod.rs:1814`); the default errors (`core/src/core/debug.rs:204`). The 68010 is a variant of that same type (`M68kVariant::M68010`, `mod.rs:55`), so it is covered. |
-| I/O write observation with device attribution | **Exists.** `bus_write` calls `watch_write` before the address decode (`machines/src/atari_system1.rs:1779`), so every write the 68010 makes is watchable and trace-recordable, I/O included. This matters more than it first appears: see [Asymmetric effects](#asymmetric-effects). |
+| I/O write observation with device attribution | **Exists.** `bus_write` calls `watch_write` before the address decode (`machines/src/atari/system1/board.rs:1779`), so every write the 68010 makes is watchable and trace-recordable, I/O included. This matters more than it first appears: see [Asymmetric effects](#asymmetric-effects). |
 | Stopping a planted call | **Exists.** `run_until` (`session.rs:1074`), whose doc comment already describes a planted call and names `set_reg` as the setup half. |
 | Proof it works on real hardware | **Exists.** `tools/script/tests/set_reg.rs:58` plants a PC and runs a routine on a real System 1 board, with no ROMs, in CI, including the ordering detail that matters: `sr` masked before the PC moves. |
 | Effect set by comparison | **Absent everywhere.** This is the real work. |
@@ -115,7 +115,7 @@ Effect identity is the thing asserted.
 But "the two runs leave the machine in identical state" is **not** assertable,
 and an early draft of this design proposed exactly that as a one-`memcmp` pass
 criterion. It does not work. On System 1 the board saves four things that
-advance with cycles (`machines/src/atari_system1.rs:685-699`):
+advance with cycles (`machines/src/atari/system1/board.rs:685-699`):
 
 ```rust
 #[save(id = 13)] pub(crate) sound: AtariSystem1Sound,   // 6502 + POKEY + YM2151
@@ -154,7 +154,7 @@ forced the consumer to choose between a lying suite and a crying-wolf one.
 **Must match.**
 
 * The writable RAM regions. `#[save(id = 1)] map: AddressSpace32`
-  (`machines/src/atari_system1.rs:580`) is the only cycle-independent chunk on
+  (`machines/src/atari/system1/board.rs:580`) is the only cycle-independent chunk on
   that board.
 * The contractual registers, read by name from `regs()`. Deliberately not from
   the snapshot: the CPU chunk is flat bytes, so it cannot be asked for "D2
@@ -241,7 +241,7 @@ That third list is the dangerous one, for two reasons.
 First, **it is per field, not per chunk.** An earlier draft proposed deriving it
 by enumerating the board's save chunks and subtracting the RAM chunk. That is
 too coarse, and the sound board is the counterexample: `soundlatch` and
-`command_pending` (`machines/src/atari_system1_sound.rs:289`, `:291`) are the
+`command_pending` (`machines/src/atari/system1/sound.rs:289`, `:291`) are the
 contractual inter-CPU interface, while the 6502, POKEY, YM2151 and `clock` in
 the same chunk all advance with cycles. One chunk, both classifications.
 
@@ -324,7 +324,7 @@ against. The family is large: anything reaching `$158AC`.
 ### The ROM side is free
 
 It does not need a watch. `write_command` sets `soundlatch = data` and
-`command_pending = true` (`machines/src/atari_system1_sound.rs:366`), and both
+`command_pending = true` (`machines/src/atari/system1/sound.rs:366`), and both
 are saved fields, so after the ROM's run the delivered id is already in the
 snapshot. Its coverage falls out of stage 2's field classification rather than
 stage 7.
@@ -338,7 +338,7 @@ a field rather than a chunk:
   6502 does inside the window. **Must-match category.**
 * **`command_pending` is cycle-derived.** The sound board is ticked from the
   main board's per-cycle `end_cycle` at a quarter rate
-  (`machines/src/atari_system1.rs:1552`), so whether the 6502 reached its NMI
+  (`machines/src/atari/system1/board.rs:1552`), so whether the 6502 reached its NMI
   service and acknowledged the command inside the window depends on how long the
   window was. **Third category.**
 
@@ -391,7 +391,7 @@ device register.
 
 The flags do not rescue it. `write_command` sets both `command_pending` and
 `sound_nmi` on every delivery including a repeat
-(`machines/src/atari_system1_sound.rs:368`, `:375`), but the 6502 clears the
+(`machines/src/atari/system1/sound.rs:368`, `:375`), but the 6502 clears the
 first when it reads the latch (`:572`) and the second when it takes the NMI
 (`:659`), both inside the window and both at a cycle-dependent moment. So a
 `false` to `true` delta on either flag *confirms* a delivery, while `false` at
@@ -400,7 +400,7 @@ are indistinguishable. A one-sided signal, worth having in the report as a hint
 and not worth mistaking for the check.
 
 The mechanism, when it is wanted, is already there: `bus_write` calls
-`watch_write` before its address decode (`machines/src/atari_system1.rs:1779`),
+`watch_write` before its address decode (`machines/src/atari/system1/board.rs:1779`),
 and the sound command latch is `$FE0000` (`:1802`).
 
 ### What stays asymmetric
@@ -915,10 +915,10 @@ reader who skips to Open questions should not re-raise them.
   `harness/tests/save_state_rom_test.rs`.
 * Planted-call precedent: `tools/script/tests/set_reg.rs`.
 * Cycle-derived saved state, and the field-level classification it forces:
-  `machines/src/atari_system1.rs:685-699`,
-  `machines/src/atari_system1_sound.rs:286-309`.
+  `machines/src/atari/system1/board.rs:685-699`,
+  `machines/src/atari/system1/sound.rs:286-309`.
 * I/O write observation with device attribution:
-  `machines/src/atari_system1.rs:1779` (the watch precedes the decode),
+  `machines/src/atari/system1/board.rs:1779` (the watch precedes the decode),
   `core/src/core/address_space32.rs:764`.
 * Watchpoint state is not on the save wire:
   `core/src/core/address_space32.rs:318`, `:1024`.

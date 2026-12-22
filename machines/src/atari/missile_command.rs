@@ -1169,7 +1169,7 @@ impl MachineCore for MissileCommandSystem {
         "missilecommand"
     }
 
-    crate::machine_clock_declaration!(TIMING, crate::missile_command::clock_tree);
+    crate::machine_clock_declaration!(TIMING, crate::atari::missile_command::clock_tree);
 }
 
 impl SaveState for MissileCommandSystem {

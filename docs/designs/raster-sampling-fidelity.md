@@ -1465,7 +1465,7 @@ distinction.
 * Once-a-frame state reference: `galaga`'s `star_frame`, the starfield control
   latch, with the reason it cannot be read per row on the field itself.
   `update_starfield_at_vblank` used to be cited here and was an empty function;
-  it is deleted. `machines/src/atari_system1.rs` (`mo_shadow`) is a
+  it is deleted. `machines/src/atari/system1/board.rs` (`mo_shadow`) is a
   whole-frame-render compensation rather than a hardware latch; see W3.
 * Identical index→RGB passes: `machines/src/gottlieb/board.rs:873`,
   `machines/src/mcr/mcr2.rs:539`.

@@ -671,7 +671,7 @@ mod tests {
     /// modified dumps; the strict loader refuses them at the checksum.
     #[test]
     fn lenient_revision_sets_assemble_modified_dumps() {
-        use phosphor_machines::marblemadness::{
+        use phosphor_machines::atari::system1::marblemadness::{
             MARBLE_ALPHA_ROM, MARBLE_EXT_PROGRAM_ROM, MARBLE_PROGRAM_ROM, MARBLE_PROM,
             MARBLE_SOUND_ROM, MARBLE_TILE_ROM,
         };
