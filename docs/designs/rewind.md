@@ -277,19 +277,31 @@ table. The shipped one does not, and does not need to, for this reason.)
   them; the loop then walks back that many checkpoints and restores once. Four
   repeats are one restore of the fourth checkpoint back, not four restores of
   1.06 MB each.
-* **A rewind pauses.** Found by testing: without it the machine runs on between
-  one key repeat and the next, so the head drifts past the checkpoint just
-  landed on and the next press finds that same one again. Every press then
-  restored the same frame and the rewind appeared dead. The ring was fixed so
-  it no longer depends on a parked head (see below), but the pause stays,
-  because a machine that runs forward through the history the player is trying
-  to look at is not a scrub. There is no key-up edge to resume on, since the
-  repeat is SDL's autorepeat rather than a held-key timer, so the player
-  resumes with the pause key, which the notice names from the live bindings.
-  MAME's rewind works from a pause for the same reason.
+* **A rewind runs one frame, then holds.** Both halves of that were found by
+  testing at the window, in two passes.
 
-  It also means no checkpoint is captured mid-scrub: capture is gated on a
-  frame having run.
+  Holding matters because a machine that runs on between one key repeat and the
+  next runs forward through the history the player is trying to look at, and
+  there is no key-up edge to resume on: the repeat is SDL's autorepeat, not a
+  held-key timer. The player resumes with the pause key, which the notice names
+  from the live bindings. MAME's rewind works from a pause for the same reason.
+
+  **Holding outright was wrong, though, and the reason is worth knowing: these
+  boards draw per-scanline during `run_frame`, and `render_frame` copies the
+  finished buffer rather than drawing it.** Restoring machine state therefore
+  repaints nothing. A rewind that only held left the screen showing the picture
+  from before the jump, so the player could see where they had landed only
+  after resuming, which is useless for aiming a rewind. One frame from the
+  restored state repaints it, and `RunMode::StepFrame` re-holds on its own, so
+  a held key animates the scrub.
+
+  That single frame is also why `step_back` must remove what it returns. The
+  head ends at `frame + 1`, so a ring that kept the checkpoint at `frame` would
+  hand it straight back on the next press.
+
+  Capture is gated on a frame having run, and the stepped frame lands at
+  `frame + 1`, which is never on the interval, so nothing is captured
+  mid-scrub.
 * **Resync after load.** `input::resync` must run after every restore. Its
   own doc comment states the requirement: a state load "rewrite[s] the machine's
   port bits with no corresponding key event"

@@ -374,28 +374,33 @@ mod tests {
     /// never moved. Any fix has to hold with the head drifting.
     #[test]
     fn repeated_presses_walk_back_even_as_the_head_drifts_forward() {
-        let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
-        for i in 0..10 {
-            ring.push(i * 30, cp(100));
-        }
+        // One is what the frontend actually does: a rewind steps a single
+        // frame to repaint the screen, so the head ends at `landed + 1`. The
+        // larger values are the same shape with the machine left running, which
+        // is how the bug was first seen.
+        for drift in [1u64, 2, 5] {
+            let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
+            for i in 0..10 {
+                ring.push(i * 30, cp(100));
+            }
 
-        // Start where the newest checkpoint is, as the run loop would.
-        let mut head = 270;
-        let mut landed = Vec::new();
-        for _ in 0..5 {
-            let Some((frame, _)) = ring.step_back(head) else {
-                break;
-            };
-            landed.push(frame);
-            // The machine runs on between one repeat and the next.
-            head = frame + 2;
-        }
+            // Start where the newest checkpoint is, as the run loop would.
+            let mut head = 270;
+            let mut landed = Vec::new();
+            for _ in 0..5 {
+                let Some((frame, _)) = ring.step_back(head) else {
+                    break;
+                };
+                landed.push(frame);
+                head = frame + drift;
+            }
 
-        assert_eq!(
-            landed,
-            vec![240, 210, 180, 150, 120],
-            "each press must reach a checkpoint older than the last"
-        );
+            assert_eq!(
+                landed,
+                vec![240, 210, 180, 150, 120],
+                "each press must reach a checkpoint older than the last (drift {drift})"
+            );
+        }
     }
 
     /// The same walk with the head parked exactly where it landed, which is

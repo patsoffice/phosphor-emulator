@@ -1586,22 +1586,35 @@ pub fn run(
                             // recognize as a bug: it presents as the stick
                             // going unresponsive after a rewind.
                             needs_resync = true;
-                            // Hold the machine where the rewind put it.
+                            // Run exactly one frame from the restored state,
+                            // then hold.
                             //
-                            // Without this the loop runs on between one key
-                            // repeat and the next, which is what made repeated
-                            // presses stall: the head drifts past the
-                            // checkpoint just landed on, and the next press
-                            // finds that same one again. The ring no longer
-                            // depends on a parked head, but pausing is still
-                            // what makes a scrub mean anything. There is no
-                            // key-up edge to resume on (the repeat is SDL's
-                            // autorepeat, not a held-key timer), so the
-                            // alternative is a machine that runs forward
-                            // through the history the player is trying to look
-                            // at. MAME's rewind works from a pause for the same
-                            // reason.
-                            debug_state.run_mode = crate::debug_ui::RunMode::Paused;
+                            // Holding outright is what the first fix did, and
+                            // it left the screen showing the picture from
+                            // before the rewind: these boards draw
+                            // per-scanline *during* `run_frame`, and
+                            // `render_frame` copies the finished buffer rather
+                            // than drawing it, so restoring machine state
+                            // repaints nothing. The player saw where they had
+                            // landed only once they resumed, which is no use
+                            // for aiming a rewind.
+                            //
+                            // One frame repaints from the restored state and
+                            // `StepFrame` re-holds by itself, so a held key
+                            // animates the scrub. Holding still matters, since
+                            // a machine that runs on between repeats runs
+                            // forward through the history the player is trying
+                            // to look at, and there is no key-up edge to resume
+                            // on: the repeat is SDL's autorepeat, not a
+                            // held-key timer.
+                            //
+                            // The frame it costs is why `step_back` has to
+                            // remove what it returns. The head ends at
+                            // `frame + 1`, so a ring that kept the checkpoint
+                            // at `frame` would hand it straight back on the
+                            // next press. It does not, so the next press
+                            // reaches the one before it.
+                            debug_state.run_mode = crate::debug_ui::RunMode::StepFrame;
                             let held = rewind.span_frames() as f64 / frame_rate_hz;
                             log::info!(
                                 "Rewound to frame {frame} ({} checkpoint(s) held, {held:.1} s); \
