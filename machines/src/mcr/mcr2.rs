@@ -1,5 +1,6 @@
 //! Bally Midway MCR II board (1981-83), with the Super Sound I/O sound board.
-//! Satan's Hollow is the set in the catalog.
+//! Satan's Hollow and Tron are the sets in the catalog; the schematics below
+//! are read from both machines' manuals, which is why the table cites each.
 //!
 //! # Schematics
 //!
@@ -301,9 +302,9 @@ fn step_cycle(cpu: &mut Z80, board: &mut Mcr2Board) {
 /// 4bpp, 9-bit programmable palette (64 entries).
 /// Screen: 512×480 interlaced, displayed rotated 90° CW on vertical monitor.
 ///
-/// The board is everything the Z80 talks *to* — Satan's Hollow is the only
-/// machine on it, so the board implements [`Bus`](phosphor_core::core::Bus) itself and the CPU lives on
-/// the machine.
+/// The board is everything the Z80 talks *to*: Satan's Hollow and Tron both
+/// sit on it, so the board implements [`Bus`] itself and each game's CPU lives
+/// beside it on the [`Mcr2`](crate::mcr::mcr2_machine::Mcr2) wrapper.
 #[derive(BusDebug, Saveable)]
 #[save_version(1)]
 #[save_tlv]

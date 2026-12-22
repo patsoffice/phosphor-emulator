@@ -1,6 +1,6 @@
 //! Tron (1982, Bally Midway) on the MCR II platform.
 //!
-//! The board is [`crate::mcr2`], unchanged: MAME puts Tron and Satan's Hollow
+//! The board is [`crate::mcr::mcr2`], unchanged: MAME puts Tron and Satan's Hollow
 //! on the same `mcr_90010` machine config, the same `init_mcr_90010`, and the
 //! same ROT90 orientation, and neither game installs a Super Sound I/O custom
 //! input or output callback. So this file is the cartridge and nothing else:
@@ -19,8 +19,8 @@ use phosphor_core::core::machine::{
 };
 use phosphor_macros::Saveable;
 
-use crate::mcr2::{self, Mcr2Board};
-use crate::mcr2_machine::{Mcr2, Mcr2Game, Mcr2Inputs};
+use crate::mcr::mcr2::{self, Mcr2Board};
+use crate::mcr::mcr2_machine::{Mcr2, Mcr2Game, Mcr2Inputs};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
 

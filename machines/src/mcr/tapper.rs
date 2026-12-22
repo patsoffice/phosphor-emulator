@@ -14,7 +14,7 @@ use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 use phosphor_macros::Saveable;
 
-use crate::mcr_91490::{self, Mcr91490Board};
+use crate::mcr::mcr_91490::{self, Mcr91490Board};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
 

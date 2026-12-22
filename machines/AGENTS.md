@@ -29,6 +29,45 @@ Do not reach for a re-export just because it makes a move smaller. The question
 is whether the directory name carries information; where it does, the path
 should carry it too.
 
+### What a board-family directory looks like
+
+`mcr/` is the worked example, piloted in `phosphor-emulator-cqbc.3`:
+
+```
+mcr/
+  mod.rs            the family's table of contents
+  mcr2.rs           the MCR II board
+  mcr2_machine.rs   Mcr2<G>, the generic wrapper
+  mcr_91490.rs      the MCR III board
+  satans_hollow.rs  game
+  tron.rs           game
+  tapper.rs         game
+```
+
+- **Named for the board, not the manufacturer.** `mcr`, not `bally_midway`.
+  The epic's argument in full: manufacturer sorts by the label on the cabinet
+  and board family sorts by what the code shares, and only the second makes
+  `cd`-ing into a directory give you everything a change touches.
+- **Two board generations can share one directory** when they share code. The
+  91490 reuses MCR II's graphics decoders and palette word, so splitting them
+  would strand the shared half.
+- **Flat inside the family** while it stays scannable. Do not add `board/` and
+  `games/` subdirectories to separate six files by role. When a family does
+  outgrow a flat listing, nest by **sub-board** (`atari/vector/`,
+  `atari/system1/`) rather than by role, because sub-board is the line the
+  shared modules actually divide along.
+- **`mod.rs` is a table of contents, not a re-export shim.** It declares the
+  modules and says what each one is. Paths stay honest.
+- Keep a machine's type re-export at the crate root if it already had one. The
+  `pub use` block in `lib.rs` is the public name for a machine type, and moving
+  the module should not move the type: `pub use mcr::satans_hollow::SatansHollowSystem;`.
+
+**Check every referrer, not just the obvious ones.** A path rewrite has to
+cover `machines/tests/` and `machines/examples/` as well as the other crates.
+The MCR pilot shipped a broken build once because the sweep looked at
+`harness`, `tools` and `frontend` and forgot the crate's own test directory,
+where `clock_tree_test.rs` names boards by path.
+
 ### Board audio goes with its board, not in an audio tree
 
 The 18 board-level audio files (17,897 lines, with `zaxxon_sound.rs` at 4,031

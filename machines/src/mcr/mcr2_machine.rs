@@ -9,7 +9,7 @@
 //! called once per alias in the game's own file.
 //!
 //! The bus needs no game hooks, unlike the Williams machine this is modeled on.
-//! `impl Bus for Mcr2Board` in [`crate::mcr2`] is the whole map, because the
+//! `impl Bus for Mcr2Board` in [`crate::mcr::mcr2`] is the whole map, because the
 //! only thing a game personalizes is the Super Sound I/O's custom input and
 //! output callbacks and no game on this board installs any. A game that does
 //! need one, Discs of Tron being the near one, wants a hook on the board rather
@@ -24,7 +24,7 @@ use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::z80::Z80;
 use phosphor_core::prelude::Saveable;
 
-use crate::mcr2::{self, Mcr2Board};
+use crate::mcr::mcr2::{self, Mcr2Board};
 use crate::rom_loader::{RomLoadError, RomSet};
 
 /// A game on the MCR II board: what it brings to the shared machine.

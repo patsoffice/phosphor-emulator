@@ -331,7 +331,7 @@ fn the_migrated_dividers_kept_their_ratios() {
         // SSIO Z80 at 2 MHz against 2.496 MHz, was SSIO_CLOCK_NUM/DEN = 125/156
         (
             "mcr2",
-            phosphor_machines::mcr2::clock_tree(),
+            phosphor_machines::mcr::mcr2::clock_tree(),
             Clk::SoundCpu,
             (125, 156),
         ),

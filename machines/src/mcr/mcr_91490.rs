@@ -68,7 +68,7 @@ use phosphor_core::device::{SsioBoard, Z80Ctc};
 use phosphor_core::gfx;
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
 
-use crate::mcr2;
+use crate::mcr::mcr2;
 use crate::scanline::ScanlineDriven;
 
 #[repr(u8)]

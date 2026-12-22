@@ -4,8 +4,8 @@ use phosphor_core::core::machine::{
 };
 use phosphor_macros::Saveable;
 
-use crate::mcr2::{self, Mcr2Board};
-use crate::mcr2_machine::{Mcr2, Mcr2Game, Mcr2Inputs};
+use crate::mcr::mcr2::{self, Mcr2Board};
+use crate::mcr::mcr2_machine::{Mcr2, Mcr2Game, Mcr2Inputs};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
 
