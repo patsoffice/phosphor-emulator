@@ -187,7 +187,18 @@ fn parse_digest(hex: &str) -> Option<[u8; 32]> {
 #[derive(Clone, Debug)]
 pub enum Boot {
     /// A registered machine booted from a ROM set (a directory or a zip).
-    Rom { machine: String, rom_path: String },
+    ///
+    /// `lenient` skips the CRC32 check, as [`Movie`](Boot::Movie)'s field of
+    /// the same name does, so a modified or development-build dump boots as
+    /// long as every file is present at the right size. It is carried on the
+    /// boot rather than passed per call because every rebuild has to make the
+    /// same choice: a `reload` that re-checked CRCs would refuse the machine
+    /// out from under a session that had been working on it.
+    Rom {
+        machine: String,
+        rom_path: String,
+        lenient: bool,
+    },
     /// A registered machine built with no ROMs (`MachineEntry::create_bare`):
     /// for tests, and for exploring a board's map without a dump.
     Bare { machine: String },
@@ -251,7 +262,14 @@ impl std::fmt::Debug for HostBuild {
 impl Boot {
     fn build(&self) -> Result<DebugSession, String> {
         match self {
-            Boot::Rom { machine, rom_path } => DebugSession::open(machine, rom_path),
+            Boot::Rom {
+                machine,
+                rom_path,
+                lenient,
+            } => match lenient {
+                true => DebugSession::open_lenient(machine, rom_path),
+                false => DebugSession::open(machine, rom_path),
+            },
             Boot::Bare { machine } => {
                 let entry = registry::find(machine).ok_or_else(|| {
                     let avail: Vec<&str> = registry::all().iter().map(|e| e.name).collect();
@@ -387,13 +405,23 @@ impl Boot {
     /// is worth seeing), with the file's age.
     fn describe(&self) -> String {
         match self {
-            Boot::Rom { rom_path, .. } => {
+            Boot::Rom {
+                rom_path, lenient, ..
+            } => {
                 let shown = std::fs::canonicalize(rom_path)
                     .map_or_else(|_| rom_path.clone(), |p| p.display().to_string());
-                match modified(rom_path).and_then(|t| t.elapsed().ok()) {
+                // A lenient boot has to say so here. Every later surprise on a
+                // modified dump otherwise reads as an emulator bug, and
+                // `status` is the one place that reports what is actually
+                // running.
+                let mut s = match modified(rom_path).and_then(|t| t.elapsed().ok()) {
                     Some(age) => format!("ROM set {shown} (modified {} ago)", ago(age)),
                     None => format!("ROM set {shown}"),
+                };
+                if *lenient {
+                    s.push_str(" [CRC32 not verified]");
                 }
+                s
             }
             Boot::Movie {
                 movie, rom_path, ..
@@ -4036,6 +4064,7 @@ mod tests {
         let boot = Boot::Rom {
             machine: "skyhook".to_string(),
             rom_path: zip.display().to_string(),
+            lenient: false,
         };
 
         touch(&zip, now - Duration::from_secs(60));
@@ -4049,6 +4078,7 @@ mod tests {
         let as_dir = Boot::Rom {
             machine: "skyhook".to_string(),
             rom_path: dir.display().to_string(),
+            lenient: false,
         };
         assert_eq!(
             as_dir.staleness(std::slice::from_ref(&elf)),
@@ -4056,6 +4086,36 @@ mod tests {
             "a directory's time says nothing about its files"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lenient boot has to announce itself, because `status` is the only
+    /// place that reports what is actually running. Without this line, every
+    /// later surprise on a modified dump reads as an emulator bug rather than
+    /// as the dump being modified, and the session that most needs the warning
+    /// is exactly the one that asked for `no_verify`.
+    #[test]
+    fn a_boot_that_skipped_the_crc_check_says_so_in_status() {
+        let strict = Boot::Rom {
+            machine: "skyhook".to_string(),
+            rom_path: "/nonexistent/game.zip".to_string(),
+            lenient: false,
+        };
+        let lenient = Boot::Rom {
+            machine: "skyhook".to_string(),
+            rom_path: "/nonexistent/game.zip".to_string(),
+            lenient: true,
+        };
+
+        assert!(
+            !strict.describe().contains("CRC32"),
+            "a verified boot says nothing about CRCs: {}",
+            strict.describe()
+        );
+        assert!(
+            lenient.describe().contains("CRC32 not verified"),
+            "a lenient boot must say so: {}",
+            lenient.describe()
+        );
     }
 
     #[test]
