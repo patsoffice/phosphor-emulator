@@ -2,12 +2,39 @@
 
 Arcade and system board implementations. Each machine implements the `Bus` trait to connect CPUs to memory, I/O, and peripherals.
 
+## Directory Layout
+
+`machines/src` is being broken up from a flat directory of 99 files into a tree,
+tracked by the `phosphor-emulator-cqbc` epic. Two kinds of subdirectory exist,
+and they take **opposite** approaches to module paths. Which one you are adding
+to decides which rule applies.
+
+- **`support/` is the machine-support library**: `registry`, `rom_loader`,
+  `gfx_registry`, `disasm_registry`, `input_defaults`, `scanline`,
+  `simple_system`. Not machines, and owned by no board. Its paths stay **flat**:
+  `lib.rs` re-exports every module at the crate root, so they are addressed as
+  `crate::rom_loader` inside the crate and `phosphor_machines::registry`
+  outside. The directory exists to shorten the listing, not to add a namespace.
+  Two reasons, and both have to hold for a re-export to be the right call:
+  `support` says nothing about what is in it, and these are public API
+  (`phosphor_machines::registry` alone has 56 call sites across the harness,
+  the tools and the frontend), so a path change would break downstream crates
+  for no gain.
+
+- **A board-family directory is the opposite case.** `mcr` or `williams` *does*
+  say what is inside it, so a family takes honest paths (`crate::mcr::tron`)
+  rather than a re-export that hides where the file lives.
+
+Do not reach for a re-export just because it makes a move smaller. The question
+is whether the directory name carries information; where it does, the path
+should carry it too.
+
 ## Adding a New Machine
 
 - Implement the `Bus` trait for whatever the CPU talks *to* — the board, or a small view struct over the board plus the game's bus-visible state — never for the struct that owns the CPU
 - Keep CPU state and bus state in separate fields, so `cpu.execute_cycle(&mut bus, ..)` borrow-checks at a concrete type. Form the split **once per run** (per frame), never per cycle: a per-cycle split costs more than the trait object it replaces. See `docs/designs/concrete-bus-dispatch.md`
 - A machine exposes one cycle as an inherent `step_cycle() -> u32` returning the instruction-boundary mask; `impl_board_debug!`/`impl_standalone_debug!` wire it to `MachineDebug::debug_tick`
-- ROM loading goes through `rom_loader.rs` utilities (ZIP extraction is handled by the frontend's `rom_path.rs`)
+- ROM loading goes through `support/rom_loader.rs` utilities (ZIP extraction is handled by the frontend's `rom_path.rs`)
 - Register it with one `crate::register_machine!(JoustSystem, "joust", &["joust"], JOUST_CONTROLS);`: wrapper type, CLI name, ROM identity, control table. The macro emits the factory and the `inventory::submit!`; don't hand-write either. Two extra arms: `new = Type::new(arg)` when the constructor takes a hardware variant, and `configs = ALL_CONFIGS` when several ROM revisions are tried in turn: that arm takes an explicit `&[Revision]` (one per config, paired by position; the counts are asserted at compile time) instead of set names. A single-loader machine with several names gets one revision whose extras are aliases. A factory that does anything more (a reset after load, a non-standard loader) stays hand-written; see `starwars.rs` and `quantum.rs`
 - Video rendering is per-scanline during `run_frame()`. See [Video Rendering](#video-rendering) for what that commits you to
 - **Give the machine a row in `tools/sound-compare/targets.toml`.** A new machine
@@ -19,7 +46,7 @@ Arcade and system board implementations. Each machine implements the `Bus` trait
   did, and the whole point of the file is that a status is a claim. This is the
   class of gap that is invisible otherwise, because the sound-chip tests pass
   whether or not the board around the chip is a wire
-- Optional: to make the machine's code ROMs disassemblable by the `disasm` tool, add one `inventory::submit! { DisasmRegion { ... } }` per code region (see `disasm_registry.rs` and the entries in `mario_bros.rs`) — maps a region name to its CPU, origin, and a `RomRegion` loader. Purely additive; doesn't touch `MachineEntry`/`FrontendMachine`.
+- Optional: to make the machine's code ROMs disassemblable by the `disasm` tool, add one `inventory::submit! { DisasmRegion { ... } }` per code region (see `support/disasm_registry.rs` and the entries in `mario_bros.rs`). It maps a region name to its CPU, origin, and a `RomRegion` loader. Purely additive; doesn't touch `MachineEntry`/`FrontendMachine`.
 
 ## Video Rendering
 
@@ -139,7 +166,7 @@ For tests, `crate::dip_test_suite!(PacmanSystem, &[0xC9]);` generates the standa
 
 ### Input
 
-Input is fully typed (the old name-matched `InputReceiver` / `InputButton` model is gone). Each machine defines a `&'static [InputControl]` table — stable name, label, `InputKind`, owning player, and `default_bindings` — and implements `InputConfigurable::handle_input(InputEvent)` to apply events to its hardware input state (port bits, trackball accumulators, etc.). Reuse the shared default-binding constants in `input_defaults.rs` (P1/P2 directions, coin/start, fire, …) so defaults stay consistent; give analog axes `InputId`s distinct from the digital controls (a single `InputId` namespace). The frontend builds key/pad/mouse bindings from `default_bindings`; nothing keys off display text.
+Input is fully typed (the old name-matched `InputReceiver` / `InputButton` model is gone). Each machine defines a `&'static [InputControl]` table (stable name, label, `InputKind`, owning player, and `default_bindings`) and implements `InputConfigurable::handle_input(InputEvent)` to apply events to its hardware input state (port bits, trackball accumulators, etc.). Reuse the shared default-binding constants in `support/input_defaults.rs` (P1/P2 directions, coin/start, fire, …) so defaults stay consistent; give analog axes `InputId`s distinct from the digital controls (a single `InputId` namespace). The frontend builds key/pad/mouse bindings from `default_bindings`; nothing keys off display text.
 
 ## Board Wrapper Pattern
 
@@ -178,4 +205,4 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
 ## Reference Examples
 
 - `williams_machine.rs` and `joust.rs` - Reference for the Board Wrapper Pattern, in its generic form (Williams board)
-- `simple_system.rs` - Minimal test harnesses: one generic `SimpleSystem<C>` over a flat bus with no I/O devices, plus the `Simple6502System`/`Simple6800System`/`Simple6809System`/`SimpleZ80System`/`SimpleI8035System` aliases and a 32-bit `SimpleSystem32<C>` for 68000-class cores. These replaced the per-CPU `simple*.rs` files; the type names survived the consolidation, the file names did not
+- `support/simple_system.rs` - Minimal test harnesses: one generic `SimpleSystem<C>` over a flat bus with no I/O devices, plus the `Simple6502System`/`Simple6800System`/`Simple6809System`/`SimpleZ80System`/`SimpleI8035System` aliases and a 32-bit `SimpleSystem32<C>` for 68000-class cores. These replaced the per-CPU `simple*.rs` files; the type names survived the consolidation, the file names did not

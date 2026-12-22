@@ -765,6 +765,14 @@ macro_rules! register_machine {
 }
 pub(crate) use register_machine;
 
+// The machine-support library. The directory shortens the listing here; the
+// paths stay flat, because `support` names a filing cabinet rather than a
+// namespace and `phosphor_machines::registry` is public API. See
+// `support/mod.rs` for why this differs from a board-family directory.
+mod support;
+pub use support::{disasm_registry, gfx_registry, registry, rom_loader, simple_system};
+pub(crate) use support::{input_defaults, scanline};
+
 pub mod asteroids;
 pub mod asteroids_sound;
 pub mod asteroidsdeluxe;
@@ -787,7 +795,6 @@ pub mod congo_sound;
 pub mod crystalcastles;
 pub mod digdug;
 pub mod digdug2;
-pub mod disasm_registry;
 pub mod docastle;
 pub mod donkey_kong;
 pub mod donkey_kong_jr;
@@ -798,14 +805,12 @@ pub mod frogger;
 pub mod galaga;
 pub mod galaxian;
 pub mod galaxian_video;
-pub mod gfx_registry;
 pub mod gottlieb;
 pub(crate) mod gottlieb_machine;
 pub mod gravitar;
 pub mod gridlee;
 pub mod gyruss;
 pub mod gyruss_sound;
-pub(crate) mod input_defaults;
 pub mod irobot;
 pub mod joust;
 pub mod lunarba1;
@@ -832,15 +837,11 @@ pub mod pisces;
 pub mod qbert;
 pub mod qbertsqubes;
 pub mod quantum;
-pub mod registry;
 pub mod roadrunner;
 pub mod robotron;
-pub mod rom_loader;
 pub mod satans_hollow;
-pub(crate) mod scanline;
 pub mod scramble;
 pub mod sega_zaxxon;
-pub mod simple_system;
 pub mod sinistar;
 pub mod skyhook;
 pub mod spaceduel;
