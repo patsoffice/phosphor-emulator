@@ -33,7 +33,12 @@ pub enum Flag {
 /// which is what the real chip does when it holds the address on the bus and
 /// latches the data only after WAIT goes away.
 #[derive(Clone, Saveable)]
-#[save_version(1)]
+/// 2 added the execution state: `state`, `opcode`, `temp_addr`, `temp_data`,
+/// `index_mode` and `prefix_pending`. A version 1 save has none of them, and
+/// loading one would reset the instruction in progress and forget a consumed
+/// DD/FD prefix, so the version is compared for equality and an older save is
+/// refused rather than read.
+#[save_version(2)]
 pub struct Z80 {
     // Registers
     pub a: u8,
@@ -75,24 +80,23 @@ pub struct Z80 {
     // Interrupt state
     pub(crate) nmi_previous: bool,
 
-    // Execution temporaries — not saved, reset to defaults on load
-    #[save_skip(default = ExecState::Fetch)]
+    // Execution state, serialized: a frame boundary cuts an instruction, so a
+    // load that reset these restarted the instruction in progress and came
+    // back a couple of cycles off the run the save was taken from.
     pub(crate) state: ExecState,
-    #[save_skip(default)]
     pub(crate) opcode: u8,
-    #[save_skip(default)]
     pub(crate) temp_addr: u16,
-    #[save_skip(default)]
     pub(crate) temp_data: u8,
 
-    // Prefix handling — not saved, reset to defaults on load
-    #[save_skip(default = IndexMode::HL)]
+    // Prefix handling, serialized with the state it qualifies: a DD or FD
+    // prefix consumed before the save and forgotten by the load turns the
+    // instruction after it into a different instruction.
     pub(crate) index_mode: IndexMode,
-    #[save_skip(default)]
     pub(crate) prefix_pending: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Fieldless, so the derive encodes it as the one byte it is.
+#[derive(Clone, Copy, Debug, PartialEq, Saveable)]
 pub enum IndexMode {
     HL,
     IX,
@@ -128,6 +132,108 @@ pub(crate) enum ExecState {
 
     /// Interrupt response sequence (type, cycle counter).
     Interrupt(InterruptType, u8),
+}
+
+/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
+/// enums only, and every variant here but two carries where the instruction
+/// has got to.
+///
+/// Serialized at all because a frame boundary cuts an instruction: a load that
+/// reset this to `Fetch` restarted the instruction in progress, and the machine
+/// came back a couple of cycles off the run the save was taken from. Nine
+/// boards were affected, which `tools/script/tests/snapshot_exactness.rs`
+/// measures per machine. See `phosphor-emulator-ltu8` for the 68000 case that
+/// started this.
+///
+/// The tag is the variant's position. Nothing reads it as a discriminant, so
+/// reordering the variants above is a save-format change: keep additions at the
+/// end and bump `#[save_version]` on `Z80`.
+impl crate::core::save_state::Saveable for ExecState {
+    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
+        match self {
+            ExecState::Fetch => w.write_u8(0),
+            ExecState::FetchRead => w.write_u8(1),
+            ExecState::Execute(opcode, cycle) => {
+                w.write_u8(2);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::PrefixCB(cycle) => {
+                w.write_u8(3);
+                w.write_u8(*cycle);
+            }
+            ExecState::ExecuteCB(opcode, cycle) => {
+                w.write_u8(4);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::PrefixED(cycle) => {
+                w.write_u8(5);
+                w.write_u8(*cycle);
+            }
+            ExecState::ExecuteED(opcode, cycle) => {
+                w.write_u8(6);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::PrefixIndexCB_ReadOffset(cycle) => {
+                w.write_u8(7);
+                w.write_u8(*cycle);
+            }
+            ExecState::PrefixIndexCB_FetchOp(cycle) => {
+                w.write_u8(8);
+                w.write_u8(*cycle);
+            }
+            ExecState::ExecuteIndexCB(opcode, cycle) => {
+                w.write_u8(9);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::Interrupt(kind, cycle) => {
+                w.write_u8(10);
+                w.write_u8(*kind as u8);
+                w.write_u8(*cycle);
+            }
+        }
+    }
+
+    fn load_state(
+        &mut self,
+        r: &mut crate::core::save_state::StateReader,
+    ) -> Result<(), crate::core::save_state::SaveError> {
+        use crate::core::save_state::SaveError;
+        *self = match r.read_u8()? {
+            0 => ExecState::Fetch,
+            1 => ExecState::FetchRead,
+            2 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
+            3 => ExecState::PrefixCB(r.read_u8()?),
+            4 => ExecState::ExecuteCB(r.read_u8()?, r.read_u8()?),
+            5 => ExecState::PrefixED(r.read_u8()?),
+            6 => ExecState::ExecuteED(r.read_u8()?, r.read_u8()?),
+            7 => ExecState::PrefixIndexCB_ReadOffset(r.read_u8()?),
+            8 => ExecState::PrefixIndexCB_FetchOp(r.read_u8()?),
+            9 => ExecState::ExecuteIndexCB(r.read_u8()?, r.read_u8()?),
+            10 => {
+                let kind = match r.read_u8()? {
+                    0 => InterruptType::Nmi,
+                    1 => InterruptType::IrqIm01,
+                    2 => InterruptType::IrqIm2,
+                    other => {
+                        return Err(SaveError::InvalidFormat(format!(
+                            "Z80 InterruptType has no variant with tag {other}"
+                        )));
+                    }
+                };
+                ExecState::Interrupt(kind, r.read_u8()?)
+            }
+            other => {
+                return Err(SaveError::InvalidFormat(format!(
+                    "Z80 ExecState has no variant with tag {other}"
+                )));
+            }
+        };
+        Ok(())
+    }
 }
 
 impl Default for Z80 {

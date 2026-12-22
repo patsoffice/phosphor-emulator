@@ -19,7 +19,8 @@ const CC_UNUSED_BITS: u8 = 0xC0;
 
 /// Interrupt type being processed by the M6800 interrupt state machine.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Fieldless, so the derive encodes it as the one byte it is.
+#[derive(Copy, Clone, Debug, PartialEq, Saveable)]
 pub(crate) enum InterruptType {
     None = 0,
     Nmi = 1,
@@ -27,9 +28,14 @@ pub(crate) enum InterruptType {
     Swi = 3,
 }
 
-/// Fields are ordered to match the save-state serialization layout (version 1).
+/// Fields are ordered to match the save-state serialization layout (version 2).
 #[derive(Saveable)]
-#[save_version(1)]
+/// 2 added the execution state: `state`, `opcode`, `temp_addr`, `temp_data`
+/// and `interrupt_type`. A version 1 save has none of them, and loading one
+/// would restart the instruction in progress and forget a part halted in `WAI`,
+/// so the version is compared for equality and an older save is refused rather
+/// than read.
+#[save_version(2)]
 pub struct M6800 {
     // Registers
     pub a: u8,
@@ -44,18 +50,14 @@ pub struct M6800 {
     /// True when the bus HALT line is asserted (TSC logic)
     pub(crate) halted: bool,
 
-    // Internal state (not serialized)
-    #[save_skip(default = ExecState::Fetch)]
+    // Execution state, serialized: a frame boundary cuts an instruction, so a
+    // load that reset these restarted the instruction in progress.
     pub(crate) state: ExecState,
-    #[save_skip(default)]
     pub(crate) opcode: u8,
-    #[save_skip(default)]
     pub(crate) temp_addr: u16,
     /// Temporary data storage for multi-cycle operations (RMW operand, 16-bit hi byte)
-    #[save_skip(default)]
     pub(crate) temp_data: u8,
     /// Interrupt type being processed
-    #[save_skip(default = InterruptType::None)]
     pub(crate) interrupt_type: InterruptType,
 }
 
@@ -67,6 +69,56 @@ pub(crate) enum ExecState {
     Interrupt(u8),
     /// WAI: all registers pushed, waiting for interrupt
     WaitForInterrupt,
+}
+
+/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
+/// enums only, and two of these variants carry where the instruction has got
+/// to.
+///
+/// Serialized at all because a frame boundary cuts an instruction: a load that
+/// reset this to `Fetch` restarted the instruction in progress. On the Williams
+/// boards it was the *sound* 6800 that showed it, which
+/// `tools/script/tests/snapshot_exactness.rs` measures per machine.
+/// `WaitForInterrupt` matters most of all: a part halted in `WAI` with its
+/// registers already pushed came back believing it had an instruction to fetch.
+///
+/// The tag is the variant's position. Nothing reads it as a discriminant, so
+/// reordering the variants above is a save-format change: keep additions at the
+/// end and bump `#[save_version]` on `M6800`.
+impl crate::core::save_state::Saveable for ExecState {
+    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
+        match self {
+            ExecState::Fetch => w.write_u8(0),
+            ExecState::Execute(opcode, cycle) => {
+                w.write_u8(1);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::Interrupt(step) => {
+                w.write_u8(2);
+                w.write_u8(*step);
+            }
+            ExecState::WaitForInterrupt => w.write_u8(3),
+        }
+    }
+
+    fn load_state(
+        &mut self,
+        r: &mut crate::core::save_state::StateReader,
+    ) -> Result<(), crate::core::save_state::SaveError> {
+        *self = match r.read_u8()? {
+            0 => ExecState::Fetch,
+            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
+            2 => ExecState::Interrupt(r.read_u8()?),
+            3 => ExecState::WaitForInterrupt,
+            other => {
+                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
+                    "M6800 ExecState has no variant with tag {other}"
+                )));
+            }
+        };
+        Ok(())
+    }
 }
 
 impl Default for M6800 {

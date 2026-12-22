@@ -43,9 +43,13 @@ pub(crate) enum InterruptType {
     Irq = 2,
 }
 
-/// Field order matches save-state serialization order (version 1).
+/// Field order matches save-state serialization order (version 2).
 #[derive(Saveable)]
-#[save_version(1)]
+/// 2 added the execution state: `state`, `opcode`, `temp_addr` and
+/// `temp_data`. A version 1 save has none of them, and loading one would reset
+/// the instruction in progress, so the version is compared for equality and an
+/// older save is refused rather than read.
+#[save_version(2)]
 pub struct M6502 {
     // Registers
     pub a: u8,
@@ -61,15 +65,13 @@ pub struct M6502 {
     /// Interrupt type being processed (BRK has its own handler)
     pub(crate) interrupt_type: InterruptType,
 
-    // Execution temporaries — not saved, reset to defaults on load
-    #[save_skip(default = ExecState::Fetch)]
+    // Execution state, serialized: a frame boundary cuts an instruction, so a
+    // load that reset these restarted the instruction in progress and came
+    // back a few cycles off the run the save was taken from.
     pub(crate) state: ExecState,
-    #[save_skip(default)]
     pub(crate) opcode: u8,
-    #[save_skip(default)]
     pub(crate) temp_addr: u16,
     /// Temporary data storage for multi-cycle operations (RMW operand, address bytes)
-    #[save_skip(default)]
     pub(crate) temp_data: u8,
 }
 
@@ -79,6 +81,52 @@ pub(crate) enum ExecState {
     Execute(u8, u8), // (opcode, cycle)
     /// Hardware interrupt response sequence (NMI/IRQ push + vector)
     Interrupt(u8),
+}
+
+/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
+/// enums only, and these variants carry where the instruction has got to.
+///
+/// Serialized at all because a frame boundary cuts an instruction: a load that
+/// reset this to `Fetch` restarted the instruction in progress, and the machine
+/// came back a few cycles off the run the save was taken from. See
+/// `phosphor-emulator-ltu8`, which found the same thing on the 68000, and
+/// `tools/script/tests/snapshot_exactness.rs`, which measures it per machine.
+///
+/// The tag is the variant's position and nothing reads it as a discriminant, so
+/// reordering the variants above is a save-format change. Keep additions at the
+/// end.
+impl crate::core::save_state::Saveable for ExecState {
+    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
+        match self {
+            ExecState::Fetch => w.write_u8(0),
+            ExecState::Execute(opcode, cycle) => {
+                w.write_u8(1);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::Interrupt(step) => {
+                w.write_u8(2);
+                w.write_u8(*step);
+            }
+        }
+    }
+
+    fn load_state(
+        &mut self,
+        r: &mut crate::core::save_state::StateReader,
+    ) -> Result<(), crate::core::save_state::SaveError> {
+        *self = match r.read_u8()? {
+            0 => ExecState::Fetch,
+            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
+            2 => ExecState::Interrupt(r.read_u8()?),
+            other => {
+                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
+                    "M6502 ExecState has no variant with tag {other}"
+                )));
+            }
+        };
+        Ok(())
+    }
 }
 
 impl Default for M6502 {

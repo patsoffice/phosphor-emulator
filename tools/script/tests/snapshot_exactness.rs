@@ -247,44 +247,22 @@ fn every_machine_is_surveyed_for_restore_exactness() {
     // Machines whose frame-boundary restore is known to diverge. Everything
     // else in the registry must come back exact.
     //
-    // This is not a per-machine fault, it is a per-CPU one: a core that leaves
-    // state carried across an instruction out of its save format puts every
-    // board using it on this list. The 68000 was the first fixed, which is why
-    // no System 1 board is here; the Z80 boards were already exact and are not
-    // here either. What remains spans the M6502, M6809, M6800, I8035 and I8088
-    // families, and the i8088's own bus unit is the deepest of them.
+    // This is a per-CPU fault, not a per-machine one: a core that leaves state
+    // carried across an instruction out of its save format puts every board
+    // using it here. The list started at 26 of 57 and is down to these three as
+    // the M68000, M6502, Z80, M6800 and M6809 were fixed, each removing every
+    // board that used it. Tracked as
+    // phosphor-emulator-i8088-save-exactness-cjox.
     //
-    // Tracked as phosphor-emulator-i8088-save-exactness-cjox, which this sweep
-    // has outgrown: the issue was filed about one core before the sweep showed
-    // how many share it.
-    const KNOWN: &[&str] = &[
-        "asteroids",
-        "asteroidsdeluxe",
-        "battlezone",
-        "burgertime",
-        "crystalcastles",
-        "dorunrun",
-        "foodfight",
-        "gyruss",
-        "joust",
-        "lunarlander",
-        "majorhavoc",
-        "majorhavocreturntovax",
-        "mariobros",
-        "missilecommand",
-        "mrdoscastle",
-        "mrdoswildride",
-        "qbert",
-        "qbertsqubes",
-        "robotron",
-        "satanshollow",
-        "sinistar",
-        "starwars",
-        "tapper",
-        "timepilot",
-        "toobin",
-        "zaxxon",
-    ];
+    // What is left is the two hard cases rather than more of the same:
+    //
+    // * `foodfight` is a 68000 board whose frame boundary lands *inside* an
+    //   instruction, which the 68000 fix deliberately does not cover: it
+    //   serialized the prefetch queue, not the execution pipeline. Its offsets
+    //   are the 68000's `pc`, the same byte `ltu8` was about.
+    // * `qbert` and `qbertsqubes` need the i8088's bus unit, which is behind
+    //   payload-carrying enums the `Saveable` derive cannot take as it stands.
+    const KNOWN: &[&str] = &["foodfight", "qbert", "qbertsqubes"];
 
     let mut diverged: Vec<String> = Vec::new();
     for entry in registry::all() {
@@ -295,7 +273,12 @@ fn every_machine_is_surveyed_for_restore_exactness() {
         s.mutate().expect("unlocked").run_frames(3).expect("frames");
         let Ok(snapshot) = s.snapshot() else { continue };
         let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
-        if !differing_fields(&mut s, &straight, &restored).is_empty() {
+        let fields = differing_fields(&mut s, &straight, &restored);
+        if !fields.is_empty() {
+            // Printed as well as counted: the chunk that differs names the core
+            // to fix next, which is the question this sweep gets asked. Run it
+            // with --nocapture to read them.
+            eprintln!("{}: {}", entry.name, fields.join(", "));
             diverged.push(entry.name.to_string());
         }
     }

@@ -29,7 +29,8 @@ const RESET_SEQUENCE_CYCLES: u8 = 4;
 /// Interrupt type being processed by the M6809 interrupt state machine.
 /// SWI/SWI2/SWI3 have their own handlers and do not use this enum.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Fieldless, so the derive encodes it as the one byte it is.
+#[derive(Copy, Clone, Debug, PartialEq, Saveable)]
 pub(crate) enum InterruptType {
     None = 0,
     Nmi = 1,
@@ -79,32 +80,40 @@ pub struct M6809 {
     #[save(id = 12, default)]
     pub(crate) konami: bool,
 
-    // Execution temporaries — not saved, reset to defaults on load
-    #[save_skip(default = ExecState::Fetch)]
+    // Execution state, serialized: a frame boundary cuts an instruction, so a
+    // load that reset these restarted the instruction in progress, and one
+    // parked in CWAI or SYNC came back believing it had an opcode to fetch.
+    //
+    // Every one is `default`, which under TLV means an older save that lacks
+    // the id still loads and gets the reset value: exactly the behavior it had
+    // before these were written, so no save file is refused and
+    // `#[save_version]` does not move. The positional cores (M6502, M6800,
+    // Z80, M68000, I8088) had no such option and bumped instead.
+    #[save(id = 13, default)]
     pub(crate) state: ExecState,
-    #[save_skip(default)]
+    #[save(id = 14, default)]
     pub(crate) opcode: u8,
     /// Transient scratch storage for postbyte, high-byte, or RMW operand
-    #[save_skip(default)]
+    #[save(id = 15, default)]
     pub(crate) scratch: u8,
-    #[save_skip(default)]
+    #[save(id = 16, default)]
     pub(crate) temp_addr: u16,
     /// Interrupt type being processed
-    #[save_skip(default = InterruptType::None)]
+    #[save(id = 17, default)]
     pub(crate) interrupt_type: InterruptType,
     /// Cycles remaining in the reset sequence before the first opcode fetch.
-    #[save_skip(default)]
+    #[save(id = 18, default)]
     pub(crate) reset_cycles: u8,
     /// Countdown for internal cycles during indexed addressing
-    #[save_skip(default)]
+    #[save(id = 19, default)]
     pub(crate) indexed_internal: u8,
     /// How many of the indexed sequence's remaining don't-care cycles re-drive
     /// the program counter rather than $FFFF. See `indexed_dummy`.
-    #[save_skip(default)]
+    #[save(id = 20, default)]
     pub(crate) indexed_pc_dummies: u8,
     /// Offset from PC used by the next program-counter don't-care cycle. Only
     /// `D,R` uses more than one, at PC+0 then PC+1.
-    #[save_skip(default)]
+    #[save(id = 21, default)]
     pub(crate) indexed_pc_offset: u8,
     #[save_skip(default)]
     #[allow(dead_code)]
@@ -123,6 +132,70 @@ pub(crate) enum ExecState {
     WaitForInterrupt,
     /// SYNC: waiting for any interrupt signal
     SyncWait,
+}
+
+/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
+/// enums only, and four of these variants carry where the instruction has got
+/// to.
+///
+/// Serialized at all because a frame boundary cuts an instruction: a load that
+/// reset this to `Fetch` restarted the instruction in progress, and Star Wars
+/// came back with its PC a byte out. `WaitForInterrupt` and `SyncWait` matter
+/// beyond a few cycles: a part parked in `CWAI` or `SYNC` came back believing
+/// it had an instruction to fetch, which is a different machine rather than a
+/// slightly later one.
+///
+/// The tag is the variant's position. Nothing reads it as a discriminant, so
+/// reordering the variants above is a save-format change: keep additions at the
+/// end and bump `#[save_version]` on `M6809`.
+impl crate::core::save_state::Saveable for ExecState {
+    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
+        match self {
+            ExecState::Fetch => w.write_u8(0),
+            ExecState::Execute(opcode, cycle) => {
+                w.write_u8(1);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::ExecutePage2(opcode, cycle) => {
+                w.write_u8(2);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::ExecutePage3(opcode, cycle) => {
+                w.write_u8(3);
+                w.write_u8(*opcode);
+                w.write_u8(*cycle);
+            }
+            ExecState::Interrupt(step) => {
+                w.write_u8(4);
+                w.write_u8(*step);
+            }
+            ExecState::WaitForInterrupt => w.write_u8(5),
+            ExecState::SyncWait => w.write_u8(6),
+        }
+    }
+
+    fn load_state(
+        &mut self,
+        r: &mut crate::core::save_state::StateReader,
+    ) -> Result<(), crate::core::save_state::SaveError> {
+        *self = match r.read_u8()? {
+            0 => ExecState::Fetch,
+            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
+            2 => ExecState::ExecutePage2(r.read_u8()?, r.read_u8()?),
+            3 => ExecState::ExecutePage3(r.read_u8()?, r.read_u8()?),
+            4 => ExecState::Interrupt(r.read_u8()?),
+            5 => ExecState::WaitForInterrupt,
+            6 => ExecState::SyncWait,
+            other => {
+                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
+                    "M6809 ExecState has no variant with tag {other}"
+                )));
+            }
+        };
+        Ok(())
+    }
 }
 
 impl Default for M6809 {
