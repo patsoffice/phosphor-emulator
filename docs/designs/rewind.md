@@ -129,6 +129,40 @@ It does not affect the accounting, since the ring sums each checkpoint's own
 length, and the test exists so that a machine whose length really does follow
 the run gets noticed rather than quietly widening the band.
 
+### What a checkpoint costs in time
+
+The survey measured size; `phosphor-bench --checkpoint 30` measures the time,
+and the answer is that goal 3 holds. Release build, 600 frames, 7 reps, fastest
+reported:
+
+| Machine | One checkpoint | Amortized | Emulation | Size |
+|---|---|---|---|---|
+| `marblemadness` | 2.018 ms | 0.067 ms/f | 5.511 ms/f | 1058 KB |
+| `roadrunner` | 2.060 ms | 0.069 ms/f | 3.476 ms/f | 1059 KB |
+| `irobot` | 0.295 ms | 0.010 ms/f | 2.255 ms/f | 154 KB |
+| `joust` | 0.102 ms | 0.003 ms/f | 1.810 ms/f | 53 KB |
+| `qbert` | 0.056 ms | 0.002 ms/f | 2.645 ms/f | 27 KB |
+| `pacman` | 0.015 ms | 0.000 ms/f | 1.483 ms/f | 7 KB |
+
+Read the first column for whether a player can feel it and the second for what
+the feature costs to leave on. On the worst board a checkpoint is **2 ms on one
+frame in thirty**: that frame costs about 5.5 ms against a 16.67 ms budget at
+60 Hz, so it does not come close to a dropped frame. Amortized it is 0.07 ms a
+frame, which is 0.4% of the budget and about 2% of what that board already
+spends emulating. Everything else is an order of magnitude cheaper.
+
+So `CHECKPOINT_INTERVAL` stays at 30 and no board needs an exception. The figure
+to re-measure is the first column, and only if `save_state` changes shape or a
+board arrives with a larger window than System 1's megabyte.
+
+Two notes on the measurement. The reported size matches the ROM-less survey to
+the kilobyte (1058 KB against 1,083,038 bytes), which is worth having: the
+survey runs on blank ROMs and this run booted the real set, so the two agree
+about what a board saves. And the two System 1 boards showed a 35% to 46% run to
+run spread in their *emulation* column where every other board was inside 2%.
+That is not the checkpoint, whose own figure held within 3% across three runs,
+and it predates this flag.
+
 ### The sizing decision
 
 **A byte budget alone is the wrong shape**, and the survey is what shows it. At
@@ -356,11 +390,8 @@ the shape of the rest of the spread is not.
   is whether 30 seconds of history on the three Atari System 1 boards is short
   enough to want a larger budget, and that is answerable only by rewinding on
   one.
-* **Cost of a checkpoint on the fat boards.** The survey measured size, not
-  time. A 1.06 MB `save_state` every 30 frames is 2.1 MB/s of serialization on
-  System 1, and whether that is free at 60 Hz is unmeasured. If it is not, the
-  interval widens or those boards checkpoint less often. `phosphor-bench` is the
-  instrument.
+* ~~**Cost of a checkpoint on the fat boards.**~~ Measured, and affordable. See
+  below.
 * **Hold vs. toggle.** Hold is the proposal. Toggle is cheaper on a gamepad but
   collides with the existing pause chord; hold first, toggle is one binding
   change if it proves awkward.

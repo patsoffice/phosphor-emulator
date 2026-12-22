@@ -13,6 +13,7 @@
 //! ```text
 //! cargo run --release -p phosphor-bench -- --roms ~/ws/mame-runtime/roms
 //! cargo run --release -p phosphor-bench -- --machine galaga --frames 2000 --reps 5
+//! cargo run --release -p phosphor-bench -- --machine roadrunner --checkpoint 30
 //! ```
 //!
 //! ROM-gated: with no ROM directory it explains how to point at one and exits
@@ -133,6 +134,24 @@ struct Args {
     /// Skip the render phase (emulation and audio only).
     #[arg(long)]
     no_render: bool,
+
+    /// Also take a `save_state()` every N frames and time it as a fourth
+    /// phase. 0, the default, takes none and leaves the other numbers
+    /// comparable with runs that predate this flag.
+    ///
+    /// This is what a checkpoint rewind costs a player who never rewinds:
+    /// `--checkpoint 30` is the ring's interval (`docs/designs/rewind.md`), so
+    /// the column is the standing overhead of having the feature on. It
+    /// deliberately does not measure `load_state`, which is paid only while
+    /// actively rewinding, where a hitch is expected and the player asked for
+    /// it; restoring here would also rewind the benchmark and remeasure the
+    /// same frames.
+    ///
+    /// The bytes column cross-checks the ROM-less survey in
+    /// `machines/tests/save_state_tests.rs` against a machine booted from real
+    /// ROMs.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    checkpoint: u64,
 }
 
 /// Per-frame wall-clock cost of one repetition, split by phase.
@@ -140,11 +159,24 @@ struct Rep {
     emulate: Duration,
     render: Duration,
     audio: Duration,
+    /// Time in `save_state()`, zero unless `--checkpoint` asked for them.
+    checkpoint: Duration,
+    /// Checkpoints taken and the bytes they came to, for the size column.
+    checkpoints: u64,
+    checkpoint_bytes: u64,
 }
 
 impl Rep {
     fn total(&self) -> Duration {
-        self.emulate + self.render + self.audio
+        self.emulate + self.render + self.audio + self.checkpoint
+    }
+
+    /// Mean bytes per checkpoint, or 0 when none were taken.
+    fn bytes_each(&self) -> u64 {
+        match self.checkpoints {
+            0 => 0,
+            n => self.checkpoint_bytes / n,
+        }
     }
 }
 
@@ -264,8 +296,11 @@ fn bench_machine(name: &str, roms: &Path, args: &Args) -> Result<MachineResult, 
         let mut emulate = Duration::ZERO;
         let mut render = Duration::ZERO;
         let mut audio_time = Duration::ZERO;
+        let mut checkpoint = Duration::ZERO;
+        let mut checkpoints = 0u64;
+        let mut checkpoint_bytes = 0u64;
 
-        for _ in 0..args.frames {
+        for frame in 0..args.frames {
             let t0 = Instant::now();
             harness.run_frame();
             let t1 = Instant::now();
@@ -278,6 +313,15 @@ fn bench_machine(name: &str, roms: &Path, args: &Args) -> Result<MachineResult, 
             harness.machine_mut().fill_audio(&mut audio);
             let t3 = Instant::now();
 
+            // After the drain, as the frontend's loop would reach it.
+            if args.checkpoint > 0 && frame % args.checkpoint == 0 {
+                let state = harness.machine().save_state();
+                let t4 = Instant::now();
+                checkpoint += t4 - t3;
+                checkpoints += 1;
+                checkpoint_bytes += state.map_or(0, |s| s.len() as u64);
+            }
+
             emulate += t1 - t0;
             render += t2 - t1;
             audio_time += t3 - t2;
@@ -287,6 +331,9 @@ fn bench_machine(name: &str, roms: &Path, args: &Args) -> Result<MachineResult, 
             emulate,
             render,
             audio: audio_time,
+            checkpoint,
+            checkpoints,
+            checkpoint_bytes,
         });
     }
 
@@ -366,13 +413,24 @@ fn main() {
             .map(|s| format!(", rom set {s}"))
             .unwrap_or_default(),
     );
+    // The checkpoint columns appear only when asked for, so a default run
+    // prints the same table it printed before the flag existed.
+    let ckpt_header = match args.checkpoint {
+        0 => String::new(),
+        n => format!(" {:>10} {:>10}", format!("ckpt/{n} ms"), "ckpt KB"),
+    };
     println!(
-        "{:<12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8}",
-        "machine", "emul ms/f", "rend ms/f", "aud ms/f", "total ms/f", "fps", "x rt"
+        "{:<12} {:>10} {:>10} {:>10}{} {:>10} {:>10} {:>8}",
+        "machine", "emul ms/f", "rend ms/f", "aud ms/f", ckpt_header, "total ms/f", "fps", "x rt"
     );
-    println!("{}", "-".repeat(76));
+    println!("{}", "-".repeat(76 + ckpt_header.len()));
 
     let mut failures = Vec::new();
+    // (machine, ms for one save_state, KB it produced), for the footer. The
+    // table's column is amortized per frame so it can sit beside the other
+    // phases and feed the total, but what decides whether a player feels a
+    // checkpoint is the cost of the one frame that takes it.
+    let mut per_checkpoint: Vec<(String, f64, u64)> = Vec::new();
 
     for name in &machines {
         match bench_machine(name, &roms, &args) {
@@ -384,12 +442,30 @@ fn main() {
                     .spread_pct(f)
                     .map(|s| format!("+/-{s:.1}%"))
                     .unwrap_or_default();
+                let ckpt = match args.checkpoint {
+                    0 => String::new(),
+                    _ => {
+                        if rep.checkpoints > 0 {
+                            per_checkpoint.push((
+                                result.name.clone(),
+                                rep.checkpoint.as_secs_f64() * 1000.0 / rep.checkpoints as f64,
+                                rep.bytes_each().div_ceil(1024),
+                            ));
+                        }
+                        format!(
+                            " {:>10.3} {:>10}",
+                            ms_per_frame(rep.checkpoint, f),
+                            rep.bytes_each().div_ceil(1024),
+                        )
+                    }
+                };
                 println!(
-                    "{:<12} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10.1} {:>7.2}x  {}",
+                    "{:<12} {:>10.3} {:>10.3} {:>10.3}{} {:>10.3} {:>10.1} {:>7.2}x  {}",
                     result.name,
                     ms_per_frame(rep.emulate, f),
                     ms_per_frame(rep.render, f),
                     ms_per_frame(rep.audio, f),
+                    ckpt,
                     ms_per_frame(rep.total(), f),
                     fps,
                     fps / result.frame_rate_hz,
@@ -400,6 +476,13 @@ fn main() {
                 println!("{name:<12} {:>10}  {e}", "-");
                 failures.push(name.clone());
             }
+        }
+    }
+
+    if !per_checkpoint.is_empty() {
+        println!("\none checkpoint, on the frame that takes it:");
+        for (name, ms, kb) in &per_checkpoint {
+            println!("  {name:<12} {ms:>7.3} ms  {kb:>6} KB");
         }
     }
 
@@ -421,6 +504,9 @@ mod tests {
             emulate: Duration::from_millis(ms),
             render: Duration::ZERO,
             audio: Duration::ZERO,
+            checkpoint: Duration::ZERO,
+            checkpoints: 0,
+            checkpoint_bytes: 0,
         }
     }
 
@@ -464,6 +550,26 @@ mod tests {
         assert!((a - b).abs() < 1e-9, "{a} vs {b}");
     }
 
+    /// The checkpoint phase counts toward the frame cost, because a player who
+    /// has the feature on pays it every interval whether or not they rewind.
+    #[test]
+    fn checkpoint_time_is_part_of_the_total() {
+        let mut r = rep(500);
+        r.checkpoint = Duration::from_millis(100);
+        assert_eq!(r.total(), Duration::from_millis(600));
+    }
+
+    /// Bytes per checkpoint is a mean over those actually taken, and a run that
+    /// took none reports zero rather than dividing by it.
+    #[test]
+    fn bytes_each_averages_over_the_checkpoints_taken() {
+        let mut r = rep(0);
+        assert_eq!(r.bytes_each(), 0, "no checkpoints, no division");
+        r.checkpoints = 4;
+        r.checkpoint_bytes = 4_000;
+        assert_eq!(r.bytes_each(), 1_000);
+    }
+
     #[test]
     fn fps_is_derived_from_total_not_emulation_alone() {
         let r = MachineResult {
@@ -473,6 +579,9 @@ mod tests {
                 emulate: Duration::from_millis(500),
                 render: Duration::from_millis(300),
                 audio: Duration::from_millis(200),
+                checkpoint: Duration::ZERO,
+                checkpoints: 0,
+                checkpoint_bytes: 0,
             }],
         };
         // 1000 ms total for 600 frames => 600 fps.
