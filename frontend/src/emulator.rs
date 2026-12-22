@@ -683,6 +683,13 @@ pub fn run(
     // every rebuild. Deferred like the rebuilds themselves, because it needs
     // the session and the loop body holds the machine borrowed out of it.
     let mut pin_start_requested = true;
+    // Where a rewind landed, shown over the picture for as long as the machine
+    // stays held there. The notice beside it fades after 2.5 s, which is right
+    // for confirming an action and wrong for aiming one: a player scrubbing
+    // back needs the position in front of them the whole time. Cleared when
+    // the machine runs again, since the picture is then live and the readout
+    // would be describing a moment that has gone.
+    let mut rewind_readout: Option<String> = None;
 
     'main: loop {
         let t0 = Instant::now();
@@ -1624,6 +1631,8 @@ pub fn run(
                             notices.info(format!(
                                 "Rewind: frame {frame} ({held:.1} s held) {resume_hint}"
                             ));
+                            rewind_readout =
+                                Some(format!("REWIND frame {frame} ({held:.1} s held)"));
                         }
                         Err(e) => {
                             log::error!("rewind failed: {e}");
@@ -1726,6 +1735,15 @@ pub fn run(
                 Err(e) => log::trace!("rewind: no checkpoint this frame: {e}"),
             }
             machine = sess.machine_mut();
+        }
+
+        // The rewind readout goes once the machine is live again. Checked
+        // after the frame rather than before, because the frame a rewind
+        // itself runs to repaint leaves the machine held (`StepFrame` re-holds
+        // on its own), so this does not clear the readout in the same
+        // iteration that set it.
+        if debug_state.run_mode == RunMode::Running {
+            rewind_readout = None;
         }
 
         // Shown for the whole of playback, not gated behind the FPS toggle:
@@ -1880,11 +1898,12 @@ pub fn run(
                 let rot = orientation_degrees(machine.orientation());
                 let paused = debug_state.run_mode == RunMode::Paused;
                 let recording = movie_capture.is_recording();
-                if show_fps || paused || movie_status.is_some() {
+                if show_fps || paused || movie_status.is_some() || rewind_readout.is_some() {
                     let fps = show_fps.then(|| fps_text.clone());
-                    let stats = overlay_stats_with_movie(
+                    let stats = overlay_status_lines(
                         show_fps.then(|| machine.overlay_stats()).flatten(),
                         movie_status.as_deref(),
+                        rewind_readout.as_deref(),
                     );
                     video.present_vectors_with_overlay(
                         renderer,
@@ -2083,9 +2102,10 @@ pub fn run(
                     // FPS / PAUSED over the picture. PAUSED shows independent
                     // of the FPS readout.
                     let fps = show_fps.then(|| fps_text.clone());
-                    let stats = overlay_stats_with_movie(
+                    let stats = overlay_status_lines(
                         show_fps.then(|| machine.overlay_stats()).flatten(),
                         movie_status.as_deref(),
+                        rewind_readout.as_deref(),
                     );
                     let paused = debug_state.run_mode != RunMode::Running;
                     let recording = movie_capture.is_recording();
@@ -2455,9 +2475,6 @@ pub fn fit_aspect(available: egui::Vec2, aspect: f32) -> (egui::Vec2, egui::Vec2
 
 /// Merge the machine's own overlay stats with a movie-playback status line.
 ///
-/// The movie line comes first because it is the reason the window is open
-/// during a replay, and it is the number a golden pin's `frames` field wants
-/// read off the screen.
 /// A path's file name, for a notice over the picture; the log keeps the path.
 pub(crate) fn file_name(path: &std::path::Path) -> String {
     path.file_name()
@@ -2465,17 +2482,61 @@ pub(crate) fn file_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn overlay_stats_with_movie(stats: Option<String>, movie: Option<&str>) -> Option<String> {
-    match (movie, stats) {
-        (Some(m), Some(s)) => Some(format!("{m}\n{s}")),
-        (Some(m), None) => Some(m.to_string()),
-        (None, s) => s,
+/// Stack the standing overlay lines, most situational first.
+///
+/// The rewind readout and the movie counter come above the machine's own stats
+/// because each is the reason the window is being looked at while it is up, and
+/// the movie line in particular is the number a golden pin's `frames` field
+/// wants read off the screen. The two cannot both be present: a rewind is
+/// refused for the whole of a take, so their order relative to each other never
+/// arises in practice and is fixed here only so the output is deterministic.
+///
+/// Unlike the machine's stats, neither is gated on the FPS toggle. A player
+/// scrubbing needs to see where they are whether or not they asked for a frame
+/// counter.
+fn overlay_status_lines(
+    stats: Option<String>,
+    movie: Option<&str>,
+    rewind: Option<&str>,
+) -> Option<String> {
+    let lines: Vec<&str> = [rewind, movie, stats.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    match lines.is_empty() {
+        true => None,
+        false => Some(lines.join("\n")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The standing lines stack most-situational first, and an absent one
+    /// takes no room rather than leaving a blank line in the overlay.
+    #[test]
+    fn the_standing_overlay_lines_stack_in_order() {
+        assert_eq!(overlay_status_lines(None, None, None), None);
+        assert_eq!(
+            overlay_status_lines(Some("cpu 50%".into()), None, None).as_deref(),
+            Some("cpu 50%")
+        );
+        assert_eq!(
+            overlay_status_lines(None, None, Some("REWIND frame 90")).as_deref(),
+            Some("REWIND frame 90"),
+            "a rewind readout shows with no stats line and no FPS toggle"
+        );
+        assert_eq!(
+            overlay_status_lines(Some("cpu 50%".into()), Some("MOVIE 3/9"), None).as_deref(),
+            Some("MOVIE 3/9\ncpu 50%"),
+            "the movie counter stays above the machine's own stats"
+        );
+        assert_eq!(
+            overlay_status_lines(Some("cpu 50%".into()), None, Some("REWIND frame 90")).as_deref(),
+            Some("REWIND frame 90\ncpu 50%")
+        );
+    }
 
     fn motion_from(which: u32) -> Event {
         Event::MouseMotion {

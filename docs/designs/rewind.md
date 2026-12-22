@@ -315,11 +315,18 @@ table. The shipped one does not, and does not need to, for this reason.)
   recorded yet" against "at the oldest checkpoint"). Those two matter because
   silence is otherwise indistinguishable from a key that is not working.
 
-  This is **not** the persistent readout the draft called an overlay. A notice
-  fades after 2.5 s, so during a scrub the player sees the position update and
-  then the screen goes clean. Whether a held rewind wants a standing readout
-  instead is a question for the first person to scrub with it; the hooks are in
-  `draw_status`, which already takes the movie counter.
+* **Overlay**, beside that notice and for a different job. `REWIND frame 1110
+  (18.0 s held)` stands over the picture for as long as the machine stays held
+  at the rewound point, and goes when it runs again. The notice confirms the
+  action and is right to fade after 2.5 s; a player *aiming* a rewind needs the
+  position in front of them the whole time, which is what the draft meant by an
+  overlay and what a fading line cannot do.
+
+  It stacks with the movie counter through the same composer, above the
+  machine's own stats, and like the movie counter it is not gated on the FPS
+  toggle: somebody scrubbing needs to see where they are whether or not they
+  asked for a frame counter. The two can never both be up, since a rewind is
+  refused for the whole of a take.
 * **Guards.** Refused while a movie is recording or replaying, in the same
   `enable` arms that refuse a state load, and refused while the debug socket is
   attached. See the Phasing notes for why the socket is a refusal rather than a
