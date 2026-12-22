@@ -4,8 +4,12 @@
 //! builds the engine (see [`phosphor_script::rhai_api`]), optionally pre-binds a
 //! machine handle `m` when `--machine` + a rompath are given, evaluates the
 //! source, and returns an [`ExitCode`]. Output convention mirrors `disasm`: the
-//! script's own `print`/`debug` and any result go to stdout; errors go to stderr
-//! and exit non-zero.
+//! script's own `print`/`debug` go to stdout; errors go to stderr and exit
+//! non-zero.
+//!
+//! `--json` splits that stream the way the rest of the repo's CLIs do, because
+//! the result becomes the parseable product: the script's final expression goes
+//! to stdout as JSON and `print`/`debug` move to stderr.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,7 +19,8 @@ use clap::{Parser, Subcommand};
 use rhai::{Dynamic, Map, Scope};
 
 use phosphor_script::{
-    build_engine, open_machine, open_machine_lenient, open_machine_set, open_machine_set_lenient,
+    Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
+    open_machine_set_lenient,
 };
 
 #[derive(Parser)]
@@ -64,6 +69,24 @@ enum Command {
         /// several targets, since `import` takes only a literal path.
         #[arg(long, value_name = "KEY=VALUE")]
         define: Vec<String>,
+        /// Directory to search for `import`ed modules, after the importing
+        /// script's own directory. Repeatable, earlier paths win.
+        ///
+        /// Without this an `import "mach"` only resolves beside the script, so
+        /// a one-off probe has to be written into the tree next to the library
+        /// it wants. `PHOSPHOR_SCRIPT_PATH` sets the same thing as a
+        /// `:`-separated list, so a shared library need not be named on every
+        /// invocation.
+        #[arg(long = "script-path", short = 'I', value_name = "DIR")]
+        script_paths: Vec<PathBuf>,
+        /// Write the script's final expression to stdout as JSON, and send
+        /// `print`/`debug` to stderr so stdout carries only the result.
+        ///
+        /// Without this a script's only channel is `print`, so a caller reads
+        /// a verdict by grepping prose. With it the verdict is a value:
+        /// end the script with a map and parse it.
+        #[arg(long)]
+        json: bool,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -113,6 +136,8 @@ fn run_command(cmd: Command) -> Result<String, String> {
             no_verify,
             elf,
             define,
+            script_paths,
+            json,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
@@ -123,6 +148,8 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 no_verify,
                 elf,
                 params: parse_defines(&define)?,
+                script_paths: search_paths(script_paths),
+                json,
             };
             match run.source {
                 Source::File(path) => run_script_file(&path, &bind),
@@ -342,6 +369,131 @@ struct Prebind {
     no_verify: bool,
     elf: Vec<PathBuf>,
     params: Map,
+    /// Extra directories `import` searches, after the importing script's own.
+    script_paths: Vec<PathBuf>,
+    /// Emit the script's final expression as JSON, with `print` on stderr.
+    json: bool,
+}
+
+/// Send `print`/`debug` to stderr when the result owns stdout.
+///
+/// The crate's own rule for its CLIs: what a script might parse goes to
+/// stdout, everything about the run goes to stderr. With `--json` the result
+/// is the parseable thing, so prose has to move out of its way or the stream
+/// is not JSON.
+fn redirect_print_for_json(engine: &mut rhai::Engine, json: bool) {
+    if !json {
+        return;
+    }
+    engine.on_print(|text| eprintln!("{text}"));
+    engine.on_debug(|text, source, pos| match source {
+        Some(src) => eprintln!("{text}  [{src} @ {pos:?}]"),
+        None => eprintln!("{text}  [{pos:?}]"),
+    });
+}
+
+/// What the run writes to stdout: the script's value as JSON, or nothing.
+///
+/// Without `--json` the script's own `print` output is the whole product, and
+/// a trailing value is not written: scripts have always ended on whatever
+/// expression happened to be last, so printing it now would add noise to every
+/// existing script.
+fn result_output(value: &Dynamic, json: bool) -> Result<String, String> {
+    if !json {
+        return Ok(String::new());
+    }
+    let out = to_json(value)?;
+    serde_json::to_string_pretty(&out)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| format!("encoding the script's result: {e}"))
+}
+
+/// The script's value as JSON, for `--json`.
+///
+/// Hand-written rather than taken from rhai's `serde` feature, which would
+/// change the engine's compiled surface for one conversion. It covers what a
+/// script actually produces as a verdict: the scalars, arrays and maps the
+/// bindings already return (`hits()`, `regs()`, `exceptions()` are all maps or
+/// arrays of maps).
+///
+/// A custom type is an error rather than a stringified placeholder. A script
+/// ending in `m` or a `Snapshot` has not produced a result, and quietly
+/// emitting `"Machine"` would be a verdict that looks like data.
+fn to_json(value: &Dynamic) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+
+    if value.is_unit() {
+        return Ok(Value::Null);
+    }
+    if let Ok(b) = value.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    if let Ok(i) = value.as_int() {
+        return Ok(Value::Number(i.into()));
+    }
+    if let Ok(f) = value.as_float() {
+        return serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| format!("the script's result {f} is not representable in JSON"));
+    }
+    if value.is_string() {
+        return Ok(Value::String(value.clone().into_string()?));
+    }
+    if value.is_array() {
+        let items = value
+            .clone()
+            .into_array()
+            .map_err(|e| format!("reading the script's array result: {e}"))?;
+        return items
+            .iter()
+            .map(to_json)
+            .collect::<Result<_, _>>()
+            .map(Value::Array);
+    }
+    if value.is_map() {
+        let map = value
+            .clone()
+            .try_cast::<Map>()
+            .ok_or_else(|| "reading the script's map result".to_string())?;
+        let mut out = serde_json::Map::new();
+        for (k, v) in &map {
+            out.insert(k.to_string(), to_json(v)?);
+        }
+        return Ok(Value::Object(out));
+    }
+    if value.is_blob() {
+        let bytes = value
+            .clone()
+            .into_blob()
+            .map_err(|e| format!("reading the script's blob result: {e}"))?;
+        return Ok(Value::Array(
+            bytes.iter().map(|b| Value::Number((*b).into())).collect(),
+        ));
+    }
+    Err(format!(
+        "the script's result is a {}, which has no JSON form; end the script with a value \
+         (a map, an array, a number or a string)",
+        value.type_name()
+    ))
+}
+
+/// The `import` search path: `--script-path` first, then
+/// `PHOSPHOR_SCRIPT_PATH` split on `:`.
+///
+/// The environment variable exists so a shared script library does not have to
+/// be named on every invocation, which is the difference between a probe being
+/// a one-liner and being a chore. Empty entries are dropped rather than
+/// resolving to the working directory, since `A::B` and a trailing `:` are
+/// easy to write by accident and a silent extra search path is hard to notice.
+fn search_paths(mut from_flags: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Ok(env) = std::env::var("PHOSPHOR_SCRIPT_PATH") {
+        from_flags.extend(
+            env.split(':')
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    from_flags
 }
 
 /// The `params` map from `--define KEY=VALUE` arguments. Values stay
@@ -370,16 +522,19 @@ fn parse_defines(defines: &[String]) -> Result<Map, String> {
 /// The scope a `run` evaluates in: `params` always (empty without
 /// `--define`, so `params.x` reads `()` rather than failing on an unknown
 /// variable), and `m` when a machine is pre-bound.
-fn scope_for(bind: &Prebind) -> Result<Scope<'static>, String> {
+/// Returns the scope and the bound handle, if one was bound: the caller also
+/// registers it as `machine()` so script functions can reach it. See
+/// [`phosphor_script::register_machine_handle`].
+fn scope_for(bind: &Prebind) -> Result<(Scope<'static>, Option<Machine>), String> {
     let mut scope = Scope::new();
     scope.push_constant("params", bind.params.clone());
-    bind_machine(&mut scope, bind)?;
-    Ok(scope)
+    let m = bind_machine(&mut scope, bind)?;
+    Ok((scope, m))
 }
 
 /// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
 /// supplied, with its ELF files loaded.
-fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
+fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<Option<Machine>, String> {
     match (bind.machine.as_deref(), bind.rompath.as_deref()) {
         (Some(name), Some(path)) => {
             let m = match (bind.rom_set.as_deref(), bind.no_verify) {
@@ -391,15 +546,15 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
             if !bind.elf.is_empty() {
                 m.borrow_mut().load_elf(&bind.elf)?;
             }
-            scope.push("m", m);
-            Ok(())
+            scope.push("m", m.clone());
+            Ok(Some(m))
         }
         (None, None) if !bind.elf.is_empty() => Err(
             "--elf loads symbols for the pre-bound `m`, which needs --machine <name> and \
              <rompath>; a script that opens its own machine calls m.load_elf(path)"
                 .to_string(),
         ),
-        (None, None) => Ok(()),
+        (None, None) => Ok(None),
         _ => Err(
             "both --machine <name> and <rompath> are required to pre-bind `m` \
              (or pass neither and let the script call open())"
@@ -412,13 +567,17 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
 /// in error messages (`<inline>` or `<stdin>`). Returns whatever should be
 /// written to stdout (empty here: the script drives its own `print` output).
 fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, String> {
-    let engine = build_engine();
-    let mut scope = scope_for(bind)?;
-
-    engine
-        .run_with_scope(&mut scope, source)
+    let mut engine = build_engine();
+    phosphor_script::set_script_search_paths(&mut engine, &bind.script_paths);
+    redirect_print_for_json(&mut engine, bind.json);
+    let (mut scope, m) = scope_for(bind)?;
+    if let Some(m) = m {
+        phosphor_script::register_machine_handle(&mut engine, m);
+    }
+    let value = engine
+        .eval_with_scope::<Dynamic>(&mut scope, source)
         .map_err(|e| format!("{label}: {e}"))?;
-    Ok(String::new())
+    result_output(&value, bind.json).map_err(|e| format!("{label}: {e}"))
 }
 
 /// Evaluate the script file at `path` in the same scope [`run_script`]
@@ -430,17 +589,21 @@ fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, Strin
 /// from sibling `.rhai` files. Inline and stdin sources have no file to be
 /// relative to, so their imports keep resolving from the working directory.
 fn run_script_file(path: &Path, bind: &Prebind) -> Result<String, String> {
-    let engine = build_engine();
-    let mut scope = scope_for(bind)?;
+    let mut engine = build_engine();
+    phosphor_script::set_script_search_paths(&mut engine, &bind.script_paths);
+    let (mut scope, m) = scope_for(bind)?;
+    if let Some(m) = m {
+        phosphor_script::register_machine_handle(&mut engine, m);
+    }
 
     let label = path.display().to_string();
     let ast = engine
         .compile_file_with_scope(&scope, path.to_path_buf())
         .map_err(|e| format!("{label}: {e}"))?;
-    engine
-        .run_ast_with_scope(&mut scope, &ast)
+    let value = engine
+        .eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
         .map_err(|e| format!("{label}: {e}"))?;
-    Ok(String::new())
+    result_output(&value, bind.json).map_err(|e| format!("{label}: {e}"))
 }
 
 #[cfg(test)]
@@ -449,6 +612,54 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The shapes a verdict actually takes: a map of scalars, nested arrays,
+    /// and the unit a script that printed its way to an answer returns.
+    #[test]
+    fn a_script_result_becomes_the_json_a_caller_can_parse() {
+        let engine = build_engine();
+
+        let value: Dynamic = engine
+            .eval(r#"#{ verdict: "ok", hits: 3, clean: true, where: [1, 2] }"#)
+            .expect("evaluates");
+        let json = to_json(&value).expect("converts");
+        assert_eq!(json["verdict"], serde_json::json!("ok"));
+        assert_eq!(json["hits"], serde_json::json!(3));
+        assert_eq!(json["clean"], serde_json::json!(true));
+        assert_eq!(json["where"], serde_json::json!([1, 2]));
+
+        let unit: Dynamic = engine.eval("()").expect("evaluates");
+        assert_eq!(to_json(&unit).expect("converts"), serde_json::Value::Null);
+
+        let nested: Dynamic = engine.eval("[[1], [2, 3]]").expect("evaluates");
+        assert_eq!(
+            to_json(&nested).expect("converts"),
+            serde_json::json!([[1], [2, 3]])
+        );
+    }
+
+    /// A custom type is refused rather than stringified. A script ending on
+    /// `m` has not produced a result, and `"Machine"` in the output would be a
+    /// verdict that looks like data.
+    #[test]
+    fn a_custom_type_result_is_an_error_naming_the_type() {
+        // Any type the conversion does not know; a `Machine` or a `Snapshot`
+        // reaches the same branch and needs a booted machine to build.
+        let value = Dynamic::from(std::time::Duration::from_secs(1));
+        let err = to_json(&value).expect_err("no JSON form");
+        assert!(err.contains("no JSON form"), "{err}");
+        assert!(err.contains("end the script with a value"), "{err}");
+    }
+
+    /// Without `--json` nothing is written to stdout by the runner, so every
+    /// existing script keeps its `print` output as its whole product.
+    #[test]
+    fn the_default_run_writes_no_result() {
+        let engine = build_engine();
+        let value: Dynamic = engine.eval("42").expect("evaluates");
+        assert_eq!(result_output(&value, false).expect("ok"), "");
+        assert_eq!(result_output(&value, true).expect("ok"), "42\n");
     }
 
     #[test]

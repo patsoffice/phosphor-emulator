@@ -35,6 +35,11 @@ struct Args {
     /// Build --machine with no ROMs (for exploring a board, and for tests).
     #[arg(long)]
     bare: bool,
+    /// Boot --rom even though its files do not match their recorded CRC32s: a
+    /// modified dump or a development build. Every file must still be present
+    /// at the right size. Also settable per call as open's no_verify.
+    #[arg(long, requires = "rom")]
+    no_verify: bool,
     /// An ELF file whose symbols belong to the loaded code. Repeatable.
     #[arg(long)]
     elf: Vec<PathBuf>,
@@ -52,7 +57,11 @@ fn main() -> ExitCode {
     let args = Args::parse();
 
     let boot = match (args.machine, args.rom, args.bare) {
-        (Some(machine), Some(rom_path), false) => Some(Boot::Rom { machine, rom_path }),
+        (Some(machine), Some(rom_path), false) => Some(Boot::Rom {
+            machine,
+            rom_path,
+            lenient: args.no_verify,
+        }),
         (Some(machine), None, true) => Some(Boot::Bare { machine }),
         (None, None, false) => None,
         (Some(_), None, false) => {

@@ -38,7 +38,7 @@ pub use effects::{
 pub use rewind::{CHECKPOINT_INTERVAL, REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS, RewindRing};
 pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
-    open_machine_set_lenient,
+    open_machine_set_lenient, register_machine_handle, set_script_search_paths,
 };
 pub use session::{
     CallOutcome, CallSpec, DebugSession, RunUntilOptions, SeenException, SessionMut, Snapshot,

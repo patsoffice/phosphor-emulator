@@ -276,7 +276,7 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Boot a machine: the registered name, an absolute ROM zip or directory path (omit for no ROMs), and optional absolute ELF paths for the loaded code. Replaces any open machine and clears the replay log and watches. Returns status."
+        description = "Boot a machine: the registered name, an absolute ROM zip or directory path (omit for no ROMs), and optional absolute ELF paths for the loaded code. Set no_verify to boot a modified or development-build dump whose CRC32s do not match. Replaces any open machine and clears the replay log and watches. Returns status."
     )]
     async fn open(&self, Parameters(a): Parameters<OpenArgs>) -> Result<CallToolResult, ErrorData> {
         if let Some(refused) = self.local_only("open") {
@@ -287,6 +287,7 @@ impl PhosphorServer {
                 Some(rom_path) => Boot::Rom {
                     machine: a.machine,
                     rom_path,
+                    lenient: a.no_verify,
                 },
                 None => Boot::Bare { machine: a.machine },
             };

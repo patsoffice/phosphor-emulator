@@ -31,6 +31,15 @@ pub struct OpenArgs {
     /// status warns that the zip may be stale.
     #[serde(default)]
     pub elf: Vec<String>,
+    /// Boot a ROM set whose files do not match their recorded CRC32s: a
+    /// modified dump or a development build. Every file must still be present
+    /// at the right size. Default false.
+    ///
+    /// Set this for a zip your own build produced. Without it such a set is
+    /// refused outright, and because `open` is the only way in, the refusal
+    /// takes every other tool with it.
+    #[serde(default)]
+    pub no_verify: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

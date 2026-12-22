@@ -87,6 +87,21 @@ library code can live in sibling `.rhai` files next to the script that uses
 it. Inline (`-e`) and stdin (`-`) sources have no file to be relative to, so
 their imports resolve from the process working directory.
 
+**To import a library from somewhere else, give it a search path.**
+`--script-path DIR` (or `-I DIR`, repeatable) adds a directory searched after
+the importing script's own, and `PHOSPHOR_SCRIPT_PATH` sets the same thing as a
+`:`-separated list so a shared library need not be named on every invocation:
+
+```bash
+export PHOSPHOR_SCRIPT_PATH=~/ws/project-skyhook/tests/phosphor
+phosphor-script run /tmp/probe.rhai --machine skyhook ~/roms   # import "mach" resolves
+```
+
+Without that, a one-off probe has to be written into the tree beside the
+library it wants, and then remembered and deleted. Script-relative resolution
+stays first, so a module sitting next to the script always wins over one with
+the same name on the search path.
+
 ### Parameters
 
 `--define KEY=VALUE` (repeatable) sets `params.KEY` to the string `VALUE`.
@@ -139,6 +154,8 @@ accessor.
 | `m.load_movie_lenient(path)` | `load_movie_lenient` | `()` — like `load_movie`, but replays a movie recorded against a different dump of the same machine; errors on a movie for another machine |
 | `m.step()` | `step` | `int` — advance one cycle; bitmask of CPUs at an instruction boundary |
 | `m.read(cpu, addr)` | `read` | `int` — byte value, or `-1` if unmapped / no debug support |
+| `m.read16_be(cpu, addr)` / `_le` | `read` ×2 | `int`: two bytes composed in the named order, `-1` if either is unmapped |
+| `m.read32_be(cpu, addr)` / `_le` | `read` ×4 | `int`: four bytes, the same way |
 | `m.pc(cpu)` | `pc` | `int` — program counter, or `-1` if none |
 | `m.regs(cpu)` | `regs` | `Map` — register name → value |
 | `m.disasm(cpu, addr)` | `disasm` | `String` — one instruction (empty if no debug support) |
@@ -739,6 +756,86 @@ thresholds without recompiling or hand-editing NVRAM.
 `on_reset` option only takes effect after `m.reset()`). `set_dip` is the
 ergonomic path — `m.set_dip("Difficulty", "Hard")` — resolving the option and
 choice from that metadata.
+
+### Results
+
+By default a script's only output channel is `print`, so a caller reads a
+verdict by grepping prose. `--json` makes the verdict a value: the script's
+final expression is written to stdout as JSON, and `print`/`debug` move to
+stderr so stdout carries only the result.
+
+```bash
+phosphor-script run probe.rhai --machine skyhook ~/roms --json | jq .verdict
+```
+
+```rhai
+let hits = machine().hits();
+print(`watched ${hits.len()} writes`);          // stderr
+#{ verdict: if hits.is_empty() { "clean" } else { "wrote" }, hits: hits.len() }
+```
+
+- Maps, arrays, strings, numbers, booleans, blobs (as byte arrays) and `()`
+  (as `null`) convert. A custom type is an error naming the type rather than a
+  stringified placeholder: a script ending on `m` has not produced a result,
+  and `"Machine"` in the output would be a verdict that looks like data.
+- Without `--json` nothing extra is written, so existing scripts are unchanged
+  whatever their last expression happens to be.
+
+### Writing helpers
+
+A Rhai `fn` is **pure**: it cannot see the scope that calls it, so it cannot
+read the pre-bound `m`. Worse, finding that out costs a whole run, because
+`Variable not found: m` arrives when the function is *called* rather than when
+the script is parsed, and by then the machine has booted and run however many
+frames the script asked for.
+
+Use **`machine()`**, which returns the same handle and is a registered function
+rather than a variable, so a helper can reach it with nothing threaded through:
+
+```rhai
+fn counter() { machine().read(0, 0x401302) }   // works
+fn broken()  { m.read(0, 0x401302) }           // Variable not found: m, at call time
+```
+
+`m` is still bound and is still the shorter spelling at the top level, where it
+works. `machine()` is defined only when `--machine` and a rompath pre-bound one;
+a script that calls `open(...)` itself holds its own handle already.
+
+The same restriction is why `params` has the carve-out described under
+[Parameters](#parameters): a function defined inside an imported module cannot
+see it either.
+
+### Byte order
+
+`read16_*` and `read32_*` spell the byte order rather than defaulting it,
+because nothing in the debug surface reports a CPU's endianness and a wrong
+guess produces a plausible wrong number instead of an error. A 68000 board
+wants `_be`, a Z80 or 6502 board `_le`:
+
+```rhai
+let score = machine().read32_be(0, 0x401302);   // System 1, 68000
+let lives = machine().read16_le(0, 0x4E00);     // a Z80 board
+```
+
+They exist so that each consumer does not write its own `rd16`/`rd32` and
+decide the order again. Any byte unmapped makes the whole read `-1`: a composed
+value with a hole in it is not a value.
+
+### Gotchas
+
+- **A negative hex literal does not parse.** `-0x20` is a syntax error
+  (`Invalid number: 'x20'`): Rhai's tokenizer reads `-0` and then chokes on the
+  rest. A space fixes it, and so does decimal or a subtraction:
+
+  ```rhai
+  let a = -0x20;      // Syntax error: Invalid number: 'x20'
+  let b = - 0x20;     // -32
+  let c = -32;        // -32
+  let d = base - 0x20;
+  ```
+
+  This is upstream in Rhai rather than in these bindings, so it is a thing to
+  know rather than a thing to fix here.
 
 ### Determinism & safety
 

@@ -49,6 +49,7 @@ fn open_marble(dir: &std::path::Path) -> Engine {
         Boot::Rom {
             machine: "marblemadness".to_string(),
             rom_path: dir.to_str().unwrap().to_string(),
+            lenient: false,
         },
         Vec::new(),
         Arc::new(AtomicBool::new(false)),

@@ -18,6 +18,7 @@ fn skyhook() -> Option<Engine> {
             Boot::Rom {
                 machine: "skyhook".to_string(),
                 rom_path: zip,
+                lenient: false,
             },
             Vec::new(),
             Arc::new(AtomicBool::new(false)),
@@ -88,6 +89,7 @@ fn the_build_elf_files_name_the_game() {
         Boot::Rom {
             machine: "skyhook".to_string(),
             rom_path: zip,
+            lenient: false,
         },
         elfs,
         Arc::new(AtomicBool::new(false)),
