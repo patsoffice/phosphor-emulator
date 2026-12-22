@@ -15,7 +15,8 @@ use clap::{Parser, Subcommand};
 use rhai::{Dynamic, Map, Scope};
 
 use phosphor_script::{
-    build_engine, open_machine, open_machine_lenient, open_machine_set, open_machine_set_lenient,
+    Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
+    open_machine_set_lenient,
 };
 
 #[derive(Parser)]
@@ -64,6 +65,16 @@ enum Command {
         /// several targets, since `import` takes only a literal path.
         #[arg(long, value_name = "KEY=VALUE")]
         define: Vec<String>,
+        /// Directory to search for `import`ed modules, after the importing
+        /// script's own directory. Repeatable, earlier paths win.
+        ///
+        /// Without this an `import "mach"` only resolves beside the script, so
+        /// a one-off probe has to be written into the tree next to the library
+        /// it wants. `PHOSPHOR_SCRIPT_PATH` sets the same thing as a
+        /// `:`-separated list, so a shared library need not be named on every
+        /// invocation.
+        #[arg(long = "script-path", short = 'I', value_name = "DIR")]
+        script_paths: Vec<PathBuf>,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -113,6 +124,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             no_verify,
             elf,
             define,
+            script_paths,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
@@ -123,6 +135,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 no_verify,
                 elf,
                 params: parse_defines(&define)?,
+                script_paths: search_paths(script_paths),
             };
             match run.source {
                 Source::File(path) => run_script_file(&path, &bind),
@@ -342,6 +355,27 @@ struct Prebind {
     no_verify: bool,
     elf: Vec<PathBuf>,
     params: Map,
+    /// Extra directories `import` searches, after the importing script's own.
+    script_paths: Vec<PathBuf>,
+}
+
+/// The `import` search path: `--script-path` first, then
+/// `PHOSPHOR_SCRIPT_PATH` split on `:`.
+///
+/// The environment variable exists so a shared script library does not have to
+/// be named on every invocation, which is the difference between a probe being
+/// a one-liner and being a chore. Empty entries are dropped rather than
+/// resolving to the working directory, since `A::B` and a trailing `:` are
+/// easy to write by accident and a silent extra search path is hard to notice.
+fn search_paths(mut from_flags: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Ok(env) = std::env::var("PHOSPHOR_SCRIPT_PATH") {
+        from_flags.extend(
+            env.split(':')
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    from_flags
 }
 
 /// The `params` map from `--define KEY=VALUE` arguments. Values stay
@@ -370,16 +404,19 @@ fn parse_defines(defines: &[String]) -> Result<Map, String> {
 /// The scope a `run` evaluates in: `params` always (empty without
 /// `--define`, so `params.x` reads `()` rather than failing on an unknown
 /// variable), and `m` when a machine is pre-bound.
-fn scope_for(bind: &Prebind) -> Result<Scope<'static>, String> {
+/// Returns the scope and the bound handle, if one was bound: the caller also
+/// registers it as `machine()` so script functions can reach it. See
+/// [`phosphor_script::register_machine_handle`].
+fn scope_for(bind: &Prebind) -> Result<(Scope<'static>, Option<Machine>), String> {
     let mut scope = Scope::new();
     scope.push_constant("params", bind.params.clone());
-    bind_machine(&mut scope, bind)?;
-    Ok(scope)
+    let m = bind_machine(&mut scope, bind)?;
+    Ok((scope, m))
 }
 
 /// Push the pre-bound machine handle `m` when both `machine` and `rompath` are
 /// supplied, with its ELF files loaded.
-fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
+fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<Option<Machine>, String> {
     match (bind.machine.as_deref(), bind.rompath.as_deref()) {
         (Some(name), Some(path)) => {
             let m = match (bind.rom_set.as_deref(), bind.no_verify) {
@@ -391,15 +428,15 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
             if !bind.elf.is_empty() {
                 m.borrow_mut().load_elf(&bind.elf)?;
             }
-            scope.push("m", m);
-            Ok(())
+            scope.push("m", m.clone());
+            Ok(Some(m))
         }
         (None, None) if !bind.elf.is_empty() => Err(
             "--elf loads symbols for the pre-bound `m`, which needs --machine <name> and \
              <rompath>; a script that opens its own machine calls m.load_elf(path)"
                 .to_string(),
         ),
-        (None, None) => Ok(()),
+        (None, None) => Ok(None),
         _ => Err(
             "both --machine <name> and <rompath> are required to pre-bind `m` \
              (or pass neither and let the script call open())"
@@ -412,8 +449,12 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<(), String> {
 /// in error messages (`<inline>` or `<stdin>`). Returns whatever should be
 /// written to stdout (empty here: the script drives its own `print` output).
 fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, String> {
-    let engine = build_engine();
-    let mut scope = scope_for(bind)?;
+    let mut engine = build_engine();
+    phosphor_script::set_script_search_paths(&mut engine, &bind.script_paths);
+    let (mut scope, m) = scope_for(bind)?;
+    if let Some(m) = m {
+        phosphor_script::register_machine_handle(&mut engine, m);
+    }
 
     engine
         .run_with_scope(&mut scope, source)
@@ -430,8 +471,12 @@ fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, Strin
 /// from sibling `.rhai` files. Inline and stdin sources have no file to be
 /// relative to, so their imports keep resolving from the working directory.
 fn run_script_file(path: &Path, bind: &Prebind) -> Result<String, String> {
-    let engine = build_engine();
-    let mut scope = scope_for(bind)?;
+    let mut engine = build_engine();
+    phosphor_script::set_script_search_paths(&mut engine, &bind.script_paths);
+    let (mut scope, m) = scope_for(bind)?;
+    if let Some(m) = m {
+        phosphor_script::register_machine_handle(&mut engine, m);
+    }
 
     let label = path.display().to_string();
     let ast = engine

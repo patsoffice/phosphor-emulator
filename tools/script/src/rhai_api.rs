@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use phosphor_symbols::{Symbol, Symbols};
+use rhai::module_resolvers::{FileModuleResolver, ModuleResolversCollection};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, Map};
 
 use phosphor_core::core::debug_hang::HangReport;
@@ -89,8 +90,95 @@ pub fn build_engine() -> Engine {
         None => println!("{text}  [{pos:?}]"),
     });
     register_machine(&mut engine);
+    register_unbound_machine(&mut engine);
     crate::rhai_oracle::register(&mut engine);
     engine
+}
+
+/// Compose a `width`-byte value from consecutive byte reads, `big` end first
+/// or last. `-1` if any byte is unmapped.
+fn read_width(m: &mut Machine, cpu: i64, addr: u32, width: u32, big: bool) -> i64 {
+    let mut bytes = Vec::with_capacity(width as usize);
+    for i in 0..width {
+        match m.borrow_mut().read(cpu as usize, addr.wrapping_add(i)) {
+            Some(b) => bytes.push(b),
+            None => return -1,
+        }
+    }
+    if !big {
+        bytes.reverse();
+    }
+    bytes.iter().fold(0i64, |acc, &b| (acc << 8) | i64::from(b))
+}
+
+/// Register `machine()`, returning the bound machine handle, so a script
+/// function can reach it without being handed it.
+///
+/// Rhai's script-defined functions are pure: they cannot see the scope that
+/// calls them, so a `fn` cannot read the `m` the runner pushed. The workaround
+/// is to thread `m` through every helper as a parameter, and the failure mode
+/// when you forget is the worst shape available: `Variable not found: m`
+/// arrives at *call* time rather than parse time, so a script that has already
+/// booted a machine and run two thousand frames dies on a typo at the end.
+///
+/// A registered function has no such restriction, because it belongs to the
+/// engine rather than to a scope. With this, a helper reads
+/// `machine().read(0, addr)` and takes no `m` parameter at all.
+///
+/// `m` stays pushed as well: it is the shorter spelling and every existing
+/// script uses it at the top level, where it works.
+pub fn register_machine_handle(engine: &mut Engine, m: Machine) {
+    engine.register_fn("machine", move || -> Result<Machine, Box<EvalAltResult>> {
+        Ok(m.clone())
+    });
+}
+
+/// The `machine()` a run with no pre-bound machine gets: an error saying so.
+///
+/// Registered by [`build_engine`] and replaced by
+/// [`register_machine_handle`] when there is a handle. Two reasons it exists
+/// rather than leaving the name unregistered:
+///
+/// * `phosphor-script api` generates its listing from the live engine, so a
+///   function registered only per-run would not appear in it. The binding that
+///   exists to make helpers discoverable has to be discoverable itself.
+/// * "no machine is bound" is a better answer than "function not found", which
+///   reads as a misspelling rather than a missing `--machine`.
+fn register_unbound_machine(engine: &mut Engine) {
+    engine.register_fn("machine", || -> Result<Machine, Box<EvalAltResult>> {
+        Err(
+            "no machine is bound: pass --machine <name> and a rompath, or hold the handle \
+             open() returned"
+                .into(),
+        )
+    });
+}
+
+/// Let `import` find modules in `paths` as well as beside the importing
+/// script.
+///
+/// Rhai resolves an `import` relative to the script doing the importing, which
+/// is right and stays first here: a script's own siblings win. What it cannot
+/// do on its own is reach a shared library from somewhere else, so a probe
+/// written in a scratch directory cannot `import "mach"` however many times the
+/// library has been written. The workaround is to put throwaway scripts into
+/// the tree beside the library and remember to delete them, which is a bad
+/// trade for a one-off question.
+///
+/// Each directory becomes its own resolver, tried in order after the
+/// script-relative one, so an earlier `--script-path` shadows a later one.
+pub fn set_script_search_paths(engine: &mut Engine, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut collection = ModuleResolversCollection::new();
+    // Script-relative first: a library directory must not shadow a module
+    // sitting next to the script that asked for it.
+    collection.push(FileModuleResolver::new());
+    for dir in paths {
+        collection.push(FileModuleResolver::new_with_path(dir));
+    }
+    engine.set_module_resolver(collection);
 }
 
 /// Register the `Machine` type, the global `open()`, and the v1 method surface
@@ -350,6 +438,35 @@ fn register_machine(engine: &mut Engine) {
             .read(cpu as usize, addr as u32)
             .map_or(-1, i64::from)
     });
+    // Multi-byte reads, with the byte order in the name.
+    //
+    // `read` gives one byte, and a caller wanting a word or a long had to
+    // compose it: every consumer of this crate ends up writing its own `rd16`
+    // and `rd32`, each deciding the byte order again. The order cannot be
+    // inferred here, because nothing in the debug surface reports a CPU's
+    // endianness, so it is spelled rather than defaulted. A 68000 board wants
+    // `_be`, a Z80 or 6502 board `_le`, and a wrong guess is a plausible wrong
+    // number rather than an error, which is the worst way to be wrong.
+    //
+    // Any byte unmapped makes the whole read -1, as with `read`: a composed
+    // value with a hole in it is not a value.
+    for (name, width, big) in [
+        ("read16_be", 2u32, true),
+        ("read16_le", 2, false),
+        ("read32_be", 4, true),
+        ("read32_le", 4, false),
+    ] {
+        engine.register_fn(name, move |m: &mut Machine, cpu: i64, addr: i64| -> i64 {
+            read_width(m, cpu, addr as u32, width, big)
+        });
+        engine.register_fn(
+            name,
+            move |m: &mut Machine, cpu: i64, addr: &str| -> Result<i64, Box<EvalAltResult>> {
+                let addr = address(m, cpu, addr)?;
+                Ok(read_width(m, cpu, addr, width, big))
+            },
+        );
+    }
     engine.register_fn("pc", |m: &mut Machine, cpu: i64| -> i64 {
         m.borrow_mut().pc(cpu as usize).map_or(-1, i64::from)
     });
@@ -1143,6 +1260,146 @@ mod tests {
         let mut scope = Scope::new();
         scope.push("m", m.clone());
         (build_engine(), scope, m)
+    }
+
+    /// Byte order is in the name because it cannot be inferred, so the test
+    /// pins both readings of the same two bytes rather than one of them.
+    #[test]
+    fn multi_byte_reads_compose_in_the_order_their_name_states() {
+        let (mut engine, mut scope, m) = engine_with_m(true);
+        {
+            let mut s = m.borrow_mut();
+            let mut w = s.mutate().expect("unlocked");
+            w.write_bytes(0, 0x40, &[0x12, 0x34, 0x56, 0x78])
+                .expect("stub memory takes a write");
+        }
+        register_machine_handle(&mut engine, m);
+
+        for (expr, want) in [
+            ("machine().read16_be(0, 0x40)", 0x1234),
+            ("machine().read16_le(0, 0x40)", 0x3412),
+            ("machine().read32_be(0, 0x40)", 0x12345678),
+            ("machine().read32_le(0, 0x40)", 0x78563412),
+        ] {
+            let got = engine
+                .eval_with_scope::<i64>(&mut scope, expr)
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+    }
+
+    /// An unmapped byte makes the whole composed read `-1`, rather than a
+    /// plausible number with a hole in it.
+    #[test]
+    fn a_composed_read_over_an_unmapped_byte_is_minus_one() {
+        // has_debug = false → no debug bus → every byte reads as None, the
+        // same lever `read_of_unmapped_is_minus_one` uses.
+        let (mut engine, mut scope, m) = engine_with_m(false);
+        register_machine_handle(&mut engine, m);
+        for expr in [
+            "machine().read16_be(0, 0x10)",
+            "machine().read16_le(0, 0x10)",
+            "machine().read32_be(0, 0x10)",
+            "machine().read32_le(0, 0x10)",
+        ] {
+            let got = engine
+                .eval_with_scope::<i64>(&mut scope, expr)
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, -1, "{expr}");
+        }
+    }
+
+    /// The problem `machine()` exists for: a Rhai `fn` cannot see `m`, and
+    /// finding out costs a whole run because the failure is at call time.
+    #[test]
+    fn a_script_function_cannot_see_the_bound_m() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        let err = engine
+            .run_with_scope(
+                &mut scope,
+                "fn peek() { m.frame_count() } \
+                 peek();",
+            )
+            .expect_err("a script fn cannot reach a scope variable");
+        let text = format!("{err}");
+        assert!(
+            text.contains("m"),
+            "the error names the variable it could not find: {text}"
+        );
+    }
+
+    /// And the fix: the same helper reaches the machine through a registered
+    /// function, with no parameter threaded through it.
+    #[test]
+    fn a_script_function_reaches_the_machine_through_the_registered_handle() {
+        let (mut engine, mut scope, m) = engine_with_m(true);
+        register_machine_handle(&mut engine, m);
+
+        engine
+            .run_with_scope(
+                &mut scope,
+                "fn peek() { machine().frame_count() } \
+                 let before = peek(); \
+                 machine().run_frames(2); \
+                 let after = peek(); \
+                 if after <= before { throw \"the helper did not see the frames run\"; }",
+            )
+            .expect("the helper reaches the machine");
+    }
+
+    /// With no machine bound, `machine()` says so rather than reading as a
+    /// misspelled function name.
+    #[test]
+    fn machine_without_a_bound_handle_explains_itself() {
+        let engine = build_engine();
+        let err = engine
+            .eval::<i64>("machine().frame_count()")
+            .expect_err("nothing is bound");
+        let text = format!("{err}");
+        assert!(text.contains("no machine is bound"), "{text}");
+        assert!(text.contains("--machine"), "says how to fix it: {text}");
+    }
+
+    /// A search path is what lets a script somewhere else reach a shared
+    /// library. Without one the import fails, which is the behavior that sends
+    /// people to write throwaway probes into the tree beside the library.
+    #[test]
+    fn a_search_path_is_what_lets_an_import_reach_a_library_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("phosphor-script-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("lib.rhai"), "fn answer() { 42 }").expect("module");
+
+        // Inline source has no file to be relative to, so with no search path
+        // the module is simply not found.
+        let plain = build_engine();
+        let err = plain
+            .eval::<i64>(r#"import "lib" as l; l::answer()"#)
+            .expect_err("no search path, so nothing resolves it");
+        assert!(
+            format!("{err}").contains("lib"),
+            "the error should name the module: {err}"
+        );
+
+        let mut engine = build_engine();
+        set_script_search_paths(&mut engine, std::slice::from_ref(&dir));
+        let got = engine
+            .eval::<i64>(r#"import "lib" as l; l::answer()"#)
+            .expect("the search path resolves it");
+        assert_eq!(got, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty list leaves the engine's own resolution alone rather than
+    /// installing a collection that behaves subtly differently.
+    #[test]
+    fn no_search_paths_changes_nothing() {
+        let mut engine = build_engine();
+        set_script_search_paths(&mut engine, &[]);
+        let err = engine
+            .eval::<i64>(r#"import "definitely-not-here" as l; l::answer()"#)
+            .expect_err("still unresolvable");
+        assert!(format!("{err}").contains("definitely-not-here"), "{err}");
     }
 
     #[test]
