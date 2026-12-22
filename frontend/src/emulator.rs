@@ -1555,13 +1555,20 @@ pub fn run(
             // Read before the restore, which takes the session and invalidates
             // this borrow of the machine.
             let frame_rate_hz = machine.frame_rate_hz();
+            // Named from the live bindings rather than hardcoded, since pause
+            // is rebindable and a notice that said "F5" would go stale in
+            // silence.
+            let resume_hint = host_bindings
+                .key_for(HostAction::TogglePause)
+                .map(|c| format!("[{} resumes]", crate::host_keys::chord_label(c)))
+                .unwrap_or_else(|| "[paused]".to_string());
             let mut landed: Option<(u64, phosphor_script::Snapshot)> = None;
             let mut at = debug_state.frame_count;
             for _ in 0..rewind_steps {
                 match rewind.step_back(at) {
                     Some((frame, snapshot)) => {
                         at = frame;
-                        landed = Some((frame, snapshot.clone()));
+                        landed = Some((frame, snapshot));
                     }
                     None => break,
                 }
@@ -1579,12 +1586,31 @@ pub fn run(
                             // recognize as a bug: it presents as the stick
                             // going unresponsive after a rewind.
                             needs_resync = true;
+                            // Hold the machine where the rewind put it.
+                            //
+                            // Without this the loop runs on between one key
+                            // repeat and the next, which is what made repeated
+                            // presses stall: the head drifts past the
+                            // checkpoint just landed on, and the next press
+                            // finds that same one again. The ring no longer
+                            // depends on a parked head, but pausing is still
+                            // what makes a scrub mean anything. There is no
+                            // key-up edge to resume on (the repeat is SDL's
+                            // autorepeat, not a held-key timer), so the
+                            // alternative is a machine that runs forward
+                            // through the history the player is trying to look
+                            // at. MAME's rewind works from a pause for the same
+                            // reason.
+                            debug_state.run_mode = crate::debug_ui::RunMode::Paused;
                             let held = rewind.span_frames() as f64 / frame_rate_hz;
                             log::info!(
-                                "Rewound to frame {frame} ({} checkpoint(s) held, {held:.1} s)",
+                                "Rewound to frame {frame} ({} checkpoint(s) held, {held:.1} s); \
+                                 paused",
                                 rewind.len()
                             );
-                            notices.info(format!("Rewind: frame {frame} ({held:.1} s held)"));
+                            notices.info(format!(
+                                "Rewind: frame {frame} ({held:.1} s held) {resume_hint}"
+                            ));
                         }
                         Err(e) => {
                             log::error!("rewind failed: {e}");

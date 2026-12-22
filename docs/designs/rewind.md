@@ -277,6 +277,19 @@ table. The shipped one does not, and does not need to, for this reason.)
   them; the loop then walks back that many checkpoints and restores once. Four
   repeats are one restore of the fourth checkpoint back, not four restores of
   1.06 MB each.
+* **A rewind pauses.** Found by testing: without it the machine runs on between
+  one key repeat and the next, so the head drifts past the checkpoint just
+  landed on and the next press finds that same one again. Every press then
+  restored the same frame and the rewind appeared dead. The ring was fixed so
+  it no longer depends on a parked head (see below), but the pause stays,
+  because a machine that runs forward through the history the player is trying
+  to look at is not a scrub. There is no key-up edge to resume on, since the
+  repeat is SDL's autorepeat rather than a held-key timer, so the player
+  resumes with the pause key, which the notice names from the live bindings.
+  MAME's rewind works from a pause for the same reason.
+
+  It also means no checkpoint is captured mid-scrub: capture is gated on a
+  frame having run.
 * **Resync after load.** `input::resync` must run after every restore. Its
   own doc comment states the requirement: a state load "rewrite[s] the machine's
   port bits with no corresponding key event"
@@ -377,6 +390,27 @@ every question without panicking. One guard is there for a case no board
 reaches: a checkpoint larger than the whole budget leaves the ring holding one
 entry and over budget, rather than evicting itself to empty and turning the
 feature off in silence.
+
+**The test that was missing, and what it cost.** Those walk-back tests fed
+`step_back` the exact frame it had just returned, which is the caller the
+design imagined and not the one that got written: in the run loop the machine
+keeps running between one key repeat and the next, so a press asks from a frame
+slightly *past* the last landing. The ring kept the checkpoint it handed out, so
+"the newest checkpoint before the head" was that same one again, and in the
+window every press restored the same frame. The log read `Rewound to frame
+1110` forty times over.
+
+`step_back` now **removes** the checkpoint it returns, which keeps the ring's
+newest entry strictly behind the head however far the head has drifted, and the
+regression test walks back with a head that advances two frames after each
+press. Nothing is lost by removing it: it is where the machine now is, so it is
+the one checkpoint a rewind can never want.
+
+The general lesson is worth more than the fix. A unit test that stands in for a
+caller encodes an assumption about that caller, and this one encoded the
+assumption the bug was hiding in, so it passed and kept passing while the
+feature did not work at all. Where a test simulates its caller, make it simulate
+the caller's *inconvenient* behavior.
 
 Beyond unit tests, the property rewind relies on is restore against restore, and
 `save_state_tests.rs` and `save_state_rom_test.rs` already cover it. Do not add a

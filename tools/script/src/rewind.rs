@@ -163,34 +163,51 @@ impl RewindRing {
         self.evict();
     }
 
-    /// The newest checkpoint strictly before `frame`, with everything after it
-    /// dropped, ready to restore.
+    /// Take the newest checkpoint strictly before `frame`, dropping it and
+    /// everything after it, ready to restore.
     ///
-    /// One press, or one repeat of a held key, is one call. Strictly before, so
-    /// a repeat always moves: a checkpoint exactly at the current frame is
-    /// where the machine already is, and returning it would make the control
-    /// feel stuck. Walking back ends at the pinned start, and then returns
-    /// `None`, which is the frontend's cue to stop repeating.
+    /// One press, or one repeat of a held key, is one call. Walking back ends
+    /// at the pinned start, and then returns `None`, which is the caller's cue
+    /// that there is nowhere further to go. The frame comes back with the
+    /// snapshot, because that frame is what the caller's own counter has to be
+    /// set to.
     ///
-    /// The checkpoint it returns stays held, so the next call steps back from
-    /// it again. The frame comes back with the snapshot, because that frame is
-    /// what the caller's own counter has to be set to.
-    pub fn step_back(&mut self, frame: u64) -> Option<(u64, &Snapshot)> {
-        let keep = self.checkpoints.iter().rposition(|c| c.frame < frame);
-        match keep {
-            Some(i) => {
-                self.truncate_after_index(i);
-                self.checkpoints.back().map(|c| (c.frame, &c.snapshot))
+    /// **The checkpoint it returns is removed, not kept**, and that is the
+    /// whole correctness of repeated calls. An earlier version kept it, on the
+    /// reasoning that the caller would ask again from exactly the frame it
+    /// landed on; the caller does not, because the machine keeps running
+    /// between one repeat and the next. Two frames later the head sits just
+    /// *past* the checkpoint it landed on, "the newest checkpoint before the
+    /// head" is that same one again, and the rewind restores it forever
+    /// without moving. Removing it makes the ring's newest entry always
+    /// strictly behind the head, however far the head has drifted, so a
+    /// sequence of presses walks back instead of stalling.
+    ///
+    /// Nothing is lost by removing it: it is where the machine now *is*, so it
+    /// is the one checkpoint a rewind can never want, and playing forward from
+    /// here pushes a fresh one at the next interval.
+    /// Owned rather than borrowed, because the caller restores from it while
+    /// holding the ring, and because handing back the checkpoint it removes is
+    /// what makes the removal free: the clone this used to need at the call
+    /// site is now the move out of the ring.
+    pub fn step_back(&mut self, frame: u64) -> Option<(u64, Snapshot)> {
+        // Drop everything at or after the head first, then take the newest of
+        // what is left.
+        self.truncate_from(frame);
+        match self.checkpoints.pop_back() {
+            Some(taken) => {
+                self.used -= taken.snapshot.len();
+                Some((taken.frame, taken.snapshot))
             }
             // Nothing in the ring is old enough, so the start is the only
             // place left to go, and only if the machine is not already there.
-            None => {
-                self.drop_all_checkpoints();
-                self.start
-                    .as_ref()
-                    .filter(|c| c.frame < frame)
-                    .map(|c| (c.frame, &c.snapshot))
-            }
+            // Cloned, because the start stays pinned however often it is
+            // reached.
+            None => self
+                .start
+                .as_ref()
+                .filter(|c| c.frame < frame)
+                .map(|c| (c.frame, c.snapshot.clone())),
         }
     }
 
@@ -241,20 +258,6 @@ impl RewindRing {
                 break;
             }
             let dropped = self.checkpoints.pop_back().expect("just observed");
-            self.used -= dropped.snapshot.len();
-        }
-    }
-
-    /// Drop everything after index `i`.
-    fn truncate_after_index(&mut self, i: usize) {
-        while self.checkpoints.len() > i + 1 {
-            let dropped = self.checkpoints.pop_back().expect("len > i + 1 >= 1");
-            self.used -= dropped.snapshot.len();
-        }
-    }
-
-    fn drop_all_checkpoints(&mut self) {
-        while let Some(dropped) = self.checkpoints.pop_back() {
             self.used -= dropped.snapshot.len();
         }
     }
@@ -359,6 +362,61 @@ mod tests {
         assert_eq!(ring.checkpoints.back().expect("one held").frame, 30);
     }
 
+    /// **The regression test for the stall.** The head keeps moving while the
+    /// key repeats, so a press asks from a frame a little *past* the one it
+    /// last landed on, not from that frame exactly.
+    ///
+    /// The first version of this ring kept the checkpoint it returned, and the
+    /// walk-back test below fed it the exact landed frame, which is the caller
+    /// nobody wrote. In the frontend the machine ran on for a frame or two
+    /// between repeats, "the newest checkpoint before the head" was the one
+    /// just landed on, and every press restored it again: the reported frame
+    /// never moved. Any fix has to hold with the head drifting.
+    #[test]
+    fn repeated_presses_walk_back_even_as_the_head_drifts_forward() {
+        let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
+        for i in 0..10 {
+            ring.push(i * 30, cp(100));
+        }
+
+        // Start where the newest checkpoint is, as the run loop would.
+        let mut head = 270;
+        let mut landed = Vec::new();
+        for _ in 0..5 {
+            let Some((frame, _)) = ring.step_back(head) else {
+                break;
+            };
+            landed.push(frame);
+            // The machine runs on between one repeat and the next.
+            head = frame + 2;
+        }
+
+        assert_eq!(
+            landed,
+            vec![240, 210, 180, 150, 120],
+            "each press must reach a checkpoint older than the last"
+        );
+    }
+
+    /// The same walk with the head parked exactly where it landed, which is
+    /// what a paused rewind gives. Both callers have to work.
+    #[test]
+    fn repeated_presses_walk_back_with_a_parked_head() {
+        let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
+        for i in 0..10 {
+            ring.push(i * 30, cp(100));
+        }
+
+        let mut head = 270;
+        let mut landed = Vec::new();
+        while let Some((frame, _)) = ring.step_back(head) {
+            landed.push(frame);
+            head = frame;
+        }
+
+        assert_eq!(landed, vec![240, 210, 180, 150, 120, 90, 60, 30, 0]);
+    }
+
     /// Stepping back walks strictly backward, one checkpoint per call.
     #[test]
     fn step_back_walks_strictly_backward() {
@@ -400,13 +458,16 @@ mod tests {
         }
         assert_eq!(ring.len(), 5);
 
-        ring.step_back(120);
-        assert_eq!(ring.len(), 4, "frame 120 is no longer reachable");
-        assert_eq!(ring.used_bytes(), 400, "and its bytes are released");
+        // Frames 0, 30, 60, 90, 120 held; the head is at 120. Stepping back
+        // takes 90 out and drops 120 with it: 120 is the abandoned future and
+        // 90 is where the machine now is.
+        assert_eq!(ring.step_back(120).map(|(f, _)| f), Some(90));
+        assert_eq!(ring.len(), 3, "frames 0, 30 and 60 are what is left");
+        assert_eq!(ring.used_bytes(), 300, "and the rest is released");
 
         // Play forward from 90 and checkpoint again: the new branch.
         ring.push(120, cp(100));
-        assert_eq!(ring.len(), 5);
+        assert_eq!(ring.len(), 4);
         assert_eq!(ring.span_frames(), 120);
     }
 
