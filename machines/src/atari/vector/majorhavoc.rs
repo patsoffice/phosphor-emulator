@@ -31,8 +31,8 @@
 //! inversion bits at 0x1600, and the beta processor, which shipping boards do
 //! not fit.
 
-use crate::atari_dvg::rasterize_vectors;
-use crate::atari_regulator_audio::{C9_MHAVOC, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_MHAVOC, RegulatorAudioII};
+use crate::atari::vector::dvg::rasterize_vectors;
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
 use crate::{choice, option, set_bit_active_low};
 use phosphor_core::audio::{DcBlocker, SampleRing};

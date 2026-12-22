@@ -3,8 +3,8 @@
 What Atari's Space Duel main PCB does between its two POKEYs and the cabinet.
 Read for `phosphor-emulator-djlf` and corrected for `phosphor-emulator-a6so`.
 The model is the shared board's `mix_audio` in
-`machines/src/atari_color_vector_conversions.rs`, with Space Duel's part values
-in `machines/src/spaceduel.rs`.
+`machines/src/atari/vector/color_conversions.rs`, with Space Duel's part values
+in `machines/src/atari/vector/spaceduel.rs`.
 
 The finding in one line: **Space Duel's audio chain is Gravitar's, part for
 part, under different reference designators.** B3 passes a 7.2 Hz coupling, a

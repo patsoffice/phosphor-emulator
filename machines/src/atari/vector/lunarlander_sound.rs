@@ -53,7 +53,7 @@ use phosphor_core::device::{
 };
 use phosphor_macros::Saveable;
 
-use crate::atari_dvg::TIMING;
+use crate::atari::vector::dvg::TIMING;
 
 // ---------------------------------------------------------------------------
 // Shared 12 kHz LFSR noise (custom escape-hatch component)

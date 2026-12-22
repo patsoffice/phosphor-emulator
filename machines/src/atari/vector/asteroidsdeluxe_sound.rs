@@ -47,7 +47,7 @@
 //!
 //! The two boards' thrust and explosion are the same circuit, part for part,
 //! under different designators. That makes it tempting to reuse
-//! [`crate::asteroids_sound`], and this does not, for two reasons.
+//! [`crate::atari::vector::asteroids_sound`], and this does not, for two reasons.
 //!
 //! The mixer differs. On Asteroids thrust and explosion enter the summing node
 //! through the same resistor and are weighted equally. Here they do not:
@@ -323,7 +323,7 @@ const R_POKEY: f64 = 100_000.0;
 ///
 /// To retire it, express both sides in volts: the POKEY's AUD current into its
 /// load, and the discrete paths' rails through their output stages. That is the
-/// same open question [`crate::asteroids_sound`] records for its own mixer, and
+/// same open question [`crate::atari::vector::asteroids_sound`] records for its own mixer, and
 /// it should be answered for both boards at once.
 const DISCRETE_SWING_OVER_POKEY: f64 = 0.03;
 
@@ -364,7 +364,7 @@ const THRUST_BP_CENTER_GAIN: f64 = THRUST_BP_RF / (2.0 * THRUST_BP_R_IN);
 
 /// Q of the band-pass, and so the factor by which it concentrates the noise's
 /// energy at its center. Both boards' chain is the same, so this is the same
-/// 7.6 [`crate::asteroids_sound`] uses.
+/// 7.6 [`crate::atari::vector::asteroids_sound`] uses.
 const THRUST_Q: f64 = 7.6;
 
 /// The active low-pass after it: R161 in, R159 across, C119.
@@ -398,7 +398,7 @@ struct AstdeluxDiscreteInputs {
 
 fn build_circuit() -> (DiscreteCircuit, AstdeluxDiscreteInputs) {
     let mut b = DiscreteCircuitBuilder::new(
-        crate::atari_dvg::TIMING.cpu_clock_hz,
+        crate::atari::vector::dvg::TIMING.cpu_clock_hz,
         phosphor_core::audio::host_sample_rate() as u64,
     );
 
@@ -623,7 +623,7 @@ mod tests {
         let mut buf = vec![0i16; 4096];
         let mut peak = 0i32;
         for _ in 0..frames {
-            sound.tick(crate::atari_dvg::TIMING.cycles_per_frame());
+            sound.tick(crate::atari::vector::dvg::TIMING.cycles_per_frame());
             let n = sound.fill_audio(&mut buf);
             for &s in &buf[..n] {
                 peak = peak.max((s as i32).abs());
@@ -704,7 +704,7 @@ mod tests {
             let mut buf = vec![0i16; 4096];
             let mut out = Vec::new();
             for _ in 0..8 {
-                s.tick(crate::atari_dvg::TIMING.cycles_per_frame());
+                s.tick(crate::atari::vector::dvg::TIMING.cycles_per_frame());
                 let n = s.fill_audio(&mut buf);
                 out.extend_from_slice(&buf[..n]);
             }
@@ -823,7 +823,7 @@ mod tests {
                 if Some(f) == reset_at {
                     s.pulse_noise_reset();
                 }
-                s.tick(crate::atari_dvg::TIMING.cycles_per_frame());
+                s.tick(crate::atari::vector::dvg::TIMING.cycles_per_frame());
                 let n = s.fill_audio(&mut buf);
                 out.extend_from_slice(&buf[..n]);
             }

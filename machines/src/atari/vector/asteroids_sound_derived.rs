@@ -1,4 +1,4 @@
-//! Constants for `machines/src/asteroids_sound.rs`, solved from `asteroids-audio.toml`
+//! Constants for `machines/src/atari/vector/asteroids_sound.rs`, solved from `asteroids-audio.toml`
 //! by `netlist derive` from `asteroids-audio.derive.toml` beside it.
 //!
 //! **Generated. Do not edit.** Change the transcription or the spec and run

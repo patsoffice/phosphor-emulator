@@ -20,7 +20,7 @@
 //! the two legs are identical, so the bridge is a scale and one mono channel is
 //! the right model. The upright's wiring diagram is not in this package.
 
-use crate::atari_regulator_audio::{C9_REV_B, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_REV_B, RegulatorAudioII};
 use phosphor_core::audio::SampleRing;
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::input::{DrainPolicy, RelativeCounter};

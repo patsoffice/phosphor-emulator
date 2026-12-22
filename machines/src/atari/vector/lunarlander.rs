@@ -51,8 +51,8 @@ use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 use phosphor_macros::Saveable;
 
-use crate::atari_dvg::{self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region};
-use crate::lunarlander_sound::LunarLanderDiscreteSound;
+use crate::atari::vector::dvg::{self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region};
+use crate::atari::vector::lunarlander_sound::LunarLanderDiscreteSound;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::{set_bit_active_high, set_bit_active_low};
 use phosphor_core::cpu::m6502::M6502;
@@ -286,7 +286,7 @@ impl LunarLanderSystem {
         Self {
             cpu: M6502::new(),
             // Lunar Lander: VROM at DVG 0x0800, size 0x1800
-            board: AtariDvgBoard::new(Self::build_map(), 0x0800, 0x1800, atari_dvg::WINDOW_LLANDER),
+            board: AtariDvgBoard::new(Self::build_map(), 0x0800, 0x1800, dvg::WINDOW_LLANDER),
             sound: LunarLanderDiscreteSound::new(),
             // Active-LOW bits idle HIGH: IN0 bits 1,2,3,4,5,7
             in0: 0xBE,
@@ -318,7 +318,7 @@ impl LunarLanderSystem {
     /// which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        atari_dvg::tick(cpu, &mut bus);
+        dvg::tick(cpu, &mut bus);
         AtariDvgBoard::instruction_boundaries(&self.cpu)
     }
 
@@ -511,11 +511,11 @@ impl Bus for LunarLanderBus<'_> {
 crate::impl_board_renderable!(
     LunarLanderSystem,
     board,
-    atari_dvg::TIMING_LLANDER,
+    dvg::TIMING_LLANDER,
     vector_field,
     vectors
 );
-crate::impl_board_debug!(LunarLanderSystem, board, atari_dvg::TIMING_LLANDER);
+crate::impl_board_debug!(LunarLanderSystem, board, dvg::TIMING_LLANDER);
 
 impl phosphor_core::core::machine::AudioSource for LunarLanderSystem {
     fn fill_audio(&mut self, buffer: &mut [i16]) -> usize {
@@ -556,11 +556,7 @@ impl InputConfigurable for LunarLanderSystem {
 }
 
 impl MachineCore for LunarLanderSystem {
-    crate::machine_core_metadata!(
-        "lunarlander",
-        atari_dvg::TIMING_LLANDER,
-        atari_dvg::clock_tree
-    );
+    crate::machine_core_metadata!("lunarlander", dvg::TIMING_LLANDER, dvg::clock_tree);
 
     fn run_frame(&mut self) {
         // Sweep the thrust pedal toward its target before the CPU reads it, so a
@@ -576,11 +572,10 @@ impl MachineCore for LunarLanderSystem {
         };
 
         let (cpu, mut bus) = self.split();
-        atari_dvg::run_frame(cpu, &mut bus);
+        dvg::run_frame(cpu, &mut bus);
 
         // Advance the discrete sound circuit for the frame's worth of CPU cycles.
-        self.sound
-            .tick(atari_dvg::TIMING_LLANDER.cycles_per_frame());
+        self.sound.tick(dvg::TIMING_LLANDER.cycles_per_frame());
 
         // Clear NMI at frame boundary to avoid stale edges.
         self.board.nmi_pending = false;
@@ -794,7 +789,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_dvg::Region;
+    use crate::atari::vector::dvg::Region;
     use phosphor_core::core::machine::DipSwitches;
     use phosphor_core::cpu::CpuStateTrait;
 

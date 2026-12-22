@@ -625,7 +625,7 @@ migrated components has a byte-identical save.
   `core/src/core/machine.rs`, `SaveState` (and `Nvram`, a raw blob that does
   not use this format at all); `frontend/src/main.rs` writes the NVRAM file.
 * Boards with optional components: `machines/src/williams/board.rs`,
-  `machines/src/starwars.rs`, `machines/src/atari_system1_sound.rs`.
+  `machines/src/atari/vector/starwars.rs`, `machines/src/atari_system1_sound.rs`.
 * Manual impls: `core/src/cpu/i8035/mod.rs`, `mb88xx/mod.rs`, `m6502/mod.rs`,
   `m68000/mod.rs`, and 35 sites in `machines/src/`.
 * What framing buys, and what it does not: `core/tests/save_state_framing_test.rs`.

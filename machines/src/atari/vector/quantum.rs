@@ -9,7 +9,7 @@
 //! Structurally this mirrors [`crate::foodfight`] (single 68000 + POKEY + NVRAM +
 //! autovectored IRQ + RMW low-byte I/O on a big-endian word bus), swapping the
 //! tilemap/sprite pipeline for a color vector pipeline driven by the shared
-//! [`Avg`] device, exactly as [`crate::tempest`] does for the 6502 AVG board.
+//! [`Avg`] device, exactly as [`crate::atari::vector::tempest`] does for the 6502 AVG board.
 //!
 //! # Schematics
 //!
@@ -56,7 +56,7 @@
 //! the containing word, so low-byte I/O writes (POKEY, NVRAM, color RAM,
 //! `led_w`) take `data & 0xFF` and I/O reads stay side-effect-light.
 
-use crate::atari_regulator_audio::{C9_REV_F, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_REV_F, RegulatorAudioII};
 use phosphor_core::audio::{DcBlocker, SampleRing};
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::display::display_settings;
@@ -76,7 +76,7 @@ use phosphor_core::device::dvg::{VectorLine, raster_size_for_field};
 use phosphor_core::device::pokey::{Pokey, PokeyLoad};
 use phosphor_macros::{BusDebug, MemoryRegion, Saveable};
 
-use crate::atari_dvg::rasterize_vectors;
+use crate::atari::vector::dvg::rasterize_vectors;
 use crate::registry::{MachineEntry, Revision};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
@@ -1014,7 +1014,7 @@ impl InputConfigurable for QuantumSystem {
 }
 
 impl MachineCore for QuantumSystem {
-    crate::machine_core_metadata!("quantum", TIMING, crate::quantum::clock_tree);
+    crate::machine_core_metadata!("quantum", TIMING, crate::atari::vector::quantum::clock_tree);
 
     fn run_frame(&mut self) {
         self.board.update_trackball();

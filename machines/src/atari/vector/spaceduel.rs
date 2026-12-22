@@ -12,7 +12,7 @@
 //! # The board
 //!
 //! The first of Atari's color vector conversion class, on the board model in
-//! [`crate::atari_color_vector_conversions`] with Space Duel's own decode
+//! [`crate::atari::vector::color_conversions`] with Space Duel's own decode
 //! ([`Decode::SpaceDuel`]): 1K of RAM, the I/O page at $0800, the POKEYs at
 //! $1000 and $1400, 6K of vector ROM and 20K of program ROM. The IRQ counter,
 //! watchdog, output latch, EAROM and audio topology are the same circuits as
@@ -37,8 +37,8 @@
 //! start/select lamps on the latch, and the cocktail cabinet (the jumper
 //! stays open, which the program reads as upright).
 
-use crate::atari_avg;
-use crate::atari_color_vector_conversions::{
+use crate::atari::vector::avg;
+use crate::atari::vector::color_conversions::{
     AtariColorVectorConversionsBoard, AudioParts, ConversionRomConfig, Decode, timing,
 };
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
@@ -440,7 +440,7 @@ crate::impl_board_debug!(SpaceduelSystem, board, TIMING);
 crate::impl_board_debug_trace!(SpaceduelSystem, board);
 
 impl MachineCore for SpaceduelSystem {
-    crate::machine_core_metadata!("spaceduel", TIMING, atari_avg::clock_tree);
+    crate::machine_core_metadata!("spaceduel", TIMING, avg::clock_tree);
 
     fn revision(&self) -> &str {
         self.loaded_revision
@@ -636,7 +636,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_color_vector_conversions::ConversionRegion;
+    use crate::atari::vector::color_conversions::ConversionRegion;
     use phosphor_core::cpu::CpuStateTrait;
 
     fn read(sys: &mut SpaceduelSystem, addr: u16) -> u8 {

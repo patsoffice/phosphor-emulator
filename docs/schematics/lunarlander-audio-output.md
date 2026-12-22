@@ -3,7 +3,7 @@
 What generates Lunar Lander's four sounds, how the microcomputer reaches them,
 and where the mixer sets their balance. Read for
 `phosphor-emulator-discrete-sound-fidelity-l5r3.8`. The model built from this is
-`machines/src/lunarlander_sound.rs`.
+`machines/src/atari/vector/lunarlander_sound.rs`.
 
 ## Provenance
 
@@ -140,7 +140,7 @@ thrust is also darker thrust.
 > **Done, and from the solver rather than from this table.**
 > [`netlists/lunarlander-audio.derive.toml`](netlists/lunarlander-audio.derive.toml)
 > solves the whole board once per setting and writes each setting's `C15` time
-> constant and DC gain to `machines/src/lunarlander_sound_derived.rs`, which the
+> constant and DC gain to `machines/src/atari/vector/lunarlander_sound_derived.rs`, which the
 > device's `Throttle` component indexes by the 3-bit value. The spec holds the
 > band-pass's inverting input at its virtual ground, so its figures are the
 > 11.4774 ms and 2.1783 ms of the next paragraph rather than the open-pin ones.

@@ -1776,7 +1776,7 @@ not overwrite:
 
 ```text
 asteroids.explode.level  fitted 0.181 (default 0.164)
-  source: machines/src/asteroids_sound.rs:324
+  source: machines/src/atari/vector/asteroids_sound.rs:324
   expression: LVL_EXPLOSION / LVL_TOTAL
   writeback: refused — this value is a ratio of mix levels, not a free scalar.
              Applying 0.181 here would silently decouple it from LVL_TOTAL.
@@ -2094,7 +2094,7 @@ tooling:
   manual rig being replaced
 - `core/src/device/discrete/` — circuit runtime and primitives
 - `machines/src/tkg04/donkeykong_sound.rs`, `machines/src/tkg04/board.rs` — first target
-- `machines/src/asteroids_sound.rs`, `machines/src/lunarlander_sound.rs`,
+- `machines/src/atari/vector/asteroids_sound.rs`, `machines/src/atari/vector/lunarlander_sound.rs`,
   `machines/src/congo_sound.rs`, `core/src/device/galaxian_sound.rs` — later
   targets
 - `phosphor-emulator-audiodiff-76wx` — absorbed here (Phases 1, 2, 4)

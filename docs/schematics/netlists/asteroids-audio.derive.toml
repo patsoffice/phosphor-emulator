@@ -1,4 +1,4 @@
-# What `machines/src/asteroids_sound.rs` takes from the solver rather than from
+# What `machines/src/atari/vector/asteroids_sound.rs` takes from the solver rather than from
 # a hand derivation or from the reference's adder. Regenerate with
 #
 #     cargo run -p phosphor-netlist -- derive docs/schematics/netlists/asteroids-audio.derive.toml
@@ -26,8 +26,8 @@
 # network. Those stay in the device, stated as part properties.
 
 netlist = "asteroids-audio.toml"
-out = "../../../machines/src/asteroids_sound_derived.rs"
-device = "machines/src/asteroids_sound.rs"
+out = "../../../machines/src/atari/vector/asteroids_sound_derived.rs"
+device = "machines/src/atari/vector/asteroids_sound.rs"
 
 # The seven weights. Each voice net is driven at the +5 V reference; a gain is
 # the difference of two solves a volt apart, so the level does not enter it.

@@ -20,8 +20,8 @@
 //! signature that has meant a missing mechanism every time.
 
 use phosphor_core::device::DiscreteCircuit;
-use phosphor_machines::asteroids_sound::AsteroidsDiscreteSound;
-use phosphor_machines::atari_dvg::TIMING;
+use phosphor_machines::atari::vector::asteroids_sound::AsteroidsDiscreteSound;
+use phosphor_machines::atari::vector::dvg::TIMING;
 
 use crate::scenario::Value;
 use crate::target::{ControlSpec, ProbeSpec, SoundTarget, TargetSpec};

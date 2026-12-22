@@ -1,4 +1,4 @@
-# What `machines/src/lunarlander_sound.rs` takes from the solver rather than from
+# What `machines/src/atari/vector/lunarlander_sound.rs` takes from the solver rather than from
 # a hand derivation. Regenerate with
 #
 #     cargo run -p phosphor-netlist -- derive docs/schematics/netlists/lunarlander-audio.derive.toml
@@ -29,8 +29,8 @@
 # under a tenth of a percent.
 
 netlist = "lunarlander-audio.toml"
-out = "../../../machines/src/lunarlander_sound_derived.rs"
-device = "machines/src/lunarlander_sound.rs"
+out = "../../../machines/src/atari/vector/lunarlander_sound_derived.rs"
+device = "machines/src/atari/vector/lunarlander_sound.rs"
 
 # Throttle 0, every leg open. Nothing drives the node, so the gain is zero and
 # the time constant is how fast the last setting's level drains away through

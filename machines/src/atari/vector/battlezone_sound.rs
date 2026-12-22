@@ -2,7 +2,7 @@
 //!
 //! The game board holds one POKEY plus a discrete sound section, mixed on the
 //! board and driven into the Regulator/Audio II amplifier (see
-//! [`crate::atari_regulator_audio`]). The CPU talks to the discrete side
+//! [`crate::atari::regulator_audio`]). The CPU talks to the discrete side
 //! through one latch, the LS273 at M2 written at `$1840`:
 //!
 //! | Bit | MAME's read of the board | What this models |

@@ -1,6 +1,6 @@
 //! Atari Lunar Battle (1982), the earlier prototype, registered as `lunarba1`.
 //!
-//! The board is [`crate::atari_color_vector_conversions`] with
+//! The board is [`crate::atari::vector::color_conversions`] with
 //! [`Decode::LunarBa1`]: Space Duel's I/O, RAM and vector ROM with six
 //! program pages from $4000 instead of five. The later prototype (`lunarbat`)
 //! runs on the Gravitar board and is carried as a Gravitar revision; this one
@@ -26,8 +26,8 @@
 //! the Black Widow prototype (`bwidowp`), which it marks not working, stays
 //! unmodeled.
 
-use crate::atari_avg;
-use crate::atari_color_vector_conversions::{
+use crate::atari::vector::avg;
+use crate::atari::vector::color_conversions::{
     AtariColorVectorConversionsBoard, AudioParts, ConversionRomConfig, Decode, timing,
 };
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
@@ -335,7 +335,7 @@ crate::impl_board_debug!(Lunarba1System, board, TIMING);
 crate::impl_board_debug_trace!(Lunarba1System, board);
 
 impl MachineCore for Lunarba1System {
-    crate::machine_core_metadata!("lunarba1", TIMING, atari_avg::clock_tree);
+    crate::machine_core_metadata!("lunarba1", TIMING, avg::clock_tree);
 
     fn run_frame(&mut self) {
         for _ in 0..TIMING.cycles_per_frame() {
@@ -388,7 +388,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_color_vector_conversions::ConversionRegion;
+    use crate::atari::vector::color_conversions::ConversionRegion;
     use phosphor_core::core::machine::DipSwitches;
 
     fn read(sys: &mut Lunarba1System, addr: u16) -> u8 {

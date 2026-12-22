@@ -5,7 +5,7 @@
 # template: the same Atari family, the same LM324 summing mixer into an inverter,
 # and the same grid-location designators for the ICs.
 #
-# WHY THIS BOARD. `machines/src/asteroids_sound.rs` weights its seven voices with
+# WHY THIS BOARD. `machines/src/atari/vector/asteroids_sound.rs` weights its seven voices with
 # the reference netlist's adder constants (explosion 1000, thrust 600 and so on).
 # The board weights them with seven summing resistors into one 1k feedback
 # resistor, and on the board thrust and explosion are EQUAL, both 4.7k. Deriving

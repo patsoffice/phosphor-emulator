@@ -65,7 +65,7 @@ use phosphor_core::device::tms5220::{Tms52xxVariant, Tms5220};
 use phosphor_core::device::x2212::X2212;
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
-use crate::atari_dvg::rasterize_vectors;
+use crate::atari::vector::dvg::rasterize_vectors;
 use crate::registry::{MachineEntry, Revision};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
@@ -2223,7 +2223,7 @@ impl MachineCore for StarWarsSystem {
         self.machine_id
     }
 
-    crate::machine_clock_declaration!(TIMING, crate::starwars::clock_tree);
+    crate::machine_clock_declaration!(TIMING, crate::atari::vector::starwars::clock_tree);
 
     fn run_frame(&mut self) {
         // A pending sound-CPU reset ($46E0) is serviced once per frame; the

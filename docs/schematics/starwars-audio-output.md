@@ -2,7 +2,7 @@
 
 What Atari's Star Wars Sound PCB does between its four POKEYs, its speech chip
 and the cabinet. Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`,
-the project-wide audit. The model is `machines/src/starwars.rs`.
+the project-wide audit. The model is `machines/src/atari/vector/starwars.rs`.
 
 This was the largest gap the sweep found, and it is now closed. The board has
 **an analog delay line** and **a deliberate stereo matrix**, and the model had

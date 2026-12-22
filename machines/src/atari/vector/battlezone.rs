@@ -22,9 +22,9 @@
 //! The POKEY's pin-37 load and the discrete engine/explosion/shell mix sit on
 //! the Auxiliary PCB (sheet 3 side B, unread), so the POKEY runs at its
 //! normalized output and the discrete voices are behavioral but part-valued;
-//! see [`crate::battlezone_sound`]. The amplifier both feed is the
+//! see [`crate::atari::vector::battlezone_sound`]. The amplifier both feed is the
 //! Regulator/Audio II 035435-02 already modeled for Missile Command and
-//! Tempest in [`crate::atari_regulator_audio`]: same PCB number, here at
+//! Tempest in [`crate::atari::regulator_audio`]: same PCB number, here at
 //! revision C, whose output-coupling value was never transcribed (revs B, E,
 //! F and G are), so it runs rev B's 1000 uF. Either value corners below any
 //! cabinet speaker's range (19.9 Hz against 6.0 Hz), which is why the
@@ -35,7 +35,7 @@
 //! The issue filing this machine says "M6502 + DVG + Mathbox". The board is
 //! the Analog Vector-Generator PCB A035742 (the schematic's own title), and
 //! the reference drives it with its AVG device, so this machine uses the
-//! shared [`crate::atari_avg`] board with the black-and-white AVG variant,
+//! shared [`crate::atari::vector::avg`] board with the black-and-white AVG variant,
 //! not the DVG.
 //!
 //! # Memory map (from the sheet 2 side A table)
@@ -91,9 +91,9 @@ use phosphor_core::device::avg::AvgVariant;
 use phosphor_core::device::pokey::Pokey;
 use phosphor_macros::{BusDebug, Saveable};
 
-use crate::atari_avg::{self, AtariAvgBoard, Region};
-use crate::atari_regulator_audio::{C9_REV_B, RegulatorAudioII};
-use crate::battlezone_sound::BattlezoneSound;
+use crate::atari::regulator_audio::{C9_REV_B, RegulatorAudioII};
+use crate::atari::vector::avg::{self, AtariAvgBoard, Region};
+use crate::atari::vector::battlezone_sound::BattlezoneSound;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_high;
 use crate::set_bit_active_low;
@@ -262,7 +262,7 @@ pub const TIMING: TimingConfig = TimingConfig {
 /// dividers are Tempest's (same 12.096 MHz crystal, same divide-by-eight to
 /// the 6502, same AVG clock), so this is the shared AVG tree.
 pub fn clock_tree() -> phosphor_core::core::ClockTree {
-    atari_avg::clock_tree()
+    avg::clock_tree()
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,12 +1083,12 @@ mod tests {
     #[test]
     fn nmi_pulse_is_gated_by_the_self_test_switch() {
         let mut sys = BattlezoneSystem::new();
-        for _ in 0..atari_avg::IRQ_PERIOD_CYCLES + 1 {
+        for _ in 0..avg::IRQ_PERIOD_CYCLES + 1 {
             sys.step_cycle();
         }
         assert!(sys.board.nmi_pending, "the tick raises the NMI pulse");
         press(&mut sys, INPUT_SERVICE, true);
-        for _ in 0..atari_avg::IRQ_PERIOD_CYCLES {
+        for _ in 0..avg::IRQ_PERIOD_CYCLES {
             sys.step_cycle();
         }
         assert!(!sys.board.nmi_pending, "no pulse while TEST is asserted");

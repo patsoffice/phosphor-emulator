@@ -89,8 +89,22 @@ not done until all six are swept:
 7. **Tooling config that names source files as data.**
    `tools/sound-compare/targets.toml` carries a `device = "machines/src/..."`
    per row, and `docs/schematics/netlists/*.derive.toml` carries both a
-   `device` and an `out` that `netlist derive` *writes to*. A stale `out` does
-   not fail: it regenerates the moved file at its old path.
+   `device` and an `out` that `netlist derive` *writes to*.
+
+   The two halves differ in whether anything notices. `targets.toml` is read by
+   `sndcmp` and by nothing in the test suite, so a stale `device` there is
+   silent. The netlist specs **are** covered: `tools/netlist`'s
+   `the_generated_file_is_current` re-solves each spec and fails while the
+   committed output differs. Because the generated file's header echoes the
+   spec's `device`, editing that path makes the output legitimately stale, and
+   the fix is to regenerate rather than to revert:
+
+   ```bash
+   cargo run -p phosphor-netlist -- derive docs/schematics/netlists/<spec>.derive.toml
+   ```
+
+   Expect the diff to be the header line alone. If a constant moves too,
+   something other than the path changed and that is a finding, not a rename.
 
 The MCR pilot shipped a broken build once because the sweep stopped at `harness`,
 `tools` and `frontend` and forgot the crate's own test directory, where
@@ -102,20 +116,24 @@ warning: a `device =` path in `targets.toml` is read by `sndcmp`, not by rustc,
 so williams, gottlieb, tkg04 and namco each shipped pointing at a file that no
 longer existed.
 
-Categories 6 and 7 are the ones nothing checks for you. Sweep them by existence
-rather than by eye, because a path that merely *looks* plausible still fails:
+Category 6, and the `targets.toml` half of category 7, are what nothing checks
+for you. Sweep them by existence rather than by eye, because a path that merely
+*looks* plausible still fails:
 
 ```bash
-for p in $(sak fs grep -o 'machines/src/[a-z_0-9]*\.rs' \
+for p in $(sak fs grep -o 'machines/src/[a-z_0-9/]*\.rs' \
     tools/sound-compare/targets.toml docs/schematics/netlists/*.derive.toml \
     | sak fs cut -d : -f 2- | sort -u); do
   [ -f "$p" ] || echo "STALE $p"
 done
 ```
 
-Strip the `line:` prefix with that `cut`, or every path is tested as
-`12:machines/src/x.rs`, nothing exists, and the check reports the whole file
-stale. A test that flags everything is as useless as one that flags nothing.
+Two details in that one-liner are load-bearing. Strip the `line:` prefix with
+the `cut`, or every path is tested as `12:machines/src/x.rs`, nothing exists,
+and the check reports the whole file stale: a check that flags everything is as
+useless as one that flags nothing. And keep the `/` in the character class, or
+the pattern stops at the first directory and every already-nested path is
+skipped, which reports clean for the files most likely to have moved.
 
 ### Board audio goes with its board, not in an audio tree
 

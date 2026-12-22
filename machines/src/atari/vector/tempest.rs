@@ -21,7 +21,7 @@
 //! speaker across the amplifier's two outputs through the volume rheostat, so
 //! the pair is heard in phase and one mono channel is the right model.
 
-use crate::atari_regulator_audio::{C9_REV_E, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_REV_E, RegulatorAudioII};
 use phosphor_core::audio::{DcBlocker, SampleRing};
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::input::{DrainPolicy, RelativeCounter};
@@ -39,7 +39,7 @@ use phosphor_core::device::Mathbox;
 use phosphor_core::device::pokey::{Pokey, PokeyOutputNetwork};
 use phosphor_macros::{BusDebug, Saveable};
 
-use crate::atari_avg::{self, AtariAvgBoard, Region};
+use crate::atari::vector::avg::{self, AtariAvgBoard, Region};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
 
@@ -672,16 +672,16 @@ impl phosphor_core::core::machine::Renderable for TempestSystem {
         // The timing's dimensions are the display list's coordinate extent; how
         // many pixels to draw it into comes from the tube. See
         // `Renderable::vector_field_size`.
-        let (w, h) = atari_avg::TIMING.display_size();
+        let (w, h) = avg::TIMING.display_size();
         phosphor_core::device::dvg::raster_size_for_field(w, h)
     }
 
     fn vector_field_size(&self) -> Option<(u32, u32)> {
-        Some(atari_avg::TIMING.display_size())
+        Some(avg::TIMING.display_size())
     }
 
     fn display_aspect(&self) -> Option<(u32, u32)> {
-        atari_avg::TIMING.display_aspect()
+        avg::TIMING.display_aspect()
     }
     fn render_frame(&self, buffer: &mut [u8]) {
         self.board.render_frame(buffer);
@@ -757,17 +757,17 @@ impl InputConfigurable for TempestSystem {
     }
 }
 
-crate::impl_board_debug!(TempestSystem, board, atari_avg::TIMING);
+crate::impl_board_debug!(TempestSystem, board, avg::TIMING);
 
 impl MachineCore for TempestSystem {
-    crate::machine_core_metadata!("tempest", atari_avg::TIMING, atari_avg::clock_tree);
+    crate::machine_core_metadata!("tempest", avg::TIMING, avg::clock_tree);
 
     fn run_frame(&mut self) {
         Self::update_pot_inputs(&mut self.io);
 
         {
             let (cpu, mut bus) = self.split();
-            for _ in 0..atari_avg::TIMING.cycles_per_frame() {
+            for _ in 0..avg::TIMING.cycles_per_frame() {
                 tick(cpu, &mut bus);
             }
         }
@@ -1115,8 +1115,8 @@ mod tests {
         // anywhere between the generator's Y convention and the framebuffer's
         // row order, which is where the rotation bug lived.
         let (fw, fh) = (
-            atari_avg::TIMING.display_width as f32,
-            atari_avg::TIMING.display_height as f32,
+            avg::TIMING.display_width as f32,
+            avg::TIMING.display_height as f32,
         );
         let mut sys = TempestSystem::new();
         sys.board.display_list = vec![VectorLine {

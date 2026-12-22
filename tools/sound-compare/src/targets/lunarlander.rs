@@ -19,8 +19,8 @@
 //! tones sit 6 dB lower against the rest than a summed mix says.
 
 use phosphor_core::device::DiscreteCircuit;
-use phosphor_machines::atari_dvg::TIMING;
-use phosphor_machines::lunarlander_sound::LunarLanderDiscreteSound;
+use phosphor_machines::atari::vector::dvg::TIMING;
+use phosphor_machines::atari::vector::lunarlander_sound::LunarLanderDiscreteSound;
 
 use crate::scenario::Value;
 use crate::target::{ControlSpec, ProbeSpec, SoundTarget, TargetSpec};

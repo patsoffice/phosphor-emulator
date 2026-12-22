@@ -194,7 +194,7 @@ full-frame blur at four to five times the beam sweep itself.
 ### 2. The stage renders at the presentation surface, with sigma floored
 
 The shader runs at whatever the window and FBO actually are, and floors the spot
-sigma where that grid cannot represent it. `machines/src/atari_dvg.rs` already
+sigma where that grid cannot represent it. `machines/src/atari/vector/dvg.rs` already
 does exactly this against the ripple bound `2*exp(-2*pi^2*sigma^2)`, which is
 brightness varying with position, and the reasoning and probably the constants
 carry over.

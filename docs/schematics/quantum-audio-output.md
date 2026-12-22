@@ -2,7 +2,7 @@
 
 What Atari's Quantum PCB does between its two POKEYs and the cabinet. Read for
 `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide audit. The
-model is `machines/src/quantum.rs`.
+model is `machines/src/atari/vector/quantum.rs`.
 
 **The two POKEYs do not reach the mixer through the same circuit.** One goes
 buffer, coupling, mixer. The other goes buffer, coupling, *an extra inverting

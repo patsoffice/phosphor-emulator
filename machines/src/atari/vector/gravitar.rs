@@ -1,7 +1,7 @@
 //! Atari Gravitar (1982), versions 3, 2 and 1 and the later Lunar Battle
 //! prototype, all on the one board.
 //!
-//! The board is [`crate::atari_color_vector_conversions`], shared with Black
+//! The board is [`crate::atari::vector::color_conversions`], shared with Black
 //! Widow; this file
 //! is what is Gravitar's own: its ROMs, its controls, its switch tables and
 //! the four audio part values that differ from Black Widow's.
@@ -21,8 +21,8 @@
 //! R7 vector ROM. Its earlier prototype (`lunarba1`) runs on Space Duel's
 //! memory map and is carried as its own machine.
 
-use crate::atari_avg;
-use crate::atari_color_vector_conversions::{
+use crate::atari::vector::avg;
+use crate::atari::vector::color_conversions::{
     AtariColorVectorConversionsBoard, AudioParts, ConversionRomConfig, Decode, timing,
 };
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
@@ -495,7 +495,7 @@ crate::impl_board_debug!(GravitarSystem, board, TIMING);
 crate::impl_board_debug_trace!(GravitarSystem, board);
 
 impl MachineCore for GravitarSystem {
-    crate::machine_core_metadata!("gravitar", TIMING, atari_avg::clock_tree);
+    crate::machine_core_metadata!("gravitar", TIMING, avg::clock_tree);
 
     fn revision(&self) -> &str {
         self.loaded_revision

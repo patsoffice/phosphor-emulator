@@ -29,7 +29,7 @@
 Asteroids generates sound from a discrete analog board — seven effect paths
 (thrust, saucer, saucer-fire, ship-fire, explosion, thump, life) summed into one
 mono output — driven by a handful of memory-mapped registers. Phosphor models it
-with [`AsteroidsDiscreteSound`](../machines/src/asteroids_sound.rs) wrapping a
+with [`AsteroidsDiscreteSound`](../machines/src/atari/vector/asteroids_sound.rs) wrapping a
 `DiscreteCircuit` from the [discrete sound framework](designs/discrete-sound-framework.md).
 
 The first implementation was built from a *secondhand summary* of MAME's

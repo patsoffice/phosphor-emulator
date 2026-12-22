@@ -36,8 +36,10 @@ use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 use phosphor_macros::Saveable;
 
-use crate::asteroids_sound::AsteroidsDiscreteSound;
-use crate::atari_dvg::{self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region, ramsel_addr};
+use crate::atari::vector::asteroids_sound::AsteroidsDiscreteSound;
+use crate::atari::vector::dvg::{
+    self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region, ramsel_addr,
+};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_high;
 use phosphor_core::cpu::m6502::M6502;
@@ -244,7 +246,7 @@ impl AsteroidsSystem {
         Self {
             cpu: M6502::new(),
             // Asteroids: VROM at DVG 0x1000, size 0x0800
-            board: AtariDvgBoard::new(Self::build_map(), 0x1000, 0x0800, atari_dvg::WINDOW),
+            board: AtariDvgBoard::new(Self::build_map(), 0x1000, 0x0800, dvg::WINDOW),
             sound: AsteroidsDiscreteSound::new(),
             in0: 0x00,
             in1: 0x00,
@@ -273,7 +275,7 @@ impl AsteroidsSystem {
     /// which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        atari_dvg::tick(cpu, &mut bus);
+        dvg::tick(cpu, &mut bus);
         AtariDvgBoard::instruction_boundaries(&self.cpu)
     }
 
@@ -470,14 +472,8 @@ impl Bus for AsteroidsBus<'_> {
 // Renderable + MachineDebug delegate to the shared board; audio is owned by the
 // game wrapper's discrete sound device, so AudioSource is implemented by hand
 // (the board has no sound hardware to delegate to).
-crate::impl_board_renderable!(
-    AsteroidsSystem,
-    board,
-    atari_dvg::TIMING,
-    vector_field,
-    vectors
-);
-crate::impl_board_debug!(AsteroidsSystem, board, atari_dvg::TIMING);
+crate::impl_board_renderable!(AsteroidsSystem, board, dvg::TIMING, vector_field, vectors);
+crate::impl_board_debug!(AsteroidsSystem, board, dvg::TIMING);
 
 impl phosphor_core::core::machine::AudioSource for AsteroidsSystem {
     fn fill_audio(&mut self, buffer: &mut [i16]) -> usize {
@@ -516,15 +512,15 @@ impl InputConfigurable for AsteroidsSystem {
 }
 
 impl MachineCore for AsteroidsSystem {
-    crate::machine_core_metadata!("asteroids", atari_dvg::TIMING, atari_dvg::clock_tree);
+    crate::machine_core_metadata!("asteroids", dvg::TIMING, dvg::clock_tree);
 
     fn run_frame(&mut self) {
         let (cpu, mut bus) = self.split();
-        atari_dvg::run_frame(cpu, &mut bus);
+        dvg::run_frame(cpu, &mut bus);
 
         // Advance the discrete sound circuit for the frame's worth of CPU
         // cycles (register writes during the frame have already landed).
-        self.sound.tick(atari_dvg::TIMING.cycles_per_frame());
+        self.sound.tick(dvg::TIMING.cycles_per_frame());
 
         // Clear NMI at frame boundary to avoid stale edges.
         self.board.nmi_pending = false;
@@ -728,7 +724,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_dvg::Region;
+    use crate::atari::vector::dvg::Region;
     use phosphor_core::core::machine::DipSwitches;
     use phosphor_core::cpu::CpuStateTrait;
 

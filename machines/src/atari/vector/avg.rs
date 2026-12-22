@@ -10,7 +10,7 @@ use phosphor_core::device::avg::{Avg, AvgVariant, VectorMemory};
 use phosphor_core::device::dvg::{VectorLine, raster_size_for_field};
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
-use crate::atari_dvg::rasterize_vectors;
+use crate::atari::vector::dvg::rasterize_vectors;
 
 // ---------------------------------------------------------------------------
 // Memory regions (shared by AVG-based games: Tempest, etc.)

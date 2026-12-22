@@ -1,6 +1,6 @@
 //! Atari Black Widow (1983), registered as `blackwidow` (ROM set `bwidow`).
 //!
-//! The board is [`crate::atari_color_vector_conversions`], shared with
+//! The board is [`crate::atari::vector::color_conversions`], shared with
 //! Gravitar (Black Widow was sold as a conversion of it); this file is
 //! what is Black Widow's own: its ROMs, its twin joysticks, its switch tables
 //! and the four audio part values that differ from Gravitar's.
@@ -19,8 +19,8 @@
 //! here: the reference driver marks it not working, so there is no trusted
 //! map to model it from (`phosphor-emulator-quwu.6`).
 
-use crate::atari_avg;
-use crate::atari_color_vector_conversions::{
+use crate::atari::vector::avg;
+use crate::atari::vector::color_conversions::{
     AtariColorVectorConversionsBoard, AudioParts, ConversionRomConfig, Decode, timing,
 };
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
@@ -357,7 +357,7 @@ crate::impl_board_debug!(BlackWidowSystem, board, TIMING);
 crate::impl_board_debug_trace!(BlackWidowSystem, board);
 
 impl MachineCore for BlackWidowSystem {
-    crate::machine_core_metadata!("blackwidow", TIMING, atari_avg::clock_tree);
+    crate::machine_core_metadata!("blackwidow", TIMING, avg::clock_tree);
 
     fn run_frame(&mut self) {
         for _ in 0..TIMING.cycles_per_frame() {

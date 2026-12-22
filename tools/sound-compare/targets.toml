@@ -50,7 +50,7 @@ schema = 1
 [[target]]
 id = "asteroids-discrete"
 machines = ["asteroids"]
-device = "machines/src/asteroids_sound.rs"
+device = "machines/src/atari/vector/asteroids_sound.rs"
 adapter = "asteroids-discrete"
 status = "implemented-needs-validation"
 scenarios = [
@@ -70,7 +70,7 @@ phosphor-emulator-asteroids-sound-postprocessing-hm4.
 
 THE MIX IS NOW THE BOARD'S, from a pin-level netlist
 (docs/schematics/netlists/asteroids-audio.toml) solved into
-machines/src/asteroids_sound_derived.rs under phosphor-emulator-kfby.6. Every
+machines/src/atari/vector/asteroids_sound_derived.rs under phosphor-emulator-kfby.6. Every
 voice is in volts at its own net and enters AUDIO1 at R86 over its summing
 resistor, where it used to carry the reference's adder weights. The parts also
 corrected three filters the summing resistors load, the explosion's most of all
@@ -243,7 +243,7 @@ separately disputed and settled at 156.6 (phosphor-emulator-87r8)."""
 [[target]]
 id = "lunarlander-discrete"
 machines = ["lunarlander"]
-device = "machines/src/lunarlander_sound.rs"
+device = "machines/src/atari/vector/lunarlander_sound.rs"
 adapter = "lunarlander-discrete"
 status = "implemented-needs-validation"
 scenarios = [
@@ -562,7 +562,7 @@ id = "asteroidsdeluxe-discrete"
 machines = ["asteroidsdeluxe"]
 status = "partial"
 notes = """
-MODELED 2026-09-19 in machines/src/asteroidsdeluxe_sound.rs, from sheet 2 side B of the
+MODELED 2026-09-19 in machines/src/atari/vector/asteroidsdeluxe_sound.rs, from sheet 2 side B of the
 Cabaret drawing package. Thrust and explosion, which are the two sounds the POKEY
 at M7/8 does not make; before this the 0x3600 and 0x3E00 writes were stubs and
 audio-latch Q3 was discarded, so both were silent.
@@ -1431,7 +1431,7 @@ notes = """
 EXAMINED. SP-181 sheet 5B read and transcribed at
 docs/schematics/space-duel-audio-output.md (phosphor-emulator-djlf), and
 corrected for phosphor-emulator-a6so. The model is the shared board's
-mix_audio in machines/src/atari_color_vector_conversions.rs.
+mix_audio in machines/src/atari/vector/color_conversions.rs.
 
 MODELED: Gravitar's chain, value for value. Each POKEY works into a 1k
 virtual ground on +5 V. C/D3 ($1000) passes C32 0.22 uF's 723 Hz pole across
@@ -1459,7 +1459,7 @@ id = "battlezone-output"
 machines = ["battlezone"]
 status = "partial"
 notes = """
-MODELED in machines/src/battlezone_sound.rs under phosphor-emulator-battlezone-cli:
+MODELED in machines/src/atari/vector/battlezone_sound.rs under phosphor-emulator-battlezone-cli:
 one POKEY at its normalized output plus behavioral engine, shell and
 explosion voices, summed at the board's conductance weights (100k shell and
 explosion, 41.25k engine, 330k POKEY) into the R29 22k feedback load with the
@@ -1491,7 +1491,7 @@ notes = """
 EXAMINED. SP-234 sheet 7A read and transcribed at
 docs/schematics/bwidow-gravitar-board.md (phosphor-emulator-quwu.1). The
 model is the shared board's mix_audio in
-machines/src/atari_color_vector_conversions.rs.
+machines/src/atari/vector/color_conversions.rs.
 
 MODELED: each POKEY works into a 1k virtual ground on +5 V. C/D3 ($6000)
 passes C33/R49's 185 Hz coupling to the summing amplifier at -1, with no
@@ -1517,7 +1517,7 @@ notes = """
 EXAMINED. SP-206 sheet 5A read and transcribed at
 docs/schematics/bwidow-gravitar-board.md (phosphor-emulator-quwu.1), the
 same topology as Black Widow's with four parts different. The model is the
-shared board's mix_audio in machines/src/atari_color_vector_conversions.rs.
+shared board's mix_audio in machines/src/atari/vector/color_conversions.rs.
 
 MODELED: each POKEY works into a 1k virtual ground on +5 V. C/D3 ($6000)
 passes C34 0.22 uF's 723 Hz pole across R51 and C33/R49's 185 Hz coupling to
@@ -1537,10 +1537,10 @@ machines = ["lunarba1"]
 status = "unexamined"
 notes = """
 The earlier Lunar Battle prototype plays through the shared board's mix_audio
-in machines/src/atari_color_vector_conversions.rs with Space Duel's SP-181
+in machines/src/atari/vector/color_conversions.rs with Space Duel's SP-181
 part values, but no schematic is available for the prototype board, so the
 values are assumed from the production game and nothing here is reviewed.
-See machines/src/lunarba1.rs (phosphor-emulator-quwu.6)."""
+See machines/src/atari/vector/lunarba1.rs (phosphor-emulator-quwu.6)."""
 
 [[target]]
 id = "majorhavoc-output"

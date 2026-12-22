@@ -59,7 +59,7 @@
 //! side-effect-light, so the stray RMW read is harmless. This is the documented
 //! limitation in the m68000 README and the main thing to watch during bring-up.
 
-use crate::atari_regulator_audio::{C9_01_REV_G, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_01_REV_G, RegulatorAudioII};
 use phosphor_core::audio::{DcBlocker, SampleRing};
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::machine::{

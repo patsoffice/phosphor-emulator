@@ -773,21 +773,13 @@ mod support;
 pub use support::{disasm_registry, gfx_registry, registry, rom_loader, simple_system};
 pub(crate) use support::{input_defaults, scanline};
 
-pub mod asteroids;
-pub mod asteroids_sound;
-pub mod asteroidsdeluxe;
-pub mod asteroidsdeluxe_sound;
-pub mod atari_avg;
-pub mod atari_color_vector_conversions;
-pub mod atari_dvg;
+pub mod atari;
 pub mod atari_jsa;
-pub mod atari_regulator_audio;
+
 pub mod atari_system1;
 pub(crate) mod atari_system1_machine;
 pub mod atari_system1_sound;
-pub mod battlezone;
-pub mod battlezone_sound;
-pub mod blackwidow;
+
 pub mod btime;
 pub mod burgertime;
 pub mod congo_bongo;
@@ -800,16 +792,11 @@ pub mod foodfight;
 pub mod galaxian;
 pub mod gottlieb;
 
-pub mod gravitar;
 pub mod gridlee;
 pub mod gyruss;
 pub mod gyruss_sound;
 pub mod irobot;
 
-pub mod lunarba1;
-pub mod lunarlander;
-pub mod lunarlander_sound;
-pub mod majorhavoc;
 pub mod marblemadness;
 pub mod mario_bros;
 pub mod mario_sound;
@@ -819,16 +806,12 @@ pub mod missile_command;
 pub mod mrdo;
 pub mod namco;
 
-pub mod quantum;
 pub mod roadrunner;
 
 pub mod sega_zaxxon;
 
 pub mod skyhook;
-pub mod spaceduel;
-pub mod starwars;
 
-pub mod tempest;
 pub mod timepilot;
 pub mod timepilot_sound;
 pub mod tkg04;
@@ -839,9 +822,12 @@ pub mod williams;
 pub mod zaxxon;
 pub mod zaxxon_sound;
 
-pub use asteroids::AsteroidsSystem;
-pub use asteroidsdeluxe::AsteroidsDeluxeSystem;
-pub use atari_dvg::AtariDvgBoard;
+pub use atari::vector::asteroids::AsteroidsSystem;
+pub use atari::vector::asteroidsdeluxe::AsteroidsDeluxeSystem;
+pub use atari::vector::dvg::AtariDvgBoard;
+pub use atari::vector::lunarlander::LunarLanderSystem;
+pub use atari::vector::quantum::QuantumSystem;
+pub use atari::vector::tempest::TempestSystem;
 pub use atari_system1::AtariSystem1Board;
 pub use burgertime::BurgertimeSystem;
 pub use crystalcastles::CrystalCastlesSystem;
@@ -850,7 +836,6 @@ pub use galaxian::board::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
 pub use gridlee::GridleeSystem;
 pub use irobot::IrobotSystem;
-pub use lunarlander::LunarLanderSystem;
 pub use marblemadness::MarbleSystem;
 pub use mario_bros::MarioBrosSystem;
 pub use mcr::satans_hollow::SatansHollowSystem;
@@ -859,14 +844,12 @@ pub use namco::digdug::DigDugSystem;
 pub use namco::mspacman::MsPacmanSystem;
 pub use namco::pacman::PacmanSystem;
 pub use namco::xevious::XeviousSystem;
-pub use quantum::QuantumSystem;
 pub use roadrunner::RoadRunnerSystem;
 pub use simple_system::{
     Simple6502System, Simple6800System, Simple6809System, SimpleI8035System, SimpleI8088System,
     SimpleSystem, SimpleSystem32, SimpleZ80System,
 };
 pub use skyhook::SkyhookSystem;
-pub use tempest::TempestSystem;
 pub use tkg04::donkey_kong::DkongSystem;
 pub use tkg04::donkey_kong_jr::DkongJrSystem;
 pub use williams::joust::JoustSystem;

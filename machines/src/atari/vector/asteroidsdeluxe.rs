@@ -62,7 +62,9 @@ use phosphor_core::device::Er2055;
 use phosphor_core::device::pokey::Pokey;
 use phosphor_macros::Saveable;
 
-use crate::atari_dvg::{self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region, ramsel_addr};
+use crate::atari::vector::dvg::{
+    self, AtariDvgBoard, AtariDvgBus, DSW_UNDRIVEN, Region, ramsel_addr,
+};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_high;
 use phosphor_core::cpu::m6502::M6502;
@@ -255,8 +257,8 @@ pub struct AsteroidsDeluxeSystem {
     pokey: Pokey,
 
     /// Thrust and explosion, the two sounds the POKEY does not make. They sum
-    /// with it at P11; see [`crate::asteroidsdeluxe_sound`].
-    sound: crate::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound,
+    /// with it at P11; see [`crate::atari::vector::asteroidsdeluxe_sound`].
+    sound: crate::atari::vector::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound,
 
     // I/O — active-HIGH inputs (default 0x00 = all released)
     in0: u8,
@@ -330,9 +332,9 @@ impl AsteroidsDeluxeSystem {
         let mut sys = Self {
             cpu: M6502::new(),
             // Asteroids Deluxe: VROM at DVG 0x0800, size 0x1000
-            board: AtariDvgBoard::new(Self::build_map(), 0x0800, 0x1000, atari_dvg::WINDOW),
+            board: AtariDvgBoard::new(Self::build_map(), 0x0800, 0x1000, dvg::WINDOW),
             pokey: Pokey::with_clock(1_512_000, phosphor_core::audio::host_sample_rate()),
-            sound: crate::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound::new(),
+            sound: crate::atari::vector::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound::new(),
             in0: 0x00,
             in1: 0x00,
             dip_switches: 0x00,
@@ -398,7 +400,7 @@ impl AsteroidsDeluxeSystem {
     /// which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        atari_dvg::tick(cpu, &mut bus);
+        dvg::tick(cpu, &mut bus);
         AtariDvgBoard::instruction_boundaries(&self.cpu)
     }
 
@@ -437,7 +439,7 @@ impl Default for AsteroidsDeluxeSystem {
 struct AsteroidsDeluxeBus<'a> {
     board: &'a mut AtariDvgBoard,
     pokey: &'a mut Pokey,
-    sound: &'a mut crate::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound,
+    sound: &'a mut crate::atari::vector::asteroidsdeluxe_sound::AsteroidsDeluxeDiscreteSound,
     earom: &'a mut Er2055,
     in0: u8,
     in1: u8,
@@ -664,7 +666,7 @@ impl Bus for AsteroidsDeluxeBus<'_> {
 crate::impl_board_renderable!(
     AsteroidsDeluxeSystem,
     board,
-    atari_dvg::TIMING,
+    dvg::TIMING,
     vector_field,
     vectors
 );
@@ -706,19 +708,19 @@ impl InputConfigurable for AsteroidsDeluxeSystem {
     }
 }
 
-crate::impl_board_debug!(AsteroidsDeluxeSystem, board, atari_dvg::TIMING);
+crate::impl_board_debug!(AsteroidsDeluxeSystem, board, dvg::TIMING);
 
 impl MachineCore for AsteroidsDeluxeSystem {
-    crate::machine_core_metadata!("asteroidsdeluxe", atari_dvg::TIMING, atari_dvg::clock_tree);
+    crate::machine_core_metadata!("asteroidsdeluxe", dvg::TIMING, dvg::clock_tree);
 
     fn run_frame(&mut self) {
         // The POKEY is clocked per cycle by the bus view's `begin_cycle` hook.
         let (cpu, mut bus) = self.split();
-        atari_dvg::run_frame(cpu, &mut bus);
+        dvg::run_frame(cpu, &mut bus);
 
         // The discrete thrust and explosion circuitry runs on the same CPU clock
         // the POKEY does, so a frame of it is a frame of them.
-        self.sound.tick(atari_dvg::TIMING.cycles_per_frame());
+        self.sound.tick(dvg::TIMING.cycles_per_frame());
 
         // Sum the POKEY and the two discrete paths, which is what P11 does with
         // R69, R85 and R158 into R86. The shares come from those resistors; see
@@ -729,7 +731,7 @@ impl MachineCore for AsteroidsDeluxeSystem {
         let pokey = self.pokey.drain_audio();
         let mut discrete = vec![0i16; pokey.len()];
         let n = self.sound.fill_audio(&mut discrete);
-        let pokey_share = crate::asteroidsdeluxe_sound::POKEY_MIX_SHARE;
+        let pokey_share = crate::atari::vector::asteroidsdeluxe_sound::POKEY_MIX_SHARE;
         self.audio_buffer
             .extend(pokey.iter().enumerate().map(|(i, &s)| {
                 let chip = (s as f64 * pokey_share * 32767.0) as i32;
@@ -1157,7 +1159,7 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atari_dvg::Region;
+    use crate::atari::vector::dvg::Region;
     use phosphor_core::cpu::CpuStateTrait;
 
     #[test]

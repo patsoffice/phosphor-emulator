@@ -1,4 +1,4 @@
-//! Constants for `machines/src/lunarlander_sound.rs`, solved from `lunarlander-audio.toml`
+//! Constants for `machines/src/atari/vector/lunarlander_sound.rs`, solved from `lunarlander-audio.toml`
 //! by `netlist derive` from `lunarlander-audio.derive.toml` beside it.
 //!
 //! **Generated. Do not edit.** Change the transcription or the spec and run

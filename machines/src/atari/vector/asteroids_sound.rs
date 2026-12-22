@@ -26,7 +26,7 @@ use phosphor_core::device::{
 };
 use phosphor_macros::Saveable;
 
-use crate::atari_dvg::TIMING;
+use crate::atari::vector::dvg::TIMING;
 
 // Solved from the transcription by `netlist derive`; see the file's header for
 // how to regenerate it.

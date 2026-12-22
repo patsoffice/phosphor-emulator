@@ -30,7 +30,7 @@
 //! modeled: in the bridge the two C9s sit in series, about 26 Hz at full volume
 //! against the 6.0 Hz of one C9 into 8 ohm, and the corner moves with the knob.
 
-use crate::atari_regulator_audio::{C9_01_REV_F, RegulatorAudioII};
+use crate::atari::regulator_audio::{C9_01_REV_F, RegulatorAudioII};
 use phosphor_core::audio::{DcBlocker, SampleRing};
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::input::{DrainPolicy, RelativeCounter};

@@ -656,7 +656,7 @@ impl AtariColorVectorConversionsBoard {
 
     pub(crate) fn render(&self, buffer: &mut [u8]) {
         let (rw, rh) = raster_size_for_field(self.field.0, self.field.1);
-        crate::atari_dvg::rasterize_vectors(
+        crate::atari::vector::dvg::rasterize_vectors(
             &self.display_list,
             buffer,
             rw,
