@@ -302,7 +302,7 @@ mod tests {
     fn the_harness_clocks_the_device_at_the_boards_rate() {
         let t = new_target();
         let per_second = t.cycles_per_sample * t.sample_rate() as f64;
-        let board = phosphor_machines::galaxian::TIMING.cpu_clock_hz as f64;
+        let board = phosphor_machines::galaxian::board::TIMING.cpu_clock_hz as f64;
         assert!(
             (per_second - board).abs() < 1.0,
             "harness runs the sound device at {per_second} Hz, board runs it at {board} Hz"

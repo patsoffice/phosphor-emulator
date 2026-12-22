@@ -5,8 +5,9 @@
 //! **This engine has no package of its own, and should not grow one.** It is a
 //! shared subsystem rather than a board, so the drawings that cover it are the
 //! per-game packages, each recorded in that game's own file:
-//! [`crate::galaxian`], [`crate::mooncresta`], [`crate::scramble`] and
-//! [`crate::frogger`]. [`crate::pisces`] records that no package was found for
+//! [`crate::galaxian::board`], [`crate::galaxian::mooncresta`],
+//! [`crate::galaxian::scramble`] and [`crate::galaxian::frogger`].
+//! [`crate::galaxian::pisces`] records that no package was found for
 //! Pisces or UniWar S. Nothing in this file currently rests on a drawing, and none
 //! of those packages has been opened yet.
 //!

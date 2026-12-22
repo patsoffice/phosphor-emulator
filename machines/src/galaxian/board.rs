@@ -12,12 +12,13 @@
 //!
 //! This package covers the whole game, so it is the drawing for the board defined
 //! here **and** for the parts of it that live elsewhere: the shared video engine in
-//! [`crate::galaxian_video`] and the discrete sound board in [`GalaxianSound`].
+//! [`crate::galaxian::video`] and the discrete sound board in [`GalaxianSound`].
 //! The other games on this board carry their own packages in their own files
-//! ([`crate::mooncresta`]), or record that none was found ([`crate::pisces`]).
+//! ([`crate::galaxian::mooncresta`]), or record that none was found
+//! ([`crate::galaxian::pisces`]).
 //!
 //! Shared base for the Galaxian → Scramble → Frogger lineage's simplest tier:
-//! a single Zilog Z80 @ 3.072 MHz driving the [`crate::galaxian_video`] engine
+//! a single Zilog Z80 @ 3.072 MHz driving the [`crate::galaxian::video`] engine
 //! and the [`GalaxianSound`] discrete sound board, with a 74LS259-style
 //! addressable latch for IRQ-enable, starfield-enable, and cocktail flip.
 //!
@@ -55,7 +56,7 @@ use phosphor_core::cpu::{Cpu, CpuStateTrait};
 use phosphor_core::device::GalaxianSound;
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
-use crate::galaxian_video::{self, GalaxianVideo, GfxBankMode};
+use crate::galaxian::video::{self, GalaxianVideo, GfxBankMode};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::scanline::ScanlineDriven;
 
@@ -108,9 +109,9 @@ pub const TIMING: TimingConfig = TimingConfig {
     // Native (pre-orientation) framebuffer: the board declares ROT90 (plus any
     // cocktail flip) and the frontend rotates centrally, so these are the
     // unrotated dimensions.
-    display_width: galaxian_video::NATIVE_WIDTH as u32, // 256
-    display_height: galaxian_video::NATIVE_HEIGHT as u32, // 224
-    display_aspect: Some((3, 4)),                       // portrait tube as viewed (after ROT90)
+    display_width: video::NATIVE_WIDTH as u32,   // 256
+    display_height: video::NATIVE_HEIGHT as u32, // 224
+    display_aspect: Some((3, 4)),                // portrait tube as viewed (after ROT90)
 };
 
 /// The board's crystal and everything divided out of it.
@@ -129,7 +130,7 @@ pub fn clock_tree() -> phosphor_core::core::ClockTree {
 }
 
 /// Visible scanlines per frame (native rows rendered into the framebuffer).
-pub const VISIBLE_LINES: u64 = galaxian_video::NATIVE_HEIGHT as u64;
+pub const VISIBLE_LINES: u64 = video::NATIVE_HEIGHT as u64;
 
 // ---------------------------------------------------------------------------
 // GalaxianBoard
@@ -1062,7 +1063,7 @@ impl Bus for GalaxianBoard {
 crate::impl_board_delegation!(GalaxianSystem, board, TIMING, orientation);
 
 impl MachineCore for GalaxianSystem {
-    crate::machine_core_metadata!("galaxian", TIMING, crate::galaxian::clock_tree);
+    crate::machine_core_metadata!("galaxian", TIMING, crate::galaxian::board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;

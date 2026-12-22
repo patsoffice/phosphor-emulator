@@ -46,7 +46,7 @@
 //!
 //! Video RAM and, on Congo Bongo, color RAM live in the owning board's address
 //! space and are passed in by reference at render time, mirroring how
-//! [`crate::galaxian_video`] keeps VRAM in the board and the GFX caches on the
+//! [`crate::galaxian::video`] keeps VRAM in the board and the GFX caches on the
 //! side.
 
 use phosphor_core::core::machine::{

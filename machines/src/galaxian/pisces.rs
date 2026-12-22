@@ -27,8 +27,8 @@ use phosphor_core::core::machine::{
 use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 
-use crate::galaxian::{GALAXIAN_CONTROLS, GalaxianBoard, TIMING};
-use crate::galaxian_video::GfxBankMode;
+use crate::galaxian::board::{GALAXIAN_CONTROLS, GalaxianBoard, TIMING};
+use crate::galaxian::video::GfxBankMode;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -499,7 +499,7 @@ impl PiscesSystem {
     /// which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        crate::galaxian::tick(cpu, &mut bus);
+        crate::galaxian::board::tick(cpu, &mut bus);
         GalaxianBoard::instruction_boundaries(&self.cpu)
     }
 
@@ -539,7 +539,7 @@ impl PiscesSystem {
 /// other Galaxian games don't pay for it on every write.
 struct PiscesBus<'a>(&'a mut GalaxianBoard);
 
-impl crate::galaxian::GalaxianBus for PiscesBus<'_> {
+impl crate::galaxian::board::GalaxianBus for PiscesBus<'_> {
     #[inline]
     fn board(&mut self) -> &mut GalaxianBoard {
         self.0
@@ -591,7 +591,7 @@ impl MachineCore for PiscesSystem {
         self.cfg.id
     }
 
-    crate::machine_clock_declaration!(TIMING, crate::galaxian::clock_tree);
+    crate::machine_clock_declaration!(TIMING, crate::galaxian::board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -611,7 +611,7 @@ impl MachineCore for PiscesSystem {
     }
 
     fn run_frame(&mut self) {
-        crate::galaxian::run_frame(&mut self.cpu, &mut self.board);
+        crate::galaxian::board::run_frame(&mut self.cpu, &mut self.board);
     }
 
     fn reset(&mut self) {
@@ -714,7 +714,7 @@ mod tests {
     fn dip_writes_preserve_input_bits() {
         let mut sys = PiscesSystem::new(&UNIWARS);
         sys.board
-            .handle_input(crate::galaxian::INPUT_P1_START, true); // IN1 bit0
+            .handle_input(crate::galaxian::board::INPUT_P1_START, true); // IN1 bit0
         sys.set_dip_bank_value(1, 0x40); // change Coinage on IN1
         assert_eq!(sys.board.in1 & 0x01, 0x01, "start bit survives DIP write");
     }

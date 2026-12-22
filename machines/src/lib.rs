@@ -797,10 +797,7 @@ pub mod crystalcastles;
 pub mod docastle;
 
 pub mod foodfight;
-pub mod frogger;
-
 pub mod galaxian;
-pub mod galaxian_video;
 pub mod gottlieb;
 
 pub mod gravitar;
@@ -818,15 +815,13 @@ pub mod mario_bros;
 pub mod mario_sound;
 pub mod mcr;
 pub mod missile_command;
-pub mod mooncresta;
+
 pub mod mrdo;
 pub mod namco;
-pub mod pisces;
 
 pub mod quantum;
 pub mod roadrunner;
 
-pub mod scramble;
 pub mod sega_zaxxon;
 
 pub mod skyhook;
@@ -851,7 +846,7 @@ pub use atari_system1::AtariSystem1Board;
 pub use burgertime::BurgertimeSystem;
 pub use crystalcastles::CrystalCastlesSystem;
 pub use foodfight::FoodFightSystem;
-pub use galaxian::GalaxianSystem;
+pub use galaxian::board::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
 pub use gridlee::GridleeSystem;
 pub use irobot::IrobotSystem;

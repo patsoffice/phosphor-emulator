@@ -30,8 +30,8 @@ use phosphor_core::core::machine::{
 use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 
-use crate::galaxian::{GALAXIAN_CONTROLS, GalaxianBoard, TIMING};
-use crate::galaxian_video::GfxBankMode;
+use crate::galaxian::board::{GALAXIAN_CONTROLS, GalaxianBoard, TIMING};
+use crate::galaxian::video::GfxBankMode;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -316,7 +316,7 @@ impl MoonCrestaSystem {
     /// One CPU cycle. Returns 1 at an instruction boundary (for the debugger,
     /// which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
-        crate::galaxian::tick(&mut self.cpu, &mut self.board);
+        crate::galaxian::board::tick(&mut self.cpu, &mut self.board);
         GalaxianBoard::instruction_boundaries(&self.cpu)
     }
 
@@ -353,7 +353,7 @@ impl Default for MoonCrestaSystem {
 crate::impl_board_delegation!(MoonCrestaSystem, board, TIMING, orientation);
 
 impl MachineCore for MoonCrestaSystem {
-    crate::machine_core_metadata!("mooncresta", TIMING, crate::galaxian::clock_tree);
+    crate::machine_core_metadata!("mooncresta", TIMING, crate::galaxian::board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -373,7 +373,7 @@ impl MachineCore for MoonCrestaSystem {
     }
 
     fn run_frame(&mut self) {
-        crate::galaxian::run_frame(&mut self.cpu, &mut self.board);
+        crate::galaxian::board::run_frame(&mut self.cpu, &mut self.board);
     }
 
     fn reset(&mut self) {
@@ -463,7 +463,8 @@ mod tests {
         sys.board.bus_write_common(0x9123, 0x42);
         assert_eq!(sys.board.bus_read_common(0x9123), 0x42);
         // IN0 is read at 0xa000 (Galaxian 0x6000).
-        sys.board.handle_input(crate::galaxian::INPUT_COIN, true);
+        sys.board
+            .handle_input(crate::galaxian::board::INPUT_COIN, true);
         assert_eq!(sys.board.bus_read_common(0xa000) & 0x01, 0x01);
         // The 0xa000 block drives the GFX-bank latch (line 2 → gfxbank[2]).
         sys.board.bus_write_common(0xa002, 0x01);
@@ -486,7 +487,8 @@ mod tests {
     #[test]
     fn dip_writes_preserve_input_bits() {
         let mut sys = MoonCrestaSystem::new();
-        sys.board.handle_input(crate::galaxian::INPUT_COIN, true); // IN0 bit0
+        sys.board
+            .handle_input(crate::galaxian::board::INPUT_COIN, true); // IN0 bit0
         sys.set_dip_bank_value(0, 0x20); // change Cabinet on IN0
         assert_eq!(sys.board.in0 & 0x01, 0x01, "coin bit survives DIP write");
     }

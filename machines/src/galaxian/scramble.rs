@@ -13,14 +13,15 @@
 //! here owns and not just its video: the Konami sound board ([`KonamiSound`]: a
 //! second Z80 with two AY-8910s) and both 8255 PPIs are on it, and those have no
 //! other documented source. The shared video engine is in
-//! [`crate::galaxian_video`].
+//! [`crate::galaxian::video`].
 //!
-//! Frogger reuses this board and has its own package; see [`crate::frogger`]. **No
+//! Frogger reuses this board and has its own package; see
+//! [`crate::galaxian::frogger`]. **No
 //! package is recorded for Scobra**, which this file also serves, and no search for
 //! one has been logged.
 //!
 //! Tier-2 anchor of the Galaxian family: a Galaxian-derived video board (the
-//! shared [`crate::galaxian_video`] engine plus the Scramble blue background and
+//! shared [`crate::galaxian::video`] engine plus the Scramble blue background and
 //! blinking stars) driven by a main Z80, with the Konami sound board
 //! ([`KonamiSound`]: a second Z80 + 2×AY-8910) reached through an 8255 PPI. A
 //! second 8255 routes the inputs.
@@ -56,7 +57,7 @@ use phosphor_core::cpu::{Cpu, CpuStateTrait};
 use phosphor_core::device::{I8255, KonamiSound};
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
-use crate::galaxian_video::{self, GalaxianVideo, GfxBankMode};
+use crate::galaxian::video::{self, GalaxianVideo, GfxBankMode};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 pub fn sample_rate() -> u32 {
@@ -71,9 +72,9 @@ pub const TIMING: TimingConfig = TimingConfig {
     // Native (pre-orientation) framebuffer: the board declares ROT90 (plus any
     // cocktail flip) and the frontend rotates centrally, so these are the
     // unrotated dimensions.
-    display_width: galaxian_video::NATIVE_WIDTH as u32, // 256
-    display_height: galaxian_video::NATIVE_HEIGHT as u32, // 224
-    display_aspect: Some((3, 4)),                       // portrait tube as viewed (after ROT90)
+    display_width: video::NATIVE_WIDTH as u32,   // 256
+    display_height: video::NATIVE_HEIGHT as u32, // 224
+    display_aspect: Some((3, 4)),                // portrait tube as viewed (after ROT90)
 };
 
 /// The board's crystals and everything divided out of them.
@@ -99,7 +100,7 @@ pub fn clock_tree() -> ClockTree {
     t
 }
 
-const VISIBLE_LINES: u64 = galaxian_video::NATIVE_HEIGHT as u64;
+const VISIBLE_LINES: u64 = video::NATIVE_HEIGHT as u64;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, MemoryRegion)]
@@ -1107,7 +1108,7 @@ impl Bus for ScrambleBoard {
 crate::impl_board_delegation!(ScrambleSystem, board, TIMING, orientation);
 
 impl MachineCore for ScrambleSystem {
-    crate::machine_core_metadata!("scramble", TIMING, crate::scramble::clock_tree);
+    crate::machine_core_metadata!("scramble", TIMING, crate::galaxian::scramble::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -1419,7 +1420,7 @@ impl Default for ScobraSystem {
 crate::impl_board_delegation!(ScobraSystem, board, TIMING, orientation);
 
 impl MachineCore for ScobraSystem {
-    crate::machine_core_metadata!("supercobra", TIMING, crate::scramble::clock_tree);
+    crate::machine_core_metadata!("supercobra", TIMING, crate::galaxian::scramble::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;

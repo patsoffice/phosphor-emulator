@@ -14,16 +14,16 @@
 //! This is the package to open for the video extras this file models (the
 //! half-screen color-split background, the color-code rotation, and the
 //! column-scroll / sprite-Y nibble swap), and for the single-AY variant of the
-//! Konami sound board. The board it reuses is [`crate::scramble::ScrambleBoard`]
+//! Konami sound board. The board it reuses is [`crate::galaxian::scramble::ScrambleBoard`]
 //! and has its own package; the shared video engine is in
-//! [`crate::galaxian_video`].
+//! [`crate::galaxian::video`].
 //!
-//! A Scramble-family board: the shared [`crate::galaxian_video`] engine plus the
+//! A Scramble-family board: the shared [`crate::galaxian::video`] engine plus the
 //! Frogger video extras (a half-screen blue color-split background, a tile/sprite
 //! color-code rotation, and the column-scroll / sprite-Y nibble swap), a main Z80,
 //! and the single-AY Frogger variant of the Konami sound board reached through an
 //! 8255 PPI. A second 8255 routes the inputs. The hardware reuses
-//! [`crate::scramble::ScrambleBoard`] with the [`Hw::Frogger`] memory map.
+//! [`crate::galaxian::scramble::ScrambleBoard`] with the [`Hw::Frogger`] memory map.
 //!
 //! Memory map (MAME `frogger_map`):
 //! ```text
@@ -49,8 +49,8 @@ use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::state::CpuStateTrait;
 use phosphor_core::cpu::z80::Z80;
 
+use crate::galaxian::scramble::{self, Hw, ScrambleBoard, TIMING};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::scramble::{self, Hw, ScrambleBoard, TIMING};
 
 // Input button IDs (Frogger is a 4-way joystick with no fire buttons).
 const F_COIN: u8 = 0;
@@ -401,7 +401,7 @@ impl Default for FroggerSystem {
 crate::impl_board_delegation!(FroggerSystem, board, TIMING, orientation);
 
 impl MachineCore for FroggerSystem {
-    crate::machine_core_metadata!("frogger", TIMING, crate::scramble::clock_tree);
+    crate::machine_core_metadata!("frogger", TIMING, crate::galaxian::scramble::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
