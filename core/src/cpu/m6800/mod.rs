@@ -61,64 +61,25 @@ pub struct M6800 {
     pub(crate) interrupt_type: InterruptType,
 }
 
-#[derive(Clone, Debug)]
+/// Serialized because a frame boundary cuts an instruction: a load that reset
+/// this to `Fetch` restarted the instruction in progress. On the Williams
+/// boards it was the *sound* 6800 that showed it, which
+/// `tools/script/tests/snapshot_exactness.rs` measures per machine.
+/// `WaitForInterrupt` matters most of all: a part halted in `WAI` with its
+/// registers already pushed came back believing it had an instruction to fetch.
+///
+/// The derive tags a payload-carrying variant by its **position**, so
+/// reordering these is a save-format change and wants a `#[save_version]` bump
+/// on `M6800`. Adding one at the end is free.
+#[derive(Clone, Debug, Default, Saveable)]
 pub(crate) enum ExecState {
+    #[default]
     Fetch,
     Execute(u8, u8), // (opcode, cycle)
     /// Hardware interrupt response sequence (NMI/IRQ push + vector)
     Interrupt(u8),
     /// WAI: all registers pushed, waiting for interrupt
     WaitForInterrupt,
-}
-
-/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
-/// enums only, and two of these variants carry where the instruction has got
-/// to.
-///
-/// Serialized at all because a frame boundary cuts an instruction: a load that
-/// reset this to `Fetch` restarted the instruction in progress. On the Williams
-/// boards it was the *sound* 6800 that showed it, which
-/// `tools/script/tests/snapshot_exactness.rs` measures per machine.
-/// `WaitForInterrupt` matters most of all: a part halted in `WAI` with its
-/// registers already pushed came back believing it had an instruction to fetch.
-///
-/// The tag is the variant's position. Nothing reads it as a discriminant, so
-/// reordering the variants above is a save-format change: keep additions at the
-/// end and bump `#[save_version]` on `M6800`.
-impl crate::core::save_state::Saveable for ExecState {
-    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
-        match self {
-            ExecState::Fetch => w.write_u8(0),
-            ExecState::Execute(opcode, cycle) => {
-                w.write_u8(1);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::Interrupt(step) => {
-                w.write_u8(2);
-                w.write_u8(*step);
-            }
-            ExecState::WaitForInterrupt => w.write_u8(3),
-        }
-    }
-
-    fn load_state(
-        &mut self,
-        r: &mut crate::core::save_state::StateReader,
-    ) -> Result<(), crate::core::save_state::SaveError> {
-        *self = match r.read_u8()? {
-            0 => ExecState::Fetch,
-            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
-            2 => ExecState::Interrupt(r.read_u8()?),
-            3 => ExecState::WaitForInterrupt,
-            other => {
-                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
-                    "M6800 ExecState has no variant with tag {other}"
-                )));
-            }
-        };
-        Ok(())
-    }
 }
 
 impl Default for M6800 {

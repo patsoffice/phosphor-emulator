@@ -75,58 +75,22 @@ pub struct M6502 {
     pub(crate) temp_data: u8,
 }
 
-#[derive(Clone, Debug)]
+/// Serialized because a frame boundary cuts an instruction: a load that reset
+/// this to `Fetch` restarted the instruction in progress, and the machine came
+/// back a few cycles off the run the save was taken from. See
+/// `phosphor-emulator-ltu8`, which found the same thing on the 68000, and
+/// `tools/script/tests/snapshot_exactness.rs`, which measures it per machine.
+///
+/// The derive tags a payload-carrying variant by its **position**, so
+/// reordering these is a save-format change and wants a `#[save_version]` bump
+/// on `M6502`. Adding one at the end is free.
+#[derive(Clone, Debug, Default, Saveable)]
 pub(crate) enum ExecState {
+    #[default]
     Fetch,
     Execute(u8, u8), // (opcode, cycle)
     /// Hardware interrupt response sequence (NMI/IRQ push + vector)
     Interrupt(u8),
-}
-
-/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
-/// enums only, and these variants carry where the instruction has got to.
-///
-/// Serialized at all because a frame boundary cuts an instruction: a load that
-/// reset this to `Fetch` restarted the instruction in progress, and the machine
-/// came back a few cycles off the run the save was taken from. See
-/// `phosphor-emulator-ltu8`, which found the same thing on the 68000, and
-/// `tools/script/tests/snapshot_exactness.rs`, which measures it per machine.
-///
-/// The tag is the variant's position and nothing reads it as a discriminant, so
-/// reordering the variants above is a save-format change. Keep additions at the
-/// end.
-impl crate::core::save_state::Saveable for ExecState {
-    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
-        match self {
-            ExecState::Fetch => w.write_u8(0),
-            ExecState::Execute(opcode, cycle) => {
-                w.write_u8(1);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::Interrupt(step) => {
-                w.write_u8(2);
-                w.write_u8(*step);
-            }
-        }
-    }
-
-    fn load_state(
-        &mut self,
-        r: &mut crate::core::save_state::StateReader,
-    ) -> Result<(), crate::core::save_state::SaveError> {
-        *self = match r.read_u8()? {
-            0 => ExecState::Fetch,
-            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
-            2 => ExecState::Interrupt(r.read_u8()?),
-            other => {
-                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
-                    "M6502 ExecState has no variant with tag {other}"
-                )));
-            }
-        };
-        Ok(())
-    }
 }
 
 impl Default for M6502 {

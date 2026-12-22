@@ -120,8 +120,20 @@ pub struct M6809 {
     resume_delay: u8, // For TSC/RDY release timing
 }
 
-#[derive(Clone, Debug)]
+/// Serialized because a frame boundary cuts an instruction: a load that reset
+/// this to `Fetch` restarted the instruction in progress, and Star Wars came
+/// back with its PC a byte out. `WaitForInterrupt` and `SyncWait` matter beyond
+/// a few cycles: a part parked in `CWAI` or `SYNC` came back believing it had
+/// an instruction to fetch, which is a different machine rather than a slightly
+/// later one.
+///
+/// The derive tags a payload-carrying variant by its **position**, so
+/// reordering these is a save-format change. `M6809` is TLV, so the field
+/// holding this is `default` and an older save still loads; a reorder would
+/// still need a version bump.
+#[derive(Clone, Debug, Default, Saveable)]
 pub(crate) enum ExecState {
+    #[default]
     Fetch,
     Execute(u8, u8),      // (opcode, cycle)
     ExecutePage2(u8, u8), // (opcode, cycle) for 0x10 prefix
@@ -132,70 +144,6 @@ pub(crate) enum ExecState {
     WaitForInterrupt,
     /// SYNC: waiting for any interrupt signal
     SyncWait,
-}
-
-/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
-/// enums only, and four of these variants carry where the instruction has got
-/// to.
-///
-/// Serialized at all because a frame boundary cuts an instruction: a load that
-/// reset this to `Fetch` restarted the instruction in progress, and Star Wars
-/// came back with its PC a byte out. `WaitForInterrupt` and `SyncWait` matter
-/// beyond a few cycles: a part parked in `CWAI` or `SYNC` came back believing
-/// it had an instruction to fetch, which is a different machine rather than a
-/// slightly later one.
-///
-/// The tag is the variant's position. Nothing reads it as a discriminant, so
-/// reordering the variants above is a save-format change: keep additions at the
-/// end and bump `#[save_version]` on `M6809`.
-impl crate::core::save_state::Saveable for ExecState {
-    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
-        match self {
-            ExecState::Fetch => w.write_u8(0),
-            ExecState::Execute(opcode, cycle) => {
-                w.write_u8(1);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::ExecutePage2(opcode, cycle) => {
-                w.write_u8(2);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::ExecutePage3(opcode, cycle) => {
-                w.write_u8(3);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::Interrupt(step) => {
-                w.write_u8(4);
-                w.write_u8(*step);
-            }
-            ExecState::WaitForInterrupt => w.write_u8(5),
-            ExecState::SyncWait => w.write_u8(6),
-        }
-    }
-
-    fn load_state(
-        &mut self,
-        r: &mut crate::core::save_state::StateReader,
-    ) -> Result<(), crate::core::save_state::SaveError> {
-        *self = match r.read_u8()? {
-            0 => ExecState::Fetch,
-            1 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
-            2 => ExecState::ExecutePage2(r.read_u8()?, r.read_u8()?),
-            3 => ExecState::ExecutePage3(r.read_u8()?, r.read_u8()?),
-            4 => ExecState::Interrupt(r.read_u8()?),
-            5 => ExecState::WaitForInterrupt,
-            6 => ExecState::SyncWait,
-            other => {
-                return Err(crate::core::save_state::SaveError::InvalidFormat(format!(
-                    "M6809 ExecState has no variant with tag {other}"
-                )));
-            }
-        };
-        Ok(())
-    }
 }
 
 impl Default for M6809 {

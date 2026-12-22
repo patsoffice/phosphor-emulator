@@ -65,7 +65,7 @@ const FETCH_DELAY: u8 = 3;
 /// The 8288 bus controller decodes these into the memory and I/O command lines.
 /// `Inta`, `IoRead`, `IoWrite` and `Halt` are declared here because they are
 /// what the pins can say; the EU does not drive them yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub enum BusStatus {
     /// Interrupt acknowledge.
     Inta,
@@ -170,7 +170,7 @@ pub enum QueueStatus {
 /// event that triggered it, so a queue read that frees a slot puts T1 three
 /// T-states later. A fetch decided at the end of T2 spends `Ts` in T3 and `T0`
 /// in T4 and issues immediately after.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum TaCycle {
     /// The request, on the clock the decision is taken.
     Tr,
@@ -212,7 +212,7 @@ impl TaCycle {
 /// two places, the address cycle reaching its end or the execution unit taking
 /// a free bus, and both want the same next T-state without either having to
 /// know whether the other already ran this clock.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum TCycle {
     /// Latched, T1 next. Not a clock.
     Tinit,
@@ -236,7 +236,7 @@ pub(crate) enum TCycle {
 /// decision has already scheduled a code fetch, and there is nothing left to
 /// stop: the fetch is aborted instead, and the two clocks that costs are the
 /// abort penalty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum BusPending {
     #[default]
     None,
@@ -252,7 +252,7 @@ pub(crate) enum BusPending {
 /// fetch is actually in flight is [`Biu`]'s business. This is the reason the
 /// decision came back negative, kept because it says what event lifts it: the
 /// queue being full is lifted by the EU taking a byte out, and nothing else.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum FetchState {
     #[default]
     Normal,
@@ -361,7 +361,7 @@ pub(crate) enum RequestStage {
 ///
 /// `execute` itself is still one indivisible step. What has moved out of it is
 /// the bus traffic on either side, and the address arithmetic in front of it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum Eu {
     /// Taking instruction bytes out of the queue.
     #[default]
@@ -446,9 +446,14 @@ pub(crate) enum Eu {
 /// In this order, which is the order the recording shows: `CMPS` reads its
 /// source and then its destination, and `MOVS` reads its source and then writes
 /// its destination, with prefetches falling in between.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `Default` is what lets `Eu`'s derive read this back into a local before
+/// rebuilding the variant that carries it. `Source` is first because the order
+/// above is the order the recording shows, not because it is a resting value:
+/// nothing holds a `StringPart` except a string instruction in flight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum StringPart {
     /// `[DS:SI]`, for `MOVS`, `CMPS` and `LODS`.
+    #[default]
     Source,
     /// `[ES:DI]` read, for `CMPS` and `SCAS`.
     Destination,
@@ -481,7 +486,7 @@ pub(crate) struct Servicing {
 /// displacement is comes from the ModR/M byte, and for two opcode groups
 /// whether there is an immediate at all comes from the ModR/M byte too. See
 /// [`format`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Saveable)]
 pub(crate) enum Stage {
     /// The opcode, or one of the prefixes ahead of it. The loader stays here
     /// for as long as the bytes arriving are prefixes.
@@ -515,13 +520,19 @@ pub(crate) enum InterruptType {
     Software = 2,
 }
 
-/// Fields are ordered to match the save-state serialization layout (version 2).
+/// Fields are ordered to match the save-state serialization layout (version 3).
 #[derive(Saveable)]
 /// 2 added the prefetch queue, its length and `prefetch_ip`. A version 1 save
 /// has none of them, and loading one would leave the bus unit fetching from
-/// address zero, so the version is compared for equality and an older save is
-/// refused rather than read.
-#[save_version(2)]
+/// address zero.
+///
+/// 3 added the rest of the pipeline: the loader's `instr` buffer and its
+/// positions, the execution unit's phase and staged operands, and the whole bus
+/// unit, T-state included. 2 left a restored Q*Bert a few clocks behind the run
+/// its save came from, because the loader refetched an instruction the saved
+/// machine had already loaded. Both versions are compared for equality and an
+/// older save is refused rather than read.
+#[save_version(3)]
 pub struct I8088 {
     // General-purpose registers (accessible as 16-bit or 8-bit halves)
     pub ax: u16,
@@ -554,34 +565,31 @@ pub struct I8088 {
     pub(crate) nmi_pending: bool,
 
     /// Halted by HLT, waiting for an interrupt.
-    #[save_skip(default)]
     pub(crate) halted: bool,
 
     // -- Loader state ------------------------------------------------------
     //
-    // None of this is serialized, and it does not need to be, because the
+    // Serialized, though it was not always. The old reasoning was that the
     // loader is restartable: IP does not move until the *executor* consumes a
     // byte out of `instr`, so a partially loaded instruction can be thrown away
-    // and refetched from CS:IP with no observable difference except the cycles
-    // spent. That is what makes a save state taken mid-instruction safe here
-    // rather than merely tolerated.
+    // and refetched from CS:IP "with no observable difference except the cycles
+    // spent". That is sound for correctness and wrong for exactness, because
+    // the cycles spent are the whole of what exactness measures: a restored
+    // board that refetches an instruction the saved one had already loaded runs
+    // several clocks behind it forever after. The 68000 carried the same
+    // argument about its prefetch queue and it was wrong there too
+    // (phosphor-emulator-ltu8).
     /// Instruction bytes fetched so far, prefixes included.
-    #[save_skip(default = [0; MAX_INSTRUCTION])]
     pub(crate) instr: [u8; MAX_INSTRUCTION],
     /// How many bytes of `instr` the loader has fetched.
-    #[save_skip(default)]
     pub(crate) instr_len: u8,
     /// How many of those the executor has consumed.
-    #[save_skip(default)]
     pub(crate) instr_pos: u8,
     /// Where in `instr` the opcode byte sits, past any prefixes.
-    #[save_skip(default)]
     pub(crate) opcode_at: u8,
     /// Which part of the instruction the loader is fetching.
-    #[save_skip(default)]
     pub(crate) stage: Stage,
     /// Which phase of an instruction the execution unit is in.
-    #[save_skip(default)]
     pub(crate) eu: Eu,
     /// The microcode routine this instruction is running, and how far into it.
     ///
@@ -599,21 +607,17 @@ pub struct I8088 {
     /// The operand's bytes, low first: read into here before the instruction
     /// runs, and written out of here after. Four bytes because a far pointer is
     /// the widest operand there is.
-    #[save_skip(default = [0; 4])]
     pub(crate) operand_bytes: [u8; 4],
     /// Set when the instruction wrote its memory operand, so the write-back
     /// phase knows there is something to do.
-    #[save_skip(default)]
     pub(crate) operand_written: bool,
     /// Stack words in flight: read into here before the instruction runs, or
     /// staged into it by `push16` for the pipeline to write after.
     ///
     /// Three is the deepest any instruction goes, and it is an interrupt
     /// pushing flags, segment and offset.
-    #[save_skip(default = [0; 3])]
     pub(crate) stack_words: [u16; 3],
     /// Where in `stack_words` the executor's next pop or push lands.
-    #[save_skip(default)]
     pub(crate) stack_pos: u8,
     /// Where the current string iteration reads and writes: the source
     /// `[DS:SI]` and the destination `[ES:DI]`, as they stood when the
@@ -637,9 +641,7 @@ pub struct I8088 {
     /// and it is not covered by the cross-check that keeps that table honest.
     /// Sharing the buffer would make the two look like one thing to a reader
     /// and to that assertion.
-    #[save_skip(default = [0; 2])]
     pub(crate) port_bytes: [u8; 2],
-    #[save_skip(default)]
     pub(crate) port_written: bool,
     /// An immediate that belongs to an instruction with a memory operand, and
     /// which the loader has therefore not fetched yet.
@@ -653,9 +655,7 @@ pub struct I8088 {
     ///
     /// `deferred` is set when the loader stops short of the immediate;
     /// `resuming` while it goes back for it once the operand access is done.
-    #[save_skip(default)]
     pub(crate) immediate_deferred: bool,
-    #[save_skip(default)]
     pub(crate) immediate_resuming: bool,
     /// The interrupt vector the pipeline read for this instruction, offset then
     /// segment, and whether it read one at all.
@@ -667,17 +667,14 @@ pub struct I8088 {
     /// carry those sixteen clocks instead.
     #[save_skip(default)]
     pub(crate) vector_words: (u16, u16),
-    #[save_skip(default)]
     pub(crate) vector_staged: bool,
     /// Whether the pipeline is handling this instruction's stack traffic.
     ///
     /// False for the conditional cases a fixed count cannot predict, where
     /// `push16` and `pop16` fall back to reaching the bus directly.
-    #[save_skip(default)]
     pub(crate) stack_staged: bool,
     /// The stack pointer as it stood before the pushes were staged, which is
     /// where the pipeline starts writing them.
-    #[save_skip(default)]
     pub(crate) stack_base: u16,
     /// What the executor actually did to its ModR/M operand while running the
     /// current instruction, as (reads, writes).
@@ -695,12 +692,10 @@ pub struct I8088 {
     #[save_skip(default)]
     pub(crate) stack_ops: (u8, u8),
     /// Set for the one T-state on which an instruction retires.
-    #[save_skip(default)]
     pub(crate) retired: bool,
     /// This instruction transferred control, so the queue holds bytes from the
     /// path not taken. Set by [`I8088::set_ip`] and [`I8088::set_cs`], cleared
     /// when the instruction retires.
-    #[save_skip(default)]
     pub(crate) transferred: bool,
     /// A control transfer has run and the queue must be flushed on the next
     /// T-state.
@@ -711,7 +706,6 @@ pub struct I8088 {
     /// in that order because the branch is not resolved until that byte is in
     /// hand. The recorded traces show it directly: a taken `JO` reports
     /// `F` then `S` then `E` on three separate cycles.
-    #[save_skip(default)]
     pub(crate) pending_flush: bool,
 
     // -- BIU and prefetch queue --------------------------------------------
@@ -747,17 +741,14 @@ pub struct I8088 {
     /// request spends is decided by looking at this, and a model that held only
     /// the prefetcher's T-state saw an idle bus and charged three clocks where
     /// the part charges one.
-    #[save_skip(default)]
     pub(crate) t_cycle: TCycle,
     /// The address cycle in front of the next bus cycle, whoever asked for it.
     /// See [`TaCycle`].
-    #[save_skip(default)]
     pub(crate) ta: TaCycle,
     /// What kind of cycle the bus is running. `Passive` when it is idle.
     ///
     /// Held until the end of T4 rather than cleared when the data moves, so a
     /// request arriving at T4 can still tell what it is waiting behind.
-    #[save_skip(default)]
     pub(crate) bus_status_latch: BusStatus,
     /// The same, but cleared the moment the data moves at T3 rather than at the
     /// end of T4.
@@ -766,30 +757,24 @@ pub struct I8088 {
     /// difference is the T3 and T4 of a cycle whose data is already across:
     /// there is nothing left for the bus to do there, so a read that frees a
     /// queue slot may start the next fetch. See [`I8088::fetch_on_queue_read`].
-    #[save_skip(default)]
     pub(crate) bus_status: BusStatus,
     /// What kind of cycle the address cycle is computing for, or `Passive` for
     /// none. This is what says whether a pending fetch can be aborted.
-    #[save_skip(default)]
     pub(crate) pl_status: BusStatus,
     /// An execution-unit request the bus is not free for yet. See
     /// [`BusPending`].
-    #[save_skip(default)]
     pub(crate) bus_pending: BusPending,
     /// Whether the running cycle is the last of an atomic transfer. A prefetch
     /// may not come between the two byte cycles of a word.
-    #[save_skip(default)]
     pub(crate) final_transfer: bool,
     /// The address the running cycle put on the pins at T1, held for the
     /// transfer at T3.
-    #[save_skip(default)]
     pub(crate) address_latch: u32,
     /// Which segment register computed it, for the S3/S4 lines.
     #[save_skip(default)]
     pub(crate) bus_segment: Option<SegReg>,
     /// The byte the running cycle moves: what a write puts on the pins, or
     /// what a read took off them.
-    #[save_skip(default)]
     pub(crate) data_bus: u8,
     /// The execution unit's request, from the clock it is made to the clock the
     /// bus unit latches it. See [`BusRequest`].
@@ -801,15 +786,12 @@ pub struct I8088 {
     /// Cleared when the execution unit lets go, which is T4 for a read and T3
     /// for a write. The cycle runs on to its T4 either way; what this says is
     /// only whether anybody is still waiting for it.
-    #[save_skip(default)]
     pub(crate) eu_owns_bus: bool,
     /// Why the BIU is not prefetching, when it is not. See [`FetchState`].
-    #[save_skip(default)]
     pub(crate) fetch: FetchState,
     /// T-states the loader still owes before it may take its next byte, from
     /// [`timing::loader_stall`]. Decode time, not a queue wait: it is spent
     /// whether or not there is a byte waiting.
-    #[save_skip(default)]
     pub(crate) loader_stall: u8,
     /// The string access the clocks currently being spent are in front of.
     ///

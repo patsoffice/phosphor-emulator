@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{ToTokens, quote};
+use quote::{ToTokens, format_ident, quote};
 use syn::{DeriveInput, Expr, Fields, Type, parse_macro_input};
 
 /// Derive macro that generates a `BusDebug` implementation for a struct.
@@ -1080,9 +1080,9 @@ pub fn derive_saveable(input: TokenStream) -> TokenStream {
             if !after_load.is_empty() {
                 panic!("{struct_name}: #[save_after_load] has no meaning on an enum");
             }
-            return gen_unit_enum(struct_name, data, version, tlv, &retired);
+            return gen_enum(struct_name, data, version, tlv, &retired);
         }
-        _ => panic!("Saveable can only be derived on structs and fieldless enums"),
+        _ => panic!("Saveable can only be derived on structs and enums"),
     };
 
     if !tlv {
@@ -1157,15 +1157,22 @@ pub fn derive_saveable(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// A fieldless enum: one byte carrying the variant's discriminant.
+/// An enum: one byte naming the variant, and for a variant that carries a
+/// payload, the payload after it.
 ///
-/// The discriminants are Rust's own, so `#[repr(u8)]` with `= N` on each variant
-/// and a bare `enum` counting from zero both encode the way the source reads.
-/// The variant a byte names is looked up rather than transmuted, so a value no
-/// variant claims **fails the load naming the type** rather than landing on the
-/// first variant. Every hand-written impl this replaces fell back to variant
-/// zero, which is a corrupt save resuming as a plausible one.
-fn gen_unit_enum(
+/// For a fieldless enum the byte is the discriminant, which is Rust's own, so
+/// `#[repr(u8)]` with `= N` on each variant and a bare `enum` counting from zero
+/// both encode the way the source reads. The variant a byte names is looked up
+/// rather than transmuted, so a value no variant claims **fails the load naming
+/// the type** rather than landing on the first variant. Every hand-written impl
+/// this replaces fell back to variant zero, which is a corrupt save resuming as
+/// a plausible one.
+///
+/// A data-carrying enum is handled by [`gen_data_enum`], which keeps that
+/// property and adds the payload. The two paths are kept separate so that the
+/// fieldless encoding stays byte for byte what it was: those bytes are already
+/// in save files on disk.
+fn gen_enum(
     name: &syn::Ident,
     data: &syn::DataEnum,
     version: Option<u8>,
@@ -1174,12 +1181,23 @@ fn gen_unit_enum(
 ) -> TokenStream {
     if tlv {
         panic!(
-            "{name}: #[save_tlv] has no meaning on an enum. A fieldless enum is a \
-             single byte, so there are no fields to give ids to."
+            "{name}: #[save_tlv] has no meaning on an enum. A variant is a tag byte \
+             and then its payload in order, so there are no fields to give ids to."
         );
     }
     if !retired.is_empty() {
         panic!("{name}: #[save_retired] only means anything with #[save_tlv]");
+    }
+
+    // A fieldless enum keeps the discriminant encoding it has always had, byte
+    // for byte: those bytes are already in save files. Only an enum that
+    // actually carries a payload takes the other path.
+    if data
+        .variants
+        .iter()
+        .any(|v| !matches!(v.fields, Fields::Unit))
+    {
+        return gen_data_enum(name, data, version);
     }
 
     let mut next: u8 = 0;
@@ -1239,6 +1257,142 @@ fn gen_unit_enum(
                     other => {
                         return Err(phosphor_core::prelude::SaveError::InvalidFormat(
                             format!("{} has no variant with discriminant {}", #type_name, other)
+                        ));
+                    }
+                };
+                Ok(())
+            }
+        }
+    };
+
+    TokenStream::from(expanded)
+}
+
+/// An enum where at least one variant carries a payload: one byte naming the
+/// variant, then that variant's fields in declaration order, each encoded the
+/// way the same type would be as a struct field.
+///
+/// The tag is the variant's **position**, not a Rust discriminant, because an
+/// enum with a payload has no discriminant to read. That makes reordering the
+/// variants a save-format change, which is why a reorder wants a
+/// `#[save_version]` bump on whatever holds the enum. Adding a variant at the
+/// end is free.
+///
+/// A payload field is read back into a local before the variant is rebuilt, so
+/// each payload type must be `Default`. That is what lets the generated reader
+/// use the same per-type code a struct field uses, rather than needing every
+/// type to offer a by-value `read`. A payload type without `Default` fails to
+/// compile at the derive site.
+///
+/// Fields are written in declaration order with no framing between them, for
+/// the same reason a positional struct body has none: both sides of the wire
+/// are generated from the same declaration, so there is nothing for a length to
+/// protect against that reordering would not already have broken.
+fn gen_data_enum(name: &syn::Ident, data: &syn::DataEnum, version: Option<u8>) -> TokenStream {
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+
+    for (index, variant) in data.variants.iter().enumerate() {
+        let ident = &variant.ident;
+        if variant.discriminant.is_some() {
+            panic!(
+                "{name}::{ident}: a variant with a payload cannot also carry an explicit \
+                 discriminant, because the tag is the variant's position. Remove the `= N`."
+            );
+        }
+        let tag = u8::try_from(index).unwrap_or_else(|_| {
+            panic!("{name}: a Saveable enum is limited to 256 variants, and this has more")
+        });
+
+        // Each field is visited twice, because the two sides want different
+        // places: the save arm matches on `&self` and so holds a reference,
+        // while the load builds an owned local to hand to the constructor.
+        let field_io = |fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+                        binding: &dyn Fn(usize, &syn::Field) -> syn::Ident| {
+            let mut binds = Vec::new();
+            let mut saves = Vec::new();
+            let mut loads = Vec::new();
+            for (i, field) in fields.iter().enumerate() {
+                let bind = binding(i, field);
+                let ty = &field.ty;
+                let (save, _) = gen_place_io(&quote! { (*#bind) }, &bind, ty, Encoding::Positional);
+                let (_, load) = gen_place_io(&quote! { #bind }, &bind, ty, Encoding::Positional);
+                saves.push(save);
+                loads.push(quote! {
+                    let mut #bind: #ty = ::core::default::Default::default();
+                    #load
+                });
+                binds.push(bind);
+            }
+            (binds, saves, loads)
+        };
+
+        match &variant.fields {
+            Fields::Unit => {
+                writes.push(quote! { Self::#ident => { w.write_u8(#tag); } });
+                reads.push(quote! { #tag => Self::#ident, });
+            }
+            Fields::Unnamed(fields) => {
+                let (binds, saves, loads) =
+                    field_io(&fields.unnamed, &|i, _| format_ident!("__f{}", i));
+                writes.push(quote! {
+                    Self::#ident(#(#binds),*) => {
+                        w.write_u8(#tag);
+                        #(#saves)*
+                    }
+                });
+                reads.push(quote! {
+                    #tag => {
+                        #(#loads)*
+                        Self::#ident(#(#binds),*)
+                    }
+                });
+            }
+            Fields::Named(fields) => {
+                let (binds, saves, loads) =
+                    field_io(&fields.named, &|_, f| f.ident.clone().expect("named field"));
+                writes.push(quote! {
+                    Self::#ident { #(#binds),* } => {
+                        w.write_u8(#tag);
+                        #(#saves)*
+                    }
+                });
+                reads.push(quote! {
+                    #tag => {
+                        #(#loads)*
+                        Self::#ident { #(#binds),* }
+                    }
+                });
+            }
+        }
+    }
+
+    if writes.is_empty() {
+        panic!("{name}: Saveable needs at least one variant to encode");
+    }
+
+    let version_write = version.map(|v| quote! { w.write_version(#v); });
+    let version_read = version.map(|v| quote! { r.read_version(#v)?; });
+    let type_name = name.to_string();
+
+    let expanded = quote! {
+        impl phosphor_core::prelude::Saveable for #name {
+            fn save_state(&self, w: &mut phosphor_core::prelude::StateWriter) {
+                #version_write
+                match self { #(#writes)* }
+            }
+
+            fn load_state(
+                &mut self,
+                r: &mut phosphor_core::prelude::StateReader,
+            ) -> Result<(), phosphor_core::prelude::SaveError> {
+                #version_read
+                let __v = r.read_u8()?;
+                *self = match __v {
+                    #(#reads)*
+                    other => {
+                        return Err(phosphor_core::prelude::SaveError::InvalidFormat(
+                            format!("{} has no variant with tag {}", #type_name, other)
                         ));
                     }
                 };

@@ -53,15 +53,29 @@ fn run_and_capture(s: &mut DebugSession) -> Snapshot {
 /// The byte count alone cannot tell "the prefetch queue came back empty" from
 /// "the whole CPU is in the wrong place", and those want different fixes, so a
 /// failure here names the fields rather than counting bytes.
+///
+/// A length difference is reported rather than raised. Now that the cores
+/// serialize their in-flight state, a CPU chunk is variable width: an enum
+/// variant carrying a cycle counter costs more bytes than a resting one, so two
+/// states of the same machine at the same frame can be different sizes. That
+/// cannot happen unless a different variant is live in each, which is itself
+/// the divergence this file is looking for, and the chunk map cannot align
+/// offsets across it to say any more than that.
 fn differing_fields(s: &mut DebugSession, a: &Snapshot, b: &Snapshot) -> Vec<String> {
     let map = s
         .mutate()
         .expect("unlocked")
         .chunk_map(a)
         .expect("chunk map");
-    map.diff(a, b)
-        .expect("comparable")
-        .iter()
+    let Ok(diff) = map.diff(a, b) else {
+        return vec![format!(
+            "snapshot lengths differ ({} vs {} bytes), so a different enum variant is live \
+             in each and the chunk map cannot align them",
+            a.len(),
+            b.len()
+        )];
+    };
+    diff.iter()
         .map(|d| {
             let runs: Vec<String> = d
                 .runs
@@ -249,20 +263,18 @@ fn every_machine_is_surveyed_for_restore_exactness() {
     //
     // This is a per-CPU fault, not a per-machine one: a core that leaves state
     // carried across an instruction out of its save format puts every board
-    // using it here. The list started at 26 of 57 and is down to these three as
-    // the M68000, M6502, Z80, M6800 and M6809 were fixed, each removing every
+    // using it here. The list started at 26 of 57 and is down to this one as the
+    // M68000, M6502, Z80, M6800, M6809 and I8088 were fixed, each removing every
     // board that used it. Tracked as
     // phosphor-emulator-i8088-save-exactness-cjox.
     //
-    // What is left is the two hard cases rather than more of the same:
-    //
-    // * `foodfight` is a 68000 board whose frame boundary lands *inside* an
-    //   instruction, which the 68000 fix deliberately does not cover: it
-    //   serialized the prefetch queue, not the execution pipeline. Its offsets
-    //   are the 68000's `pc`, the same byte `ltu8` was about.
-    // * `qbert` and `qbertsqubes` need the i8088's bus unit, which is behind
-    //   payload-carrying enums the `Saveable` derive cannot take as it stands.
-    const KNOWN: &[&str] = &["foodfight", "qbert", "qbertsqubes"];
+    // `foodfight` is a 68000 board whose frame boundary lands *inside* an
+    // instruction, which the 68000 fix deliberately does not cover: it
+    // serialized the prefetch queue, not the execution pipeline. Its offsets are
+    // the 68000's `pc`, the same byte `ltu8` was about. Every other 68000 board
+    // is exact because its boundary falls between instructions, so this is the
+    // one machine that needs the pipeline itself, as the i8088 did.
+    const KNOWN: &[&str] = &["foodfight"];
 
     let mut diverged: Vec<String> = Vec::new();
     for entry in registry::all() {
@@ -294,31 +306,31 @@ fn every_machine_is_surveyed_for_restore_exactness() {
     );
 }
 
-/// What is left on the I8088 board after its queue was serialized, and what
-/// that bought.
+/// The I8088 board, which was this investigation's original subject, restores
+/// exactly.
 ///
-/// Serializing the queue, its length and `prefetch_ip` **stopped the
-/// divergence escaping into NVRAM**, which is the part that mattered. Before
-/// it, a restored Q*Bert wrote a different byte into battery-backed RAM within
-/// two frames; now the drift stays inside the two CPUs.
+/// It is kept as its own test rather than left to the registry sweep because of
+/// what it cost to get here and what it was like before. A restored Q*Bert used
+/// to write a **different byte into battery-backed RAM** within two frames: the
+/// main CPU diverged, the sound CPU followed it, and the drift escaped the CPUs
+/// into NVRAM, so a player who loaded a save and played on was writing a
+/// different high-score table than the run the save came from. That made it the
+/// worst case found, and the reason to look at the other 56 machines at all.
 ///
-/// `prefetch_ip` is why that mattered so much: it is the part's real
-/// instruction pointer, with the architectural `ip` derived from it by
-/// subtracting the queue length, so defaulting it to zero did not cost a
-/// refill, it pointed the bus unit at the bottom of the address space.
+/// Three rounds got it here, and the order is the lesson. The queue, its length
+/// and `prefetch_ip` came first and stopped the escape into NVRAM;
+/// `prefetch_ip` mattered most because it is the part's real instruction
+/// pointer, with the architectural `ip` derived from it, so defaulting it to
+/// zero pointed the bus unit at the bottom of the address space rather than
+/// merely costing a refill. The loader and the execution unit came next. The
+/// bus unit, T-state included, came last and closed it.
 ///
-/// What remains is the bus unit: `t_cycle`, `ta`, the bus-status latches,
-/// `address_latch`, `data_bus`, `bus_req` and `fetch`, several of them behind
-/// payload-carrying enums the `Saveable` derive cannot take as they stand. The
-/// sound CPU's byte is plausibly downstream of the main one rather than its
-/// own fault, since the M6502 skips only four fields and does not prefetch, but
-/// that is untested either way.
-///
-/// So this pins the improvement and the remaining gap together: it fails if
-/// NVRAM starts diverging again, and it fails if the whole thing goes exact,
-/// and both are things to come and read about.
+/// The old justification for skipping the loader is worth keeping in view,
+/// because it reads as sound and is not: a partly loaded instruction can be
+/// thrown away and refetched "with no observable difference except the cycles
+/// spent", and the cycles spent are the whole of what this file measures.
 #[test]
-fn the_i8088_divergence_no_longer_reaches_nvram() {
+fn the_i8088_board_restores_exactly() {
     let mut s = session_for("qbert");
     s.mutate().unwrap().run_frames(3).unwrap();
 
@@ -327,19 +339,9 @@ fn the_i8088_divergence_no_longer_reaches_nvram() {
     let fields = differing_fields(&mut s, &straight, &restored);
 
     assert!(
-        !fields.is_empty(),
-        "the i8088 board now restores exactly, so the bus unit must have been \
-         serialized too: delete its rows from the survey above and fold this in"
-    );
-    assert!(
-        !fields.iter().any(|f| f.contains("NVRAM")),
-        "the divergence has reached battery-backed RAM again, which is the \
-         regression this fix exists to prevent: {}",
-        fields.join(", ")
-    );
-    assert!(
-        fields.iter().all(|f| f.contains("cpu")),
-        "the divergence is supposed to stay inside the two CPUs: {}",
+        fields.is_empty(),
+        "the i8088 board diverges again. If NVRAM is in this list the escape is \
+         back and a loaded save writes a different high-score table: {}",
         fields.join(", ")
     );
 }

@@ -104,17 +104,32 @@ pub enum IndexMode {
 }
 
 /// Z80 interrupt response type, stored in ExecState::Interrupt.
+///
+/// Fieldless, so the derive encodes it as the one discriminant byte it is.
+/// `Default` is what lets `ExecState`'s derive read it back into a local before
+/// rebuilding the variant; it is never the resting value of anything.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Saveable)]
 pub(crate) enum InterruptType {
+    #[default]
     Nmi = 0,
     IrqIm01 = 1,
     IrqIm2 = 2,
 }
 
-#[derive(Clone, Debug)]
+/// Serialized because a frame boundary cuts an instruction: a load that reset
+/// this to `Fetch` restarted the instruction in progress, and the machine came
+/// back a couple of cycles off the run the save was taken from. Nine boards
+/// were affected, which `tools/script/tests/snapshot_exactness.rs` measures per
+/// machine. See `phosphor-emulator-ltu8` for the 68000 case that started this.
+///
+/// The derive tags a payload-carrying variant by its **position**, so
+/// reordering these is a save-format change and wants a `#[save_version]` bump
+/// on `Z80`. Adding one at the end is free.
+#[derive(Clone, Debug, Default, Saveable)]
 pub(crate) enum ExecState {
-    Fetch,           // M1 T1: address on bus, reset prefix state
+    #[default]
+    Fetch, // M1 T1: address on bus, reset prefix state
     FetchRead,       // M1 T2: read opcode, increment PC, refresh R
     Execute(u8, u8), // (opcode, cycle)
 
@@ -132,108 +147,6 @@ pub(crate) enum ExecState {
 
     /// Interrupt response sequence (type, cycle counter).
     Interrupt(InterruptType, u8),
-}
-
-/// Hand-written because `#[derive(Saveable)]` takes structs and *fieldless*
-/// enums only, and every variant here but two carries where the instruction
-/// has got to.
-///
-/// Serialized at all because a frame boundary cuts an instruction: a load that
-/// reset this to `Fetch` restarted the instruction in progress, and the machine
-/// came back a couple of cycles off the run the save was taken from. Nine
-/// boards were affected, which `tools/script/tests/snapshot_exactness.rs`
-/// measures per machine. See `phosphor-emulator-ltu8` for the 68000 case that
-/// started this.
-///
-/// The tag is the variant's position. Nothing reads it as a discriminant, so
-/// reordering the variants above is a save-format change: keep additions at the
-/// end and bump `#[save_version]` on `Z80`.
-impl crate::core::save_state::Saveable for ExecState {
-    fn save_state(&self, w: &mut crate::core::save_state::StateWriter) {
-        match self {
-            ExecState::Fetch => w.write_u8(0),
-            ExecState::FetchRead => w.write_u8(1),
-            ExecState::Execute(opcode, cycle) => {
-                w.write_u8(2);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::PrefixCB(cycle) => {
-                w.write_u8(3);
-                w.write_u8(*cycle);
-            }
-            ExecState::ExecuteCB(opcode, cycle) => {
-                w.write_u8(4);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::PrefixED(cycle) => {
-                w.write_u8(5);
-                w.write_u8(*cycle);
-            }
-            ExecState::ExecuteED(opcode, cycle) => {
-                w.write_u8(6);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::PrefixIndexCB_ReadOffset(cycle) => {
-                w.write_u8(7);
-                w.write_u8(*cycle);
-            }
-            ExecState::PrefixIndexCB_FetchOp(cycle) => {
-                w.write_u8(8);
-                w.write_u8(*cycle);
-            }
-            ExecState::ExecuteIndexCB(opcode, cycle) => {
-                w.write_u8(9);
-                w.write_u8(*opcode);
-                w.write_u8(*cycle);
-            }
-            ExecState::Interrupt(kind, cycle) => {
-                w.write_u8(10);
-                w.write_u8(*kind as u8);
-                w.write_u8(*cycle);
-            }
-        }
-    }
-
-    fn load_state(
-        &mut self,
-        r: &mut crate::core::save_state::StateReader,
-    ) -> Result<(), crate::core::save_state::SaveError> {
-        use crate::core::save_state::SaveError;
-        *self = match r.read_u8()? {
-            0 => ExecState::Fetch,
-            1 => ExecState::FetchRead,
-            2 => ExecState::Execute(r.read_u8()?, r.read_u8()?),
-            3 => ExecState::PrefixCB(r.read_u8()?),
-            4 => ExecState::ExecuteCB(r.read_u8()?, r.read_u8()?),
-            5 => ExecState::PrefixED(r.read_u8()?),
-            6 => ExecState::ExecuteED(r.read_u8()?, r.read_u8()?),
-            7 => ExecState::PrefixIndexCB_ReadOffset(r.read_u8()?),
-            8 => ExecState::PrefixIndexCB_FetchOp(r.read_u8()?),
-            9 => ExecState::ExecuteIndexCB(r.read_u8()?, r.read_u8()?),
-            10 => {
-                let kind = match r.read_u8()? {
-                    0 => InterruptType::Nmi,
-                    1 => InterruptType::IrqIm01,
-                    2 => InterruptType::IrqIm2,
-                    other => {
-                        return Err(SaveError::InvalidFormat(format!(
-                            "Z80 InterruptType has no variant with tag {other}"
-                        )));
-                    }
-                };
-                ExecState::Interrupt(kind, r.read_u8()?)
-            }
-            other => {
-                return Err(SaveError::InvalidFormat(format!(
-                    "Z80 ExecState has no variant with tag {other}"
-                )));
-            }
-        };
-        Ok(())
-    }
 }
 
 impl Default for Z80 {
