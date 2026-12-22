@@ -462,7 +462,13 @@ Each has its own beads child with the details.
   concept. The only machine change is the watchdog device.
 - No rewind, no snapshot ring, no save-state format change. (`.4` found
   that saves are not exact mid-instruction, which rules snapshots out as a
-  way back until the CPU cores save their in-flight state.)
+  way back until the CPU cores save their in-flight state.) Partly overtaken:
+  `snapshot`, `restore` and `diff` are on the surface now, and `restore` marks
+  the timeline unreplayable rather than pretending otherwise. The *ring* stays
+  off, and the speed-up noted above waits on two things:
+  `phosphor-emulator-ltu8` for exactness and
+  `phosphor-emulator-restore-cursor-d56m` for a replay cursor that survives a
+  restore. [`rewind.md`](rewind.md) carries the argument.
 - No arbitrary file writes from tool arguments.
 - No string command language beyond the tool schemas. Rhai stays the
   scripting surface; an `eval` tool can come later if the typed tools prove
