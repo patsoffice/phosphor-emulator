@@ -539,6 +539,13 @@ size = [384, 512]
 frame = "sha256:8cdf0620a5ed0883beea53d7ca97667e5daa4089ee0f76bba5d4784fda896021"
 
 [[frame]]
+machine = "tron"
+frames = 1800
+shows = "Attract mode: the POINT VALUES screen. Five rows, each a sprite beside its name and score in Tron's blue block font: the blue and red tank at 500, the red and white grid bug at 50, the yellow light cycle at 500, the blue MCP block with red sparks above it at 25, and the white and magenta Bit at 5000. CREDITS 0 along the bottom. The screen is static text and sprites rather than a running demo, so it pins the tile font, the sprite decode and the palette rather than where a demo happened to be."
+size = [480, 512]
+frame = "sha256:acdce2209c99330f2aa9d008d95078e53e857f938baf3a1f750d0361e5cce4db"
+
+[[frame]]
 machine = "uniwars"
 frames = 1800
 shows = "Attract mode: the alien formation assembling into a single row over the starfield, under the 1UP / TOP SCORE header."

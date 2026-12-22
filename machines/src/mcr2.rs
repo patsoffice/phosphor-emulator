@@ -69,7 +69,9 @@
 //! channels it joins follows the reference driver (see the comment on
 //! `Mcr2Board::begin_cycle_inner`).
 
+use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::{AccessKind, AddressSpace16};
+use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::core::{ClockDomainName as Clk, ClockTree, DomainId, TimingConfig};
 use phosphor_core::cpu::z80::Z80;
 use phosphor_core::device::Z80Ctc;
@@ -801,6 +803,113 @@ impl Mcr2Board {
 impl Default for Mcr2Board {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bus - MCR II main CPU memory and I/O map
+// ---------------------------------------------------------------------------
+//
+// Board-level, and shared by every game on it. Nothing here is per-game: the
+// Super Sound I/O's custom input and output hooks are what a game would
+// personalize, and neither Satan's Hollow nor Tron installs any (MAME sets them
+// per game in mcr.cpp's init functions, and those two appear in neither list).
+// A game that does need them, Discs of Tron being the near one, wants a hook
+// rather than a second copy of this map.
+
+impl Bus for Mcr2Board {
+    type Address = u16;
+    type Data = u8;
+
+    fn read(&mut self, master: BusMaster, addr: u16) -> u8 {
+        let data = match self.map.page(addr).region_id {
+            Region::ROM | Region::NVRAM | Region::SPRITE_RAM | Region::VIDEO_RAM => {
+                self.map.read_backing(addr)
+            }
+            _ => 0xFF,
+        };
+        self.map.watch_read(0, master, addr, data);
+        data
+    }
+
+    fn write(&mut self, master: BusMaster, addr: u16, data: u8) {
+        self.map.watch_write(0, master, addr, data);
+        match self.map.page(addr).region_id {
+            Region::NVRAM | Region::SPRITE_RAM => {
+                self.map.write_backing(addr, data);
+            }
+            Region::VIDEO_RAM => {
+                self.map.write_backing(addr, data);
+                let offset = (addr & 0x7FF) as usize;
+                if (offset & 0x780) == 0x780 {
+                    self.update_palette_from_vram(offset, data);
+                    self.tile_dirty.mark_all();
+                } else {
+                    self.mark_tile_dirty(offset);
+                }
+            }
+            _ => {} // ROM and unmapped: writes ignored
+        }
+    }
+
+    fn io_read(&mut self, _master: BusMaster, addr: u16) -> u8 {
+        let port = addr as u8;
+        match port {
+            // SSIO range (bits 5-7 clear): mirror(0x18) means bits 3-4 are don't-care
+            0x00..=0x1F => {
+                let base = port & 0x07;
+                match base {
+                    0x00..=0x04 => self.ssio.input_port(base as usize),
+                    0x07 => self.ssio.status_read(),
+                    _ => 0xFF,
+                }
+            }
+            0xF0..=0xF3 => self.ctc.read(port - 0xF0),
+            _ => 0xFF,
+        }
+    }
+
+    fn io_write(&mut self, master: BusMaster, addr: u16, data: u8) {
+        self.map.trace_bus_io_write(master, addr, data, None);
+        let port = addr as u8;
+        match port {
+            // SSIO output ports: no game on this board installs a custom output.
+            0x00..=0x07 => {}
+            0x1C..=0x1F => self.ssio.latch_write(port - 0x1C, data),
+            0xE0 => self.watchdog_counter = 0,
+            0xE8 => {} // nop write (MAME: map(0xe8, 0xe8).nopw())
+            0xF0..=0xF3 => self.ctc.write(port - 0xF0, data),
+            _ => {}
+        }
+    }
+
+    fn is_halted_for(&self, _master: BusMaster) -> bool {
+        false
+    }
+
+    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
+        match target {
+            BusMaster::Cpu(0) => {
+                if self.ctc.interrupt_pending() {
+                    let vector = self.ctc.interrupt_vector();
+                    self.ctc_vector_latch = vector;
+                    self.ctc_ack_needed = true;
+                    InterruptState {
+                        irq: true,
+                        irq_vector: vector,
+                        ..Default::default()
+                    }
+                } else {
+                    // Return latched vector for INTA cycle (Z80 reads irq_vector
+                    // during interrupt acknowledge regardless of irq flag)
+                    InterruptState {
+                        irq_vector: self.ctc_vector_latch,
+                        ..Default::default()
+                    }
+                }
+            }
+            _ => InterruptState::default(),
+        }
     }
 }
 

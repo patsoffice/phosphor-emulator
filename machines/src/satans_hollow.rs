@@ -1,14 +1,11 @@
-use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::machine::{
-    ActionRole, DipApplyTiming, DipChoice, DipOption, DipSwitchBank, DipSwitches, Direction,
-    InputConfigurable, InputControl, InputEvent, InputId, InputKind, MachineCore, Nvram,
-    Profilable, SaveState,
+    ActionRole, DipApplyTiming, DipChoice, DipOption, DipSwitchBank, Direction, InputControl,
+    InputEvent, InputId, InputKind,
 };
-use phosphor_core::core::{Bus, BusMaster};
-use phosphor_core::cpu::Cpu;
 use phosphor_macros::Saveable;
 
 use crate::mcr2::{self, Mcr2Board};
+use crate::mcr2_machine::{Mcr2, Mcr2Game, Mcr2Inputs};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::set_bit_active_low;
 
@@ -242,211 +239,20 @@ const SHOLLOW_CONTROLS: &[InputControl] = &[
 // SatansHollowSystem
 // ---------------------------------------------------------------------------
 
-/// Satan's Hollow (1982, Bally Midway) — MCR II platform.
+/// Satan's Hollow (1982, Bally Midway) on the MCR II platform.
 ///
-/// Thin wrapper around `Mcr2Board` providing game-specific ROM loading,
-/// input wiring, and `Bus` implementation for the main Z80's memory/IO map.
-#[derive(Saveable, phosphor_macros::BusDebug)]
-pub struct SatansHollowSystem {
-    /// The Z80 is held beside the board, which is its bus.
-    #[debug_cpu("Z80 Main")]
-    pub cpu: phosphor_core::cpu::z80::Z80,
+/// The machine itself is [`Mcr2`]; this is the game wired to it.
+pub struct SatansHollow;
 
-    #[debug_bus]
-    pub board: Mcr2Board,
-}
+/// Satan's Hollow's controls are all switches, so there is no state to keep
+/// between events: each one is written straight onto an SSIO input port.
+/// Braced rather than a unit struct because `Saveable` derives only over named
+/// fields; with none it writes nothing, which is the point.
+#[derive(Default, Saveable)]
+pub struct SatansHollowInputs {}
 
-impl SatansHollowSystem {
-    pub fn new() -> Self {
-        let mut sys = Self {
-            cpu: phosphor_core::cpu::z80::Z80::new(),
-            board: Mcr2Board::new(),
-        };
-        // Switch positions are set here, once, and not on reset: a switch
-        // keeps its position through a reset on the board, and the frontend's
-        // saved DIP settings are applied after construction.
-        //
-        // IP3 is Switch 1, the DIP at B3 (see SHOLLOW_DIP_BANKS). Every switch
-        // closed reads 0x00, which is the historical power-on value.
-        sys.board.ssio.set_input_port(3, SHOLLOW_IP3_POWER_ON);
-        // The byte the sound CPU reads at 0xF000. The manual gives only
-        // diagnostic switches for the Sound I/O board (Switch 3 at D14: sound
-        // I/O diagnostic mode, RAM/ROM test, oscillator test, filter test, all
-        // off for play), and which bits they occupy is not established, so
-        // this keeps its historical power-on value and is not exposed.
-        sys.board.ssio.set_dip_switches(0x81);
-        sys
-    }
-
-    /// One CPU cycle. Returns 1 at an instruction boundary (for the debugger,
-    /// which steps instructions rather than cycles).
-    pub fn step_cycle(&mut self) -> u32 {
-        mcr2::tick(&mut self.cpu, &mut self.board);
-        Mcr2Board::instruction_boundaries(&self.cpu)
-    }
-
-    /// Read the CPU-facing bus, side effects and all. Distinct from the
-    /// debugger's `BusDebug::peek`/`poke`, which avoid side effects.
-    pub fn bus_read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        Bus::read(&mut self.board, master, addr)
-    }
-
-    /// Write the CPU-facing bus, side effects and all. See [`Self::bus_read`].
-    pub fn bus_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        Bus::write(&mut self.board, master, addr, data);
-    }
-
-    fn overlay_stats_impl(&self) -> Option<String> {
-        let total = mcr2::TILE_ROWS * mcr2::TILE_COLS;
-        Some(format!(
-            "tile dirty: {}/{}",
-            self.board.tiles_redrawn, total
-        ))
-    }
-
-    pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
-        // Program ROM
-        let prog_data = SHOLLOW_PROGRAM_ROM.load(rom_set)?;
-        self.board.map.load_region(mcr2::Region::Rom, &prog_data);
-
-        // Sound ROM (loaded into SSIO)
-        let sound_data = SHOLLOW_SOUND_ROM.load(rom_set)?;
-        self.board.ssio.load_rom(&sound_data);
-
-        // GFX ROMs
-        let bg_data = SHOLLOW_BG_ROM.load(rom_set)?;
-        let fg_data = SHOLLOW_FG_ROM.load(rom_set)?;
-        self.board.decode_gfx(&bg_data, &fg_data);
-
-        Ok(())
-    }
-}
-
-impl Default for SatansHollowSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bus — MCR II main CPU memory and I/O map
-// ---------------------------------------------------------------------------
-
-impl Bus for Mcr2Board {
-    type Address = u16;
-    type Data = u8;
-
-    fn read(&mut self, master: BusMaster, addr: u16) -> u8 {
-        let data = match self.map.page(addr).region_id {
-            mcr2::Region::ROM
-            | mcr2::Region::NVRAM
-            | mcr2::Region::SPRITE_RAM
-            | mcr2::Region::VIDEO_RAM => self.map.read_backing(addr),
-            _ => 0xFF,
-        };
-        self.map.watch_read(0, master, addr, data);
-        data
-    }
-
-    fn write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.map.watch_write(0, master, addr, data);
-        match self.map.page(addr).region_id {
-            mcr2::Region::NVRAM | mcr2::Region::SPRITE_RAM => {
-                self.map.write_backing(addr, data);
-            }
-            mcr2::Region::VIDEO_RAM => {
-                self.map.write_backing(addr, data);
-                let offset = (addr & 0x7FF) as usize;
-                if (offset & 0x780) == 0x780 {
-                    self.update_palette_from_vram(offset, data);
-                    self.tile_dirty.mark_all();
-                } else {
-                    self.mark_tile_dirty(offset);
-                }
-            }
-            _ => {} // ROM and unmapped: writes ignored
-        }
-    }
-
-    fn io_read(&mut self, _master: BusMaster, addr: u16) -> u8 {
-        let port = addr as u8;
-        match port {
-            // SSIO range (bits 5-7 clear): mirror(0x18) means bits 3-4 are don't-care
-            0x00..=0x1F => {
-                let base = port & 0x07;
-                match base {
-                    0x00..=0x04 => self.ssio.input_port(base as usize),
-                    0x07 => self.ssio.status_read(),
-                    _ => 0xFF,
-                }
-            }
-            0xF0..=0xF3 => self.ctc.read(port - 0xF0),
-            _ => 0xFF,
-        }
-    }
-
-    fn io_write(&mut self, master: BusMaster, addr: u16, data: u8) {
-        self.map.trace_bus_io_write(master, addr, data, None);
-        let port = addr as u8;
-        match port {
-            // SSIO output ports (no custom outputs for Satan's Hollow)
-            0x00..=0x07 => {}
-            0x1C..=0x1F => self.ssio.latch_write(port - 0x1C, data),
-            0xE0 => self.watchdog_counter = 0,
-            0xE8 => {} // nop write (MAME: map(0xe8, 0xe8).nopw())
-            0xF0..=0xF3 => self.ctc.write(port - 0xF0, data),
-            _ => {}
-        }
-    }
-
-    fn is_halted_for(&self, _master: BusMaster) -> bool {
-        false
-    }
-
-    fn check_interrupts(&mut self, target: BusMaster) -> InterruptState {
-        match target {
-            BusMaster::Cpu(0) => {
-                if self.ctc.interrupt_pending() {
-                    let vector = self.ctc.interrupt_vector();
-                    self.ctc_vector_latch = vector;
-                    self.ctc_ack_needed = true;
-                    InterruptState {
-                        irq: true,
-                        irq_vector: vector,
-                        ..Default::default()
-                    }
-                } else {
-                    // Return latched vector for INTA cycle (Z80 reads irq_vector
-                    // during interrupt acknowledge regardless of irq flag)
-                    InterruptState {
-                        irq_vector: self.ctc_vector_latch,
-                        ..Default::default()
-                    }
-                }
-            }
-            _ => InterruptState::default(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Machine traits (MachineCore + capabilities)
-// ---------------------------------------------------------------------------
-
-crate::impl_board_delegation!(
-    SatansHollowSystem,
-    board,
-    mcr2::TIMING,
-    overlay_stats,
-    orientation
-);
-
-impl InputConfigurable for SatansHollowSystem {
-    fn input_controls(&self) -> &'static [InputControl] {
-        SHOLLOW_CONTROLS
-    }
-
-    fn handle_input(&mut self, event: InputEvent) {
+impl Mcr2Inputs for SatansHollowInputs {
+    fn handle_input(&mut self, board: &mut Mcr2Board, event: InputEvent) {
         let InputEvent::Button { id, pressed } = event else {
             return;
         };
@@ -465,62 +271,59 @@ impl InputConfigurable for SatansHollowSystem {
             INPUT_FIRE => (1, 3),
             _ => return,
         };
-        let mut val = self.board.ssio.input_port(port);
+        let mut val = board.ssio.input_port(port);
         set_bit_active_low(&mut val, bit, pressed);
-        self.board.ssio.set_input_port(port, val);
+        board.ssio.set_input_port(port, val);
     }
 }
 
-impl MachineCore for SatansHollowSystem {
-    crate::machine_core_metadata!("satanshollow", mcr2::TIMING, mcr2::clock_tree);
+impl Mcr2Game for SatansHollow {
+    type Inputs = SatansHollowInputs;
 
-    fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
-        use phosphor_core::core::machine::GfxSheet;
-        vec![
-            GfxSheet {
-                name: "tiles",
-                cache: &self.board.tile_cache,
-                palette: &self.board.palette_rgb,
-            },
-            GfxSheet {
-                name: "sprites",
-                cache: &self.board.sprite_cache,
-                palette: &self.board.palette_rgb,
-            },
-        ]
-    }
+    const MACHINE_ID: &'static str = "satanshollow";
+    const CONTROLS: &'static [InputControl] = SHOLLOW_CONTROLS;
+    const DIP_BANKS: &'static [DipSwitchBank] = SHOLLOW_DIP_BANKS;
+    /// IP3 is Switch 1, the DIP at B3 (see `SHOLLOW_DIP_BANKS`). Every switch
+    /// closed reads 0x00, which is the historical power-on value.
+    const IP3_POWER_ON: u8 = SHOLLOW_IP3_POWER_ON;
+    // SSIO_DIP keeps the shared 0x81 default. The manual gives only diagnostic
+    // switches for the Sound I/O board (Switch 3 at D14: sound I/O diagnostic
+    // mode, RAM/ROM test, oscillator test, filter test, all off for play), and
+    // which bits they occupy is not established, so it is not exposed.
 
-    fn run_frame(&mut self) {
-        // The board renders on the frame's last cycle inside `tick`, so the
-        // single render site is shared with the debugger's `debug_tick` path.
-        mcr2::run_frame(&mut self.cpu, &mut self.board);
-    }
+    fn load_rom_set(board: &mut Mcr2Board, rom_set: &RomSet) -> Result<(), RomLoadError> {
+        // Program ROM
+        let prog_data = SHOLLOW_PROGRAM_ROM.load(rom_set)?;
+        board.map.load_region(mcr2::Region::Rom, &prog_data);
 
-    fn reset(&mut self) {
-        self.board.reset_board();
-        self.cpu.reset(&mut self.board, BusMaster::Cpu(0));
-        // IP3 and the SSIO switch byte are switch positions and are left as
-        // they are: see `new`.
-    }
-}
+        // Sound ROM (loaded into SSIO)
+        let sound_data = SHOLLOW_SOUND_ROM.load(rom_set)?;
+        board.ssio.load_rom(&sound_data);
 
-impl SaveState for SatansHollowSystem {
-    crate::machine_save_state!();
-}
+        // GFX ROMs
+        let bg_data = SHOLLOW_BG_ROM.load(rom_set)?;
+        let fg_data = SHOLLOW_FG_ROM.load(rom_set)?;
+        board.decode_gfx(&bg_data, &fg_data);
 
-impl Nvram for SatansHollowSystem {
-    fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.map.region_data(mcr2::Region::Nvram))
-    }
-
-    fn load_nvram(&mut self, data: &[u8]) {
-        let nvram = self.board.map.region_data_mut(mcr2::Region::Nvram);
-        let len = data.len().min(nvram.len());
-        nvram[..len].copy_from_slice(&data[..len]);
+        Ok(())
     }
 }
 
-impl Profilable for SatansHollowSystem {}
+/// Satan's Hollow, as the registry and the frontend see it.
+pub type SatansHollowSystem = Mcr2<SatansHollow>;
+
+// ---------------------------------------------------------------------------
+// Machine traits (MachineCore + capabilities)
+// ---------------------------------------------------------------------------
+
+crate::impl_board_delegation!(
+    SatansHollowSystem,
+    board,
+    mcr2::TIMING,
+    overlay_stats,
+    orientation
+);
+
 /// IP3's power-on value: every switch of Switch 1 closed.
 const SHOLLOW_IP3_POWER_ON: u8 = 0x00;
 
@@ -575,24 +378,6 @@ const SHOLLOW_DIP_BANKS: &[DipSwitchBank] = &[DipSwitchBank {
     ],
 }];
 
-impl DipSwitches for SatansHollowSystem {
-    fn dip_banks(&self) -> &'static [DipSwitchBank] {
-        SHOLLOW_DIP_BANKS
-    }
-
-    fn dip_bank_value(&self, bank: usize) -> u8 {
-        match bank {
-            0 => self.board.ssio.input_port(3),
-            _ => 0,
-        }
-    }
-
-    fn set_dip_bank_value(&mut self, bank: usize, value: u8) {
-        if bank == 0 {
-            self.board.ssio.set_input_port(3, value);
-        }
-    }
-}
 crate::impl_map_debug_trace!(SatansHollowSystem, board.map);
 
 // ---------------------------------------------------------------------------
@@ -614,6 +399,8 @@ crate::register_machine!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phosphor_core::core::machine::{DipSwitches, InputConfigurable, MachineCore, SaveState};
+    use phosphor_core::core::{Bus, BusMaster};
     use phosphor_core::cpu::CpuStateTrait;
 
     #[test]
