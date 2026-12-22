@@ -1,6 +1,8 @@
 # Design: Checkpoint Rewind
 
-> **Status: proposed.** A bounded ring of `save_state()` checkpoints in the
+> **Status: done**, verified at the window on 2026-12-22. `Shift+F4` rewinds a
+> checkpoint at a time; held, it scrubs. A bounded ring of `save_state()`
+> checkpoints in the
 > frontend, so a player can undo a recent mistake. Granularity is the checkpoint
 > interval, **not** one frame.
 >
