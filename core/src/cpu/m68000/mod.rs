@@ -248,9 +248,14 @@ pub(crate) enum ExecState {
     Halted,
 }
 
-/// Fields are ordered to match the save-state serialization layout (version 1).
+/// Fields are ordered to match the save-state serialization layout (version 2).
 #[derive(Saveable)]
-#[save_version(1)]
+/// 2 added the prefetch queue and its length, without which a restore resumed
+/// a few clocks off the run it was taken from. A version 1 save has no queue in
+/// it, and loading one would leave the queue empty beside a `pc` that assumes
+/// it is full, so the version is compared for equality and an older save is
+/// refused rather than read.
+#[save_version(2)]
 pub struct M68000 {
     /// Data registers D0-D7.
     pub d: [u32; 8],
@@ -297,20 +302,28 @@ pub struct M68000 {
     pub(crate) instr_pc: u32,
     /// The instruction prefetch queue: the word at `pc` and the word after it.
     ///
-    /// Not serialized, and it does not need to be, for the reason the i8088's
-    /// queue is not: a save state is taken at an instruction boundary, and a
-    /// queue that comes back empty is refilled from `pc` before the next word
-    /// is consumed. The words are the same words; the only difference is that
-    /// their fetches happen after the load rather than before the save, which
-    /// is the same thing a flush does. See [`prefetch`].
-    #[save_skip(default)]
+    /// **Serialized**, and the comment that used to sit here explaining why it
+    /// need not be was wrong. It argued that a save is taken at an instruction
+    /// boundary and a queue coming back empty is refilled from `pc` before the
+    /// next word is consumed, so the words are the same words and only the
+    /// timing of their fetches differs. The words are indeed the same; the
+    /// timing is the problem. This part prefetches the next words *during* the
+    /// current instruction, so at an instruction boundary the queue is full,
+    /// not empty, and a refill after the load spends bus cycles the run before
+    /// the save had already spent. Four clocks on Skyhook, measured
+    /// (`phosphor-emulator-ltu8`), and from there the two machines diverge.
+    ///
+    /// `tools/script/tests/snapshot_exactness.rs` is the test that found it and
+    /// the test that holds it.
     pub(crate) prefetch: [u16; 2],
     /// How many of the two queue slots hold a fetched word.
     ///
     /// A hole only ever forms at the top, so this is a length rather than a
     /// pair of validity bits: slot 0 is the word at `pc` and slot 1 the word at
     /// `pc + 2`, and consuming shifts down.
-    #[save_skip(default)]
+    ///
+    /// Serialized with the queue it measures: a restored queue with a defaulted
+    /// length describes a machine that never existed.
     pub(crate) prefetch_len: u8,
     /// Bus transfers the instruction now executing has performed.
     ///

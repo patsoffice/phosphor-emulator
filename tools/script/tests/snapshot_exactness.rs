@@ -7,17 +7,20 @@
 //! boundaries, and a frame boundary almost always cuts an instruction, so a
 //! load restarts that instruction and every later cycle shifts.
 //!
-//! That leaves two ways to make a snapshot exact, at very different prices:
-//! serialize the in-flight state, which is a large core change needing the CPU
-//! validation and cross-validation runs behind it, or take saves only where
-//! every CPU is already on an instruction boundary, which costs nothing in the
-//! cores and only constrains *when* a caller may snapshot.
+//! Measuring that turned out to answer it. The queue is **not** empty at an
+//! instruction boundary, because the part prefetches the next words during the
+//! current instruction, so "take saves only at a boundary" could never have
+//! worked. What did work was serializing the queue and its length: two fields,
+//! no change to the execution pipeline, and the whole divergence went away.
+//! The 68000 is exact on a frame boundary now, which is where saves are
+//! actually taken.
 //!
-//! This file measures which of those is needed, because the comment above is a
-//! claim nobody had tested. It compares a restore against a machine that ran
-//! straight through, which `machines/tests/save_state_tests.rs` deliberately
-//! does not: that file compares restores against each other, so a deliberate
-//! omission cancels out. Here the omission is the subject.
+//! These tests compare a restore against a machine that ran straight through,
+//! which `machines/tests/save_state_tests.rs` deliberately does not: that file
+//! compares restores against each other, so an omission the save format makes
+//! cancels out on both sides. Here the omission is the subject, which is why
+//! this file found a gap that one could not and why the i8088 case below went
+//! unnoticed for as long as it did.
 
 use phosphor_machines::registry;
 use phosphor_script::{DebugSession, Snapshot};
@@ -28,7 +31,11 @@ const MACHINE: &str = "skyhook";
 const REPLAY: u64 = 2;
 
 fn bare_session() -> DebugSession {
-    let entry = registry::find(MACHINE).expect("skyhook is registered");
+    session_for(MACHINE)
+}
+
+fn session_for(machine: &str) -> DebugSession {
+    let entry = registry::find(machine).unwrap_or_else(|| panic!("{machine} is registered"));
     DebugSession::from_machine((entry.create_bare)())
 }
 
@@ -79,6 +86,23 @@ fn step_to_instruction_boundary(s: &mut DebugSession) -> u64 {
     panic!("CPU 0 reached no instruction boundary in 4096 cycles");
 }
 
+/// Step to a boundary and then one cycle past it, so the part is demonstrably
+/// *inside* an instruction rather than between two.
+///
+/// A frame boundary lands wherever it lands, so a test that only snapshots
+/// there cannot tell "mid-instruction saves are exact" from "that save
+/// happened to fall on a boundary". This one leaves no doubt.
+fn step_into_an_instruction(s: &mut DebugSession) {
+    step_to_instruction_boundary(s);
+    let mask = s.mutate().expect("unlocked").step().expect("a cycle");
+    assert_eq!(
+        mask & 1,
+        0,
+        "the cycle after a boundary ended another instruction, so this is still \
+         a boundary and the test would prove nothing"
+    );
+}
+
 /// Take a snapshot, then compare a restore of it against the machine that ran
 /// straight on from the same point. Returns the two states.
 fn restore_against_straight_run(s: &mut DebugSession, snapshot: &Snapshot) -> (Snapshot, Snapshot) {
@@ -91,27 +115,39 @@ fn restore_against_straight_run(s: &mut DebugSession, snapshot: &Snapshot) -> (S
     (straight, restored)
 }
 
-/// The bug as reported: a snapshot taken at a frame boundary does **not**
-/// restore onto the cycle it came from.
+/// A snapshot taken where a save is actually taken, at a frame boundary,
+/// restores onto the cycle it came from.
 ///
-/// Pinned as a failing property rather than left as prose, so that whoever
-/// serializes the in-flight state has a test that turns green, and so that
-/// nobody re-derives "snapshots are exact" from the fact that
-/// `save_state_tests.rs` passes.
+/// This is the property `phosphor-emulator-ltu8` existed for. It failed until
+/// the 68000 serialized its prefetch queue.
+///
+/// Swept over several frame counts rather than taken at one. A frame boundary
+/// falls wherever the cycle count puts it, so whether the part is between two
+/// instructions there depends on the instruction stream; one sample that came
+/// back exact could be one boundary that happened to align. If some frames are
+/// exact and others are not, this fails and names them, which is the finding
+/// rather than a flake.
 #[test]
-fn a_frame_boundary_snapshot_does_not_resume_on_its_own_cycle() {
-    let mut s = bare_session();
-    s.mutate().unwrap().run_frames(3).unwrap();
+fn a_frame_boundary_snapshot_resumes_on_its_own_cycle() {
+    let mut diverged = Vec::new();
+    for frames in [3u64, 4, 5, 7, 11, 17] {
+        let mut s = bare_session();
+        s.mutate().unwrap().run_frames(frames).unwrap();
 
-    let snapshot = s.snapshot().expect("snapshot");
-    let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
+        let snapshot = s.snapshot().expect("snapshot");
+        let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
 
-    let fields = differing_fields(&mut s, &straight, &restored);
+        let fields = differing_fields(&mut s, &straight, &restored);
+        if !fields.is_empty() {
+            diverged.push(format!("frame {frames}: {}", fields.join(", ")));
+        }
+    }
     assert!(
-        !fields.is_empty(),
-        "a frame-boundary snapshot restored exactly, which would mean ltu8 is \
-         fixed: if the cores now serialize their in-flight state, delete this \
-         test and keep the boundary one below"
+        diverged.is_empty(),
+        "a frame-boundary snapshot has to restore exactly at every frame, not \
+         only where the boundary happens to fall between instructions. \
+         Diverged at {}",
+        diverged.join("; ")
     );
 }
 
@@ -145,7 +181,7 @@ fn a_frame_boundary_snapshot_does_not_resume_on_its_own_cycle() {
 /// beyond `pc` it goes red saying the damage has widened, which is a different
 /// and worse bug.
 #[test]
-fn a_boundary_snapshot_diverges_only_in_the_cpu_program_counter() {
+fn a_snapshot_on_an_instruction_boundary_restores_exactly() {
     let mut s = bare_session();
     s.mutate().unwrap().run_frames(3).unwrap();
     let cycles = step_to_instruction_boundary(&mut s);
@@ -154,11 +190,84 @@ fn a_boundary_snapshot_diverges_only_in_the_cpu_program_counter() {
     let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
 
     let fields = differing_fields(&mut s, &straight, &restored);
-    assert_eq!(
-        fields,
-        vec!["System1.cpu (1 byte(s) at +0x49..1 byte(s))".to_string()],
+    assert!(
+        fields.is_empty(),
         "a snapshot taken {cycles} cycle(s) into the frame, with CPU 0 on an \
-         instruction boundary. Expected the known one-byte PC divergence; see \
-         this test's doc comment for what each direction of failure means"
+         instruction boundary, diverged in: {}",
+        fields.join(", ")
+    );
+}
+
+/// And the one the fix does **not** claim: a snapshot taken part way through an
+/// instruction.
+///
+/// The queue is serialized now; the rest of the part's in-flight state is not,
+/// and a load still restarts the instruction in progress. `state`, `opcode`,
+/// the pending bus-cycle list, the replay log and the per-instruction counters
+/// are all still `#[save_skip]`, and serializing them would freeze the
+/// execution pipeline's internal representation into the save format.
+///
+/// So this test records where the remaining gap is rather than asserting it
+/// away. If it starts passing, the pipeline became insensitive to that state
+/// or somebody serialized it; either way come and read this comment, because
+/// the sibling tests above would then be the only ones carrying the property
+/// and this one should be inverted or deleted.
+#[test]
+fn a_mid_instruction_snapshot_still_restarts_the_instruction() {
+    let mut s = bare_session();
+    s.mutate().unwrap().run_frames(3).unwrap();
+    step_into_an_instruction(&mut s);
+
+    let snapshot = s.snapshot().expect("snapshot");
+    let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
+
+    let fields = differing_fields(&mut s, &straight, &restored);
+    assert!(
+        !fields.is_empty(),
+        "a mid-instruction snapshot restored exactly, which the fix does not \
+         claim: read this test's doc comment before taking it as a win"
+    );
+}
+
+/// The same question on the one shipped I8088 board, because the comment this
+/// fix corrected cited that core's queue as its precedent. It has the same
+/// gap, and a worse one.
+///
+/// Q*Bert's i8088 skips `queue`, `queue_len` and `prefetch_ip`, and that last
+/// one is the part's real instruction pointer: the architectural `ip` is
+/// derived from it by subtracting the queue length, so defaulting it to zero
+/// does not merely cost a refill. It also skips the bus T-state (`t_cycle`,
+/// `ta`), so the subset that would fix it is not obvious the way the 68000's
+/// was.
+///
+/// **The divergence escapes the CPU**, which the 68000's never did: it reaches
+/// the sound CPU and then NVRAM, so a restored Q*Bert writes different bytes
+/// into battery-backed RAM within two frames. Nothing had noticed because
+/// `save_state_tests.rs` compares restores against each other, and they agree
+/// on being wrong together.
+///
+/// Left asserting the gap rather than fixed here, with its own issue, because
+/// guessing at a sufficient subset for a second core, mid-conversion to
+/// per-cycle, does not belong in the change that fixed the first.
+#[test]
+fn the_i8088_board_diverges_and_the_divergence_reaches_nvram() {
+    let mut s = session_for("qbert");
+    s.mutate().unwrap().run_frames(3).unwrap();
+
+    let snapshot = s.snapshot().expect("snapshot");
+    let (straight, restored) = restore_against_straight_run(&mut s, &snapshot);
+    let fields = differing_fields(&mut s, &straight, &restored);
+
+    assert!(
+        !fields.is_empty(),
+        "the i8088 board now restores exactly, so its queue must have been \
+         serialized too: fold this into the tests above and delete it"
+    );
+    assert!(
+        fields.iter().any(|f| f.contains("NVRAM")),
+        "the divergence used to reach NVRAM, which is what made this worse than \
+         the 68000's. If it no longer does, something improved and this test \
+         should say what: {}",
+        fields.join(", ")
     );
 }
