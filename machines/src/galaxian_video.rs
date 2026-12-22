@@ -26,7 +26,7 @@
 //! precomputed star RNG table, and a native-orientation scanline framebuffer.
 //! Video RAM (tile codes) and object RAM (column scroll/color, sprites, and
 //! bullets) live in the owning board's address space and are passed in by
-//! reference at render time, mirroring how [`crate::namco_pac`] keeps VRAM in
+//! reference at render time, mirroring how [`crate::namco::pac_board`] keeps VRAM in
 //! the board and the GFX caches on the side.
 //!
 //! Geometry and constants follow MAME's `galaxian` driver. The display is a

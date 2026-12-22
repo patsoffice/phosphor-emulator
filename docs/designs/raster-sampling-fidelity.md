@@ -1474,6 +1474,6 @@ distinction.
 * Scanline helpers: `core/src/gfx/tilemap.rs:55,107,162,216`,
   `core/src/gfx/sprite.rs:20,108`; see
   [`graphics-consolidation.md`](graphics-consolidation.md).
-* Frame-boundary hook precedent: `machines/src/galaga.rs:814`
+* Frame-boundary hook precedent: `machines/src/namco/galaga.rs:814`
   (`tick_frame_boundary`), commit `e9380a3`.
 * Gate: `harness/tests/golden_frame_test.rs`, `harness/tests/golden/frames.toml`.

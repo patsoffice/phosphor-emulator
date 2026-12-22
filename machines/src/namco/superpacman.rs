@@ -62,7 +62,7 @@ use phosphor_core::gfx::decode::{GfxCache, GfxLayout, decode_gfx};
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::namco_wsg_output::{BoardParams, WsgOutputStage};
+use crate::namco::wsg_output::{BoardParams, WsgOutputStage};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::scanline::ScanlineDriven;
 
@@ -336,7 +336,7 @@ impl SuperPacVideo {
         let tile_row = row / 8;
         let line = row % 8;
         for col in 0..NATIVE_WIDTH / 8 {
-            let offset = crate::namco_video::namco_tilemap_offset(col as i32, tile_row as i32);
+            let offset = crate::namco::video::namco_tilemap_offset(col as i32, tile_row as i32);
             let code = videoram[offset] as usize;
             let attr = videoram[offset + 0x400];
             let color = (attr & 0x3F) as usize;
@@ -1661,7 +1661,7 @@ impl Default for SuperPacSystem {
 crate::impl_board_delegation!(SuperPacSystem, board, TIMING, orientation);
 
 impl MachineCore for SuperPacSystem {
-    crate::machine_core_metadata!("superpacman", TIMING, crate::superpacman::clock_tree);
+    crate::machine_core_metadata!("superpacman", TIMING, crate::namco::superpacman::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -2014,7 +2014,7 @@ mod tests {
         v.load_proms(&p);
 
         let mut vram = vec![0u8; 0x800];
-        let off = crate::namco_video::namco_tilemap_offset(2, 0);
+        let off = crate::namco::video::namco_tilemap_offset(2, 0);
         vram[off + 0x400] = tile_attr;
         let mut work = vec![0u8; 0x1800];
         for s in 0..64 {

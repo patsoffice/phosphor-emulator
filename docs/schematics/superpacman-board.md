@@ -7,9 +7,9 @@ M051-00316-F009, sheet 9-5, dated 12/7/82, J. Szerszen); video board is
 A084-91435-D316 (schematic M051-00316-C007, sheet 9-3). Page numbers below are the
 PDF's, counted from 0.
 
-Implemented in `machines/src/superpacman.rs`, with the 15XX in
+Implemented in `machines/src/namco/superpacman.rs`, with the 15XX in
 `core/src/device/namco_15xx.rs`, the 56XX in `core/src/device/namco56.rs`, and the
-sound output stage as `BoardParams::SUPERPAC` in `machines/src/namco_wsg_output.rs`.
+sound output stage as `BoardParams::SUPERPAC` in `machines/src/namco/wsg_output.rs`.
 Tracked as phosphor-emulator-fygh. Section 11 says what the code does with each
 finding.
 

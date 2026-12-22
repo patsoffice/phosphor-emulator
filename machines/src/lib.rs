@@ -793,13 +793,12 @@ pub mod burgertime;
 pub mod congo_bongo;
 pub mod congo_sound;
 pub mod crystalcastles;
-pub mod digdug;
-pub mod digdug2;
+
 pub mod docastle;
 
 pub mod foodfight;
 pub mod frogger;
-pub mod galaga;
+
 pub mod galaxian;
 pub mod galaxian_video;
 pub mod gottlieb;
@@ -821,13 +820,7 @@ pub mod mcr;
 pub mod missile_command;
 pub mod mooncresta;
 pub mod mrdo;
-pub mod mspacman;
-pub mod namco_galaga;
-pub mod namco_mappy;
-pub mod namco_pac;
-pub mod namco_video;
-pub mod namco_wsg_output;
-pub mod pacman;
+pub mod namco;
 pub mod pisces;
 
 pub mod quantum;
@@ -839,7 +832,7 @@ pub mod sega_zaxxon;
 pub mod skyhook;
 pub mod spaceduel;
 pub mod starwars;
-pub mod superpacman;
+
 pub mod tempest;
 pub mod timepilot;
 pub mod timepilot_sound;
@@ -848,7 +841,6 @@ pub mod tkg04;
 pub mod toobin;
 pub mod williams;
 
-pub mod xevious;
 pub mod zaxxon;
 pub mod zaxxon_sound;
 
@@ -858,7 +850,6 @@ pub use atari_dvg::AtariDvgBoard;
 pub use atari_system1::AtariSystem1Board;
 pub use burgertime::BurgertimeSystem;
 pub use crystalcastles::CrystalCastlesSystem;
-pub use digdug::DigDugSystem;
 pub use foodfight::FoodFightSystem;
 pub use galaxian::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
@@ -869,8 +860,10 @@ pub use marblemadness::MarbleSystem;
 pub use mario_bros::MarioBrosSystem;
 pub use mcr::satans_hollow::SatansHollowSystem;
 pub use missile_command::MissileCommandSystem;
-pub use mspacman::MsPacmanSystem;
-pub use pacman::PacmanSystem;
+pub use namco::digdug::DigDugSystem;
+pub use namco::mspacman::MsPacmanSystem;
+pub use namco::pacman::PacmanSystem;
+pub use namco::xevious::XeviousSystem;
 pub use quantum::QuantumSystem;
 pub use roadrunner::RoadRunnerSystem;
 pub use simple_system::{
@@ -884,7 +877,6 @@ pub use tkg04::donkey_kong_jr::DkongJrSystem;
 pub use williams::joust::JoustSystem;
 pub use williams::robotron::RobotronSystem;
 pub use williams::sinistar::SinistarSystem;
-pub use xevious::XeviousSystem;
 
 /// Shared DIP-table validator for machine tests.
 ///

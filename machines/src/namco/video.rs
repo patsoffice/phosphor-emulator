@@ -1,8 +1,8 @@
 //! Shared Namco video helpers.
 //!
 //! Small pieces of video addressing/geometry common to the Namco board families
-//! (the Pac-Man board in [`crate::namco_pac`] and the Galaga board in
-//! [`crate::namco_galaga`], the latter shared by Galaga/Dig Dug/Xevious). Kept
+//! (the Pac-Man board in [`crate::namco::pac_board`] and the Galaga board in
+//! [`crate::namco::galaga_board`], the latter shared by Galaga/Dig Dug/Xevious). Kept
 //! here so the identical logic lives in exactly one place.
 
 /// Map a tile position in the visible 36×28 grid to its byte offset in the

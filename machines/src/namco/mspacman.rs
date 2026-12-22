@@ -5,7 +5,7 @@ use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::z80::Z80;
 use phosphor_macros::{BusDebug, Saveable};
 
-use crate::namco_pac::{self, NamcoPacBoard, NamcoPacBus};
+use crate::namco::pac_board::{self as board, NamcoPacBoard, NamcoPacBus};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -158,10 +158,10 @@ impl MsPacmanSystem {
         self.board.load_gfx_rom(&gfx_data);
 
         // Color and sound PROMs are identical to Pac-Man
-        let color_data = crate::pacman::PACMAN_COLOR_PROMS.load(rom_set)?;
+        let color_data = crate::namco::pacman::PACMAN_COLOR_PROMS.load(rom_set)?;
         self.board.load_color_proms(&color_data);
 
-        let sound_data = crate::pacman::PACMAN_SOUND_PROM.load(rom_set)?;
+        let sound_data = crate::namco::pacman::PACMAN_SOUND_PROM.load(rom_set)?;
         self.board.load_sound_prom(&sound_data);
 
         Ok(())
@@ -304,7 +304,7 @@ impl MsPacmanSystem {
     /// single-step, which counts instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (cpu, mut bus) = self.split();
-        namco_pac::tick(cpu, &mut bus);
+        board::tick(cpu, &mut bus);
         u32::from(self.cpu.at_instruction_boundary())
     }
 }
@@ -425,10 +425,10 @@ impl Default for MsPacmanSystem {
 // Trait implementations
 // ---------------------------------------------------------------------------
 
-crate::impl_board_delegation!(MsPacmanSystem, board, namco_pac::TIMING, orientation);
+crate::impl_board_delegation!(MsPacmanSystem, board, board::TIMING, orientation);
 
 impl MachineCore for MsPacmanSystem {
-    crate::machine_core_metadata!("mspacman", namco_pac::TIMING, namco_pac::clock_tree);
+    crate::machine_core_metadata!("mspacman", board::TIMING, board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -448,7 +448,7 @@ impl MachineCore for MsPacmanSystem {
 
     fn run_frame(&mut self) {
         let (cpu, mut bus) = self.split();
-        namco_pac::run_frame(cpu, &mut bus);
+        board::run_frame(cpu, &mut bus);
     }
 
     fn reset(&mut self) {
@@ -466,7 +466,7 @@ impl SaveState for MsPacmanSystem {
 impl phosphor_core::core::machine::Nvram for MsPacmanSystem {}
 impl phosphor_core::core::machine::InputConfigurable for MsPacmanSystem {
     fn input_controls(&self) -> &'static [phosphor_core::core::machine::InputControl] {
-        namco_pac::NAMCO_PAC_CONTROLS
+        board::NAMCO_PAC_CONTROLS
     }
 
     fn handle_input(&mut self, event: phosphor_core::core::machine::InputEvent) {
@@ -487,7 +487,7 @@ crate::register_machine!(
     MsPacmanSystem,
     "mspacman",
     &["mspacman"],
-    namco_pac::NAMCO_PAC_CONTROLS
+    board::NAMCO_PAC_CONTROLS
 );
 
 // ---------------------------------------------------------------------------
@@ -520,7 +520,7 @@ fn bitswap_data(val: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namco_pac::Region;
+    use crate::namco::pac_board::Region;
     use phosphor_core::cpu::CpuStateTrait;
 
     #[test]

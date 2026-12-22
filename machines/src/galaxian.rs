@@ -21,7 +21,7 @@
 //! and the [`GalaxianSound`] discrete sound board, with a 74LS259-style
 //! addressable latch for IRQ-enable, starfield-enable, and cocktail flip.
 //!
-//! Modeled on [`crate::namco_pac::NamcoPacBoard`]: the board owns the CPU,
+//! Modeled on [`crate::namco::pac_board::NamcoPacBoard`]: the board owns the CPU,
 //! address space, video engine, and sound device and exposes inherent
 //! `tick`/`render_frame`/`fill_audio`/bus-dispatch helpers. A game wrapper
 //! (added separately) implements [`Bus`] and the frontend capability traits on

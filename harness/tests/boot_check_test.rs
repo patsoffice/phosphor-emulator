@@ -300,7 +300,7 @@ fn xevious_releases_its_sub_cpus_after_the_50xx_handshake() {
         return;
     };
 
-    let mut sys = phosphor_machines::xevious::XeviousSystem::new();
+    let mut sys = phosphor_machines::namco::xevious::XeviousSystem::new();
     sys.load_rom_set(&rom_set).expect("xevious ROM load");
     use phosphor_core::core::machine::MachineCore;
     sys.reset();

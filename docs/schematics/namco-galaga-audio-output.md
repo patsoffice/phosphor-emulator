@@ -2,7 +2,7 @@
 
 What the Galaga-family board does between the WSG's digital output and the
 cabinet. Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the
-project-wide audit. The model is `machines/src/namco_galaga.rs`, whose
+project-wide audit. The model is `machines/src/namco/galaga_board.rs`, whose
 `fill_audio` forwards `NamcoWsg` and stops.
 
 The headline: **the WSG's output stage is the same circuit Pac-Man has**, down to
@@ -351,7 +351,7 @@ comfortable had it been wrong.
   unknown is therefore not a scale factor at all, because the duties sum to one;
   what the multiplex actually changes is that the node mixes by charge balance
   rather than by summing three independent dividers. Modeled in
-  `machines/src/namco_wsg_output.rs`; see `SLOT_DUTY`.
+  `machines/src/namco/wsg_output.rs`; see `SLOT_DUTY`.
 
   **Still not established:** which voice gets the six. The PROM gives the multiset
   and the slot order, but mapping a slot to voice 0, 1 or 2 needs the register-RAM

@@ -18,8 +18,8 @@
 use std::path::Path;
 
 use phosphor_core::core::machine::MachineCore;
+use phosphor_machines::namco::xevious::XeviousSystem;
 use phosphor_machines::rom_loader::RomSet;
-use phosphor_machines::xevious::XeviousSystem;
 
 fn main() {
     let dir = std::env::args()

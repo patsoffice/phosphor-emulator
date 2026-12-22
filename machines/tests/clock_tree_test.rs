@@ -338,7 +338,7 @@ fn the_migrated_dividers_kept_their_ratios() {
         // Namco 51xx at half the CPU clock, was ClockDivider::new(1, 2)
         (
             "namco_galaga",
-            phosphor_machines::namco_galaga::clock_tree(),
+            phosphor_machines::namco::galaga_board::clock_tree(),
             Clk::Mcu,
             (1, 2),
         ),

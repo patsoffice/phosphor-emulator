@@ -40,7 +40,7 @@ use phosphor_core::core::{Bus, BusMaster, ClockDomainName as Clk, ClockTree, Dom
 use phosphor_core::cpu::z80::Z80;
 use phosphor_core::device::namco_wsg::NamcoWsg;
 
-use crate::namco_wsg_output::{BoardParams, WsgOutputStage};
+use crate::namco::wsg_output::{BoardParams, WsgOutputStage};
 use crate::scanline::ScanlineDriven;
 use phosphor_core::device::namco06::Namco06;
 use phosphor_core::device::namco50::Namco50;
@@ -58,7 +58,7 @@ use phosphor_macros::{MemoryRegion, Saveable};
 /// Regions the board itself declares: the three program ROMs, one per CPU.
 ///
 /// Each game wrapper declares its own RAM windows on the same map with ids
-/// from 4 up, naming them for the debugger (see e.g. [`crate::galaga::Region`]).
+/// from 4 up, naming them for the debugger (see e.g. [`crate::namco::galaga::Region`]).
 /// Region id 0 is reserved by the core for "unmapped", so ids start at 1.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, MemoryRegion)]
@@ -1467,7 +1467,7 @@ impl NamcoGalagaBoard {
 
     /// Drain the board's output stage, which is what the WSG's voices reach the
     /// cabinet through: the switched-resistor multiply, the volume-dependent
-    /// divider and the volume-dependent low-pass. See [`crate::namco_wsg_output`].
+    /// divider and the volume-dependent low-pass. See [`crate::namco::wsg_output`].
     ///
     /// Still absent: every board here leaves the PCB differentially, Dig Dug and
     /// Xevious as op-amp pairs and Galaga as a bridge amplifier, and this is
@@ -1597,7 +1597,7 @@ mod tests {
         use super::*;
         // The write-annotation table is per-game (address decode differs);
         // exercise the board through Galaga's.
-        use crate::galaga::write_annotation;
+        use crate::namco::galaga::write_annotation;
 
         #[test]
         fn tracing_disabled_records_nothing() {

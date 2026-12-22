@@ -110,7 +110,7 @@ is two tiers of test:
 
 **namco_galaga.** The main and sub Z80s see only a vblank IRQ. The *sound* Z80
 takes an NMI at scanlines 64 and 192 (`galaga.cpp:786-799`, mirrored at
-`machines/src/namco_galaga.rs:684`), two beam-locked intra-frame timestamps,
+`machines/src/namco/galaga_board.rs:684`), two beam-locked intra-frame timestamps,
 128 lines apart.
 
 Those are usable, because all three Z80s share one memory map. MAME defines a
@@ -183,6 +183,6 @@ and nothing else.
   `namco/galaga.cpp` `:786-799`; `gottlieb/gottlieb.cpp` `gottlieb_base_map`;
   `universal/mrdo.cpp` `main_map`
 - Ours: `machines/src/atari_system1.rs:683` (`timer_irq_at_scanline`),
-  `machines/src/namco_galaga.rs:684`, `machines/src/mcr/mcr2.rs:380`
+  `machines/src/namco/galaga_board.rs:684`, `machines/src/mcr/mcr2.rs:380`
 - [`raster-sampling-fidelity.md`](raster-sampling-fidelity.md) W3, for the board
   list and the latch-versus-live question this feeds

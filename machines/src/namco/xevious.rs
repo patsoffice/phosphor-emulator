@@ -9,7 +9,7 @@
 //! Sheet 5A carries the WSG's DAC and sheet 5B the audio amplifier; both are
 //! transcribed in
 //! [`docs/schematics/namco-galaga-audio-output.md`](../../docs/schematics/namco-galaga-audio-output.md)
-//! and modeled in [`crate::namco_wsg_output`]. **Prefer SP-230 to the smaller
+//! and modeled in [`crate::namco::wsg_output`]. **Prefer SP-230 to the smaller
 //! 12-page Xevious package in circulation**, whose title blocks number the same
 //! two drawings 5B and 6A and on which R57's value does not resolve.
 //!
@@ -33,7 +33,7 @@
 //! firmware on 06XX chip-select 3, whose three four-bit ports drive binary
 //! weighted ladders into three band-passes and on to the same summing amplifier
 //! the WSG reaches. The MCU is [`phosphor_core::device::namco54::Namco54Lle`]
-//! and the analog side is [`crate::namco_wsg_output`]; the network is
+//! and the analog side is [`crate::namco::wsg_output`]; the network is
 //! transcribed in
 //! [`docs/schematics/namco-54xx-explosion.md`](../../docs/schematics/namco-54xx-explosion.md).
 //!
@@ -59,8 +59,10 @@ use phosphor_core::gfx::decode::{GfxLayout, decode_gfx};
 use phosphor_macros::{MemoryRegion, Saveable};
 
 use crate::gfx_registry::GfxRegion;
-use crate::namco_galaga::{self, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame};
-use crate::namco_wsg_output::BoardParams;
+use crate::namco::galaga_board::{
+    self as board, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame,
+};
+use crate::namco::wsg_output::BoardParams;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -401,7 +403,7 @@ inventory::submit! {
 /// Xevious's RAM windows, declared on the shared board's address map.
 ///
 /// Ids start at 4: 0 is the core's unmapped sentinel and 1-3 are the board's
-/// per-CPU ROMs ([`namco_galaga::Region`]). The names given here are what the
+/// per-CPU ROMs ([`board::Region`]). The names given here are what the
 /// debugger shows against every write and watchpoint hit in these windows.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, MemoryRegion)]
@@ -575,7 +577,7 @@ impl XeviousSystem {
         // 54XX explosion-sound MCU firmware, the same image Galaga ships and
         // the same network behind it. Optional: without the ROM the chip is
         // absent rather than silent.
-        if let Ok(rom_54xx) = crate::galaga::NAMCO_54XX_ROM.load(rom_set) {
+        if let Ok(rom_54xx) = crate::namco::galaga::NAMCO_54XX_ROM.load(rom_set) {
             self.board.load_54xx_rom(&rom_54xx);
         }
 
@@ -1208,14 +1210,14 @@ impl Bus for XeviousBus<'_> {
 
 impl Renderable for XeviousSystem {
     fn display_size(&self) -> (u32, u32) {
-        // Native (unrotated) landscape framebuffer. `namco_galaga::TIMING` reports
+        // Native (unrotated) landscape framebuffer. `board::TIMING` reports
         // the pre-swapped portrait size (224×288); Xevious declares ROT90 and lets
         // the frontend rotate centrally, so it reports the native landscape size.
         (288, 224)
     }
 
     fn display_aspect(&self) -> Option<(u32, u32)> {
-        namco_galaga::TIMING.display_aspect()
+        board::TIMING.display_aspect()
     }
 
     fn render_frame(&self, buffer: &mut [u8]) {
@@ -1385,7 +1387,7 @@ impl MachineDebug for XeviousSystem {
     }
 
     fn cycles_per_frame(&self) -> u64 {
-        namco_galaga::TIMING.cycles_per_frame()
+        board::TIMING.cycles_per_frame()
     }
 
     fn debug_tick(&mut self) -> u32 {
@@ -1395,7 +1397,7 @@ impl MachineDebug for XeviousSystem {
 }
 
 impl MachineCore for XeviousSystem {
-    crate::machine_core_metadata!("xevious", namco_galaga::TIMING, namco_galaga::clock_tree);
+    crate::machine_core_metadata!("xevious", board::TIMING, board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -1462,16 +1464,16 @@ impl phosphor_core::core::machine::Nvram for XeviousSystem {}
 /// per player. Unlike Galaga's single fire button, Xevious has an air-to-air
 /// zapper (button 1, via the 51XX) and an air-to-ground blaster/bomb (button 2,
 /// wired to the DSWB port).
-const XEVIOUS_CONTROLS: [InputControl; namco_galaga::NAMCO_GALAGA_CONTROLS.len() + 2] = {
-    let base = namco_galaga::NAMCO_GALAGA_CONTROLS;
-    let mut out = [base[0]; namco_galaga::NAMCO_GALAGA_CONTROLS.len() + 2];
+const XEVIOUS_CONTROLS: [InputControl; board::NAMCO_GALAGA_CONTROLS.len() + 2] = {
+    let base = board::NAMCO_GALAGA_CONTROLS;
+    let mut out = [base[0]; board::NAMCO_GALAGA_CONTROLS.len() + 2];
     let mut i = 0;
     while i < base.len() {
         out[i] = base[i];
         i += 1;
     }
     out[base.len()] = InputControl {
-        id: InputId(namco_galaga::INPUT_P1_BUTTON2 as u16),
+        id: InputId(board::INPUT_P1_BUTTON2 as u16),
         stable_name: "p1_bomb",
         label: "P1 Bomb",
         kind: InputKind::Action(ActionRole::Secondary),
@@ -1479,7 +1481,7 @@ const XEVIOUS_CONTROLS: [InputControl; namco_galaga::NAMCO_GALAGA_CONTROLS.len()
         default_bindings: &[],
     };
     out[base.len() + 1] = InputControl {
-        id: InputId(namco_galaga::INPUT_P2_BUTTON2 as u16),
+        id: InputId(board::INPUT_P2_BUTTON2 as u16),
         stable_name: "p2_bomb",
         label: "P2 Bomb",
         kind: InputKind::Action(ActionRole::Secondary),
@@ -1499,10 +1501,10 @@ impl InputConfigurable for XeviousSystem {
             // The blaster (button 2) is read through the DSWB port, active low:
             // P1 on bit 0, P2 on bit 4. Everything else is 51XX I/O.
             match id.0 as u8 {
-                namco_galaga::INPUT_P1_BUTTON2 => {
+                board::INPUT_P1_BUTTON2 => {
                     crate::set_bit_active_low(&mut self.board.dswb, 0, pressed)
                 }
-                namco_galaga::INPUT_P2_BUTTON2 => {
+                board::INPUT_P2_BUTTON2 => {
                     crate::set_bit_active_low(&mut self.board.dswb, 4, pressed)
                 }
                 other => self.board.handle_input(other, pressed),
@@ -2115,11 +2117,11 @@ mod tests {
                 pressed,
             });
         };
-        press(&mut sys, namco_galaga::INPUT_P1_BUTTON2, true);
+        press(&mut sys, board::INPUT_P1_BUTTON2, true);
         assert_eq!(sys.board.dswb & 0x01, 0, "P1 blaster clears DSWB bit 0");
-        press(&mut sys, namco_galaga::INPUT_P1_BUTTON2, false);
+        press(&mut sys, board::INPUT_P1_BUTTON2, false);
         assert_eq!(sys.board.dswb & 0x01, 0x01, "release restores DSWB bit 0");
-        press(&mut sys, namco_galaga::INPUT_P2_BUTTON2, true);
+        press(&mut sys, board::INPUT_P2_BUTTON2, true);
         assert_eq!(sys.board.dswb & 0x10, 0, "P2 blaster clears DSWB bit 4");
 
         // Both blaster controls are advertised to the frontend.

@@ -190,8 +190,8 @@ states the corrected rule for both games.
 
 ## 7. What the emulator does with this
 
-`machines/src/digdug2.rs` holds only the ROMs, DIPs, controls, and
-system glue; everything shared lives in `machines/src/namco_mappy.rs`
+`machines/src/namco/digdug2.rs` holds only the ROMs, DIPs, controls, and
+system glue; everything shared lives in `machines/src/namco/mappy_board.rs`
 parameterized by `MappyVariant::DigDug2`. The variant selects the ROM
 base (0x8000), fits a 56XX in the MCU #1 slot, and mixes port D per
 section 2.7. DIPs are pin levels with the tables from section 4.

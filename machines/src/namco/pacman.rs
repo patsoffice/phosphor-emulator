@@ -4,7 +4,7 @@ use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::z80::Z80;
 use phosphor_macros::{BusDebug, Saveable};
 
-use crate::namco_pac::{self, NamcoPacBoard};
+use crate::namco::pac_board::{self as board, NamcoPacBoard};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -124,7 +124,7 @@ impl PacmanSystem {
     /// One CPU cycle. Returns 1 at an instruction boundary (for the debugger's
     /// single-step, which counts instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
-        namco_pac::tick(&mut self.cpu, &mut self.board);
+        board::tick(&mut self.cpu, &mut self.board);
         u32::from(self.cpu.at_instruction_boundary())
     }
 
@@ -167,10 +167,10 @@ impl Default for PacmanSystem {
 // Pac-Man adds nothing to the base board's address decoding, so `NamcoPacBoard`
 // *is* the bus — see its `Bus` impl in namco_pac.rs.
 
-crate::impl_board_delegation!(PacmanSystem, board, namco_pac::TIMING, orientation);
+crate::impl_board_delegation!(PacmanSystem, board, board::TIMING, orientation);
 
 impl MachineCore for PacmanSystem {
-    crate::machine_core_metadata!("pacman", namco_pac::TIMING, namco_pac::clock_tree);
+    crate::machine_core_metadata!("pacman", board::TIMING, board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -189,7 +189,7 @@ impl MachineCore for PacmanSystem {
     }
 
     fn run_frame(&mut self) {
-        namco_pac::run_frame(&mut self.cpu, &mut self.board);
+        board::run_frame(&mut self.cpu, &mut self.board);
     }
 
     fn reset(&mut self) {
@@ -205,7 +205,7 @@ impl SaveState for PacmanSystem {
 impl phosphor_core::core::machine::Nvram for PacmanSystem {}
 impl phosphor_core::core::machine::InputConfigurable for PacmanSystem {
     fn input_controls(&self) -> &'static [phosphor_core::core::machine::InputControl] {
-        namco_pac::NAMCO_PAC_CONTROLS
+        board::NAMCO_PAC_CONTROLS
     }
 
     fn handle_input(&mut self, event: phosphor_core::core::machine::InputEvent) {
@@ -215,7 +215,7 @@ impl phosphor_core::core::machine::InputConfigurable for PacmanSystem {
     }
 }
 impl phosphor_core::core::machine::Profilable for PacmanSystem {}
-crate::impl_dip_switches!(PacmanSystem, namco_pac::DIP_BANKS, board.dip_switches);
+crate::impl_dip_switches!(PacmanSystem, board::DIP_BANKS, board.dip_switches);
 crate::impl_board_debug_trace!(PacmanSystem, board);
 
 // ---------------------------------------------------------------------------
@@ -226,13 +226,13 @@ crate::register_machine!(
     PacmanSystem,
     "pacman",
     &["pacman"],
-    namco_pac::NAMCO_PAC_CONTROLS
+    board::NAMCO_PAC_CONTROLS
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namco_pac::Region;
+    use crate::namco::pac_board::Region;
     use phosphor_core::core::machine::DipSwitches;
     use phosphor_core::cpu::CpuStateTrait;
 

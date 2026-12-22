@@ -45,7 +45,7 @@ Measured across `machines/src/` (40 registered machines, 34 files):
 
 ### Feature 1 — Unify the Namco galaga/digdug/xevious renderers — **done**
 
-`machines/src/namco_video.rs:16` now holds the single `namco_tilemap_offset`;
+`machines/src/namco/video.rs:16` now holds the single `namco_tilemap_offset`;
 the four copies in galaga/digdug/pacman are gone. galaga and digdug render
 through `render_tilemap_scanline_indexed` + `draw_sprite_row_indexed`.
 

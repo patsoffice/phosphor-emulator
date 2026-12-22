@@ -755,7 +755,7 @@ impl WsgOutputStage {
 mod tests {
     use super::*;
 
-    use crate::namco_pac::TIMING;
+    use crate::namco::pac_board::TIMING;
 
     /// The board most of these assert against. Pac-Man, because its numbers are
     /// the ones written up in its transcription and because it is the board this

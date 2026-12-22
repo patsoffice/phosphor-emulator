@@ -12,7 +12,7 @@
 //! The CPU sheet is a 150 dpi scan, so values that will not resolve on it are
 //! worth reading off Xevious instead: the two boards' audio sections are the
 //! same circuit component for component, and SP-230 is a clean 300 dpi drawing
-//! (see [`crate::xevious`]).
+//! (see [`crate::namco::xevious`]).
 //!
 //! What the CPU sheet places, for anyone tracing further: the 51XX at `4H` and
 //! the 54XX at `6M`, the explosion network's `R20`-`R42` and its three LM324
@@ -21,7 +21,7 @@
 //! [`docs/schematics/namco-54xx-explosion.md`](../../docs/schematics/namco-54xx-explosion.md)
 //! and the WSG's output stage in
 //! [`docs/schematics/namco-galaga-audio-output.md`](../../docs/schematics/namco-galaga-audio-output.md);
-//! both are modeled in [`crate::namco_wsg_output`].
+//! both are modeled in [`crate::namco::wsg_output`].
 //!
 //! # The DIP tables follow the manual, not the reference emulator
 //!
@@ -57,10 +57,10 @@ use phosphor_core::gfx::GfxCache;
 use phosphor_core::gfx::decode::{GfxLayout, decode_gfx};
 use phosphor_macros::{MemoryRegion, Saveable};
 
-use crate::namco_galaga::{
-    self, GALAGA_SPRITE_LAYOUT, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame,
+use crate::namco::galaga_board::{
+    self as board, GALAGA_SPRITE_LAYOUT, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame,
 };
-use crate::namco_wsg_output::BoardParams;
+use crate::namco::wsg_output::BoardParams;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -424,7 +424,7 @@ static GALAGAMW_CONFIG: GalagaRomConfig = GalagaRomConfig {
 /// Galaga's RAM windows, declared on the shared board's address map.
 ///
 /// Ids start at 4: 0 is the core's unmapped sentinel and 1-3 are the board's
-/// per-CPU ROMs ([`namco_galaga::Region`]). The names given here are what the
+/// per-CPU ROMs ([`board::Region`]). The names given here are what the
 /// debugger shows against every write and watchpoint hit in these windows.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, MemoryRegion)]
@@ -841,7 +841,7 @@ impl GalagaSystem {
                 char_cache,
                 scanline,
                 |col, row| {
-                    let offset = crate::namco_video::namco_tilemap_offset(col as i32, row as i32);
+                    let offset = crate::namco::video::namco_tilemap_offset(col as i32, row as i32);
                     let code = (video_ram[offset] & 0x7F) as u16;
                     let color = video_ram[offset + 0x400] & 0x3F;
                     phosphor_core::gfx::TileInfo::new(code, color)
@@ -1196,12 +1196,12 @@ impl Renderable for GalagaSystem {
         // Native (unrotated) 288×224 framebuffer. Galaga (like Dig Dug and
         // Xevious on the same Namco board) declares ROT90 and lets the frontend
         // rotate centrally, so it reports the native landscape size rather than
-        // `namco_galaga::TIMING`'s pre-swapped portrait size (224×288).
+        // `board::TIMING`'s pre-swapped portrait size (224×288).
         (288, 224)
     }
 
     fn display_aspect(&self) -> Option<(u32, u32)> {
-        namco_galaga::TIMING.display_aspect()
+        board::TIMING.display_aspect()
     }
 
     fn render_frame(&self, buffer: &mut [u8]) {
@@ -1363,7 +1363,7 @@ impl MachineDebug for GalagaSystem {
     }
 
     fn cycles_per_frame(&self) -> u64 {
-        namco_galaga::TIMING.cycles_per_frame()
+        board::TIMING.cycles_per_frame()
     }
 
     fn debug_tick(&mut self) -> u32 {
@@ -1373,7 +1373,7 @@ impl MachineDebug for GalagaSystem {
 }
 
 impl MachineCore for GalagaSystem {
-    crate::machine_core_metadata!("galaga", namco_galaga::TIMING, namco_galaga::clock_tree);
+    crate::machine_core_metadata!("galaga", board::TIMING, board::clock_tree);
 
     fn revision(&self) -> &str {
         self.loaded_revision
@@ -1428,7 +1428,7 @@ impl SaveState for GalagaSystem {
 impl phosphor_core::core::machine::Nvram for GalagaSystem {}
 impl phosphor_core::core::machine::InputConfigurable for GalagaSystem {
     fn input_controls(&self) -> &'static [phosphor_core::core::machine::InputControl] {
-        namco_galaga::NAMCO_GALAGA_CONTROLS
+        board::NAMCO_GALAGA_CONTROLS
     }
 
     fn handle_input(&mut self, event: phosphor_core::core::machine::InputEvent) {
@@ -1920,6 +1920,6 @@ crate::register_machine!(
             nvram_group: None
         },
     ],
-    namco_galaga::NAMCO_GALAGA_CONTROLS,
+    board::NAMCO_GALAGA_CONTROLS,
     configs = ALL_CONFIGS
 );

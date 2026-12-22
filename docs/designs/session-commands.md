@@ -394,7 +394,7 @@ With the debugger closed the loop already calls `run_frame()`; with it
 open, `Running` and `StepFrame` run `cycles_per_frame()` calls to
 `debug_tick()` instead (`debug_ui.rs:546-595`, `633-646`), and on boards
 like Dig Dug those are different code (`run_frame_scanline_outer` versus
-`tick_frame_boundary`, `machines/src/digdug.rs:1398-1433`). Routing all
+`tick_frame_boundary`, `machines/src/namco/digdug.rs:1398-1433`). Routing all
 three through `run_frame()` makes recording and replay share one code
 path, and breakpoints cannot fire because nothing checks them. The
 debugger during a take is observe-only; the suspension notice says so. `cycle_count`

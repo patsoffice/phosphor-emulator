@@ -4,7 +4,7 @@
 //! scrolling playfield gives it away): the same CPUs, maps, video pipeline,
 //! sound chain and latch, with its own ROMs, a 56XX in place of the second
 //! 58XX, twice the sprite ROM, and the program ROM filling 0x8000-0xFFFF.
-//! Everything shared lives in [`crate::namco_mappy`], parameterized by
+//! Everything shared lives in [`crate::namco::mappy_board`], parameterized by
 //! [`MappyVariant::DigDug2`]; this file holds only the ROMs, DIPs, controls,
 //! system glue, and tests. MAME's `namco/mappy.cpp` (`digdug2`) is the
 //! behavioral reference throughout, transcribed to
@@ -20,7 +20,7 @@ use phosphor_core::cpu::{Cpu, CpuStateTrait};
 use phosphor_macros::{BusDebug, Saveable};
 
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::namco_mappy::{MappyBoard, MappyVariant, TIMING};
+use crate::namco::mappy_board::{MappyBoard, MappyVariant, TIMING};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // Input button IDs.
@@ -534,7 +534,7 @@ impl DigDug2System {
 
     /// One cycle, returning the instruction-boundary mask.
     pub fn step_cycle(&mut self) -> u32 {
-        crate::namco_mappy::tick(&mut self.main, &mut self.sub, &mut self.board);
+        crate::namco::mappy_board::tick(&mut self.main, &mut self.sub, &mut self.board);
         self.board.instruction_boundaries(&self.main, &self.sub)
     }
 
@@ -557,7 +557,7 @@ impl Default for DigDug2System {
 crate::impl_board_delegation!(DigDug2System, board, TIMING, orientation);
 
 impl MachineCore for DigDug2System {
-    crate::machine_core_metadata!("digdug2", TIMING, crate::namco_mappy::clock_tree);
+    crate::machine_core_metadata!("digdug2", TIMING, crate::namco::mappy_board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -577,7 +577,7 @@ impl MachineCore for DigDug2System {
     }
 
     fn run_frame(&mut self) {
-        crate::namco_mappy::run_frame(&mut self.main, &mut self.sub, &mut self.board);
+        crate::namco::mappy_board::run_frame(&mut self.main, &mut self.sub, &mut self.board);
     }
 
     fn reset(&mut self) {
@@ -635,7 +635,7 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namco_mappy::{DEFAULT_DSW0, DEFAULT_DSW1};
+    use crate::namco::mappy_board::{DEFAULT_DSW0, DEFAULT_DSW1};
     use phosphor_core::core::machine::{Orientation, Renderable};
 
     crate::dip_test_suite!(DigDug2System, &[DEFAULT_DSW1, DEFAULT_DSW0]);

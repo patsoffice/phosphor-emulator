@@ -8,7 +8,7 @@
 //!
 //! The audio output stage on p23 is transcribed in
 //! [`docs/schematics/pacman-audio-output.md`](../../docs/schematics/pacman-audio-output.md)
-//! and modeled in [`crate::namco_wsg_output`]: the board multiplies sample by
+//! and modeled in [`crate::namco::wsg_output`]: the board multiplies sample by
 //! volume through two switched resistor networks rather than in arithmetic, so
 //! the WSG's voices reach it as the two latch fields and `fill_audio` drains
 //! that stage instead of the chip. What is still missing is the LM1877's second
@@ -32,7 +32,7 @@ use phosphor_core::core::{Bus, BusMaster, TimingConfig};
 use phosphor_core::cpu::z80::Z80;
 use phosphor_core::device::namco_wsg::NamcoWsg;
 
-use crate::namco_wsg_output::{BoardParams, WsgOutputStage};
+use crate::namco::wsg_output::{BoardParams, WsgOutputStage};
 use crate::scanline::ScanlineDriven;
 use phosphor_core::gfx;
 use phosphor_core::gfx::decode::{GfxLayout, decode_gfx};
@@ -970,7 +970,7 @@ impl NamcoPacBoard {
             tile_cache,
             scanline,
             |col, row| {
-                let offset = crate::namco_video::namco_tilemap_offset(col as i32, row as i32);
+                let offset = crate::namco::video::namco_tilemap_offset(col as i32, row as i32);
                 let tile_code = if offset < 0x400 {
                     video_ram[offset] as u16
                 } else {

@@ -1899,7 +1899,7 @@ impl Default for MappySystem {
 crate::impl_board_delegation!(MappySystem, board, TIMING, orientation);
 
 impl MachineCore for MappySystem {
-    crate::machine_core_metadata!("mappy", TIMING, crate::namco_mappy::clock_tree);
+    crate::machine_core_metadata!("mappy", TIMING, crate::namco::mappy_board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;

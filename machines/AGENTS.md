@@ -56,6 +56,18 @@ mcr/
   outgrow a flat listing, nest by **sub-board** (`atari/vector/`,
   `atari/system1/`) rather than by role, because sub-board is the line the
   shared modules actually divide along.
+- **A sub-board cannot be a directory when its common name is also one of its
+  own games.** Namco was moved twice over this: `namco/galaga/` puts the Galaga
+  game module at `namco::galaga::galaga`, and `clippy::module_inception` makes
+  that a hard error under the workspace's `-D warnings`, so the nesting does not
+  compile clean no matter how sensible the hardware split is. Namco is therefore
+  flat with `pac_board.rs`, `galaga_board.rs` and `mappy_board.rs` beside their
+  games, and each game aliases its own board on import
+  (`use crate::namco::galaga_board::{self as board, ...}`) so the body of a game
+  file still reads `board::TIMING` exactly as in every other family. Check for
+  this collision *before* creating directories: Atari's `vector`/`system1` split
+  is safe because no game is called either, but the lint is the arbiter, not
+  taste. Nothing warns until clippy runs, and `cargo build` is happy either way.
 - **`mod.rs` is a table of contents, not a re-export shim.** It declares the
   modules and says what each one is. Paths stay honest.
 - Keep a machine's type re-export at the crate root if it already had one. The
@@ -273,8 +285,9 @@ See `williams/machine.rs` with `williams/joust.rs` (generic, macro-delegated) an
 Games sharing hardware use a shared board struct. When adding a new game on existing hardware, use the appropriate board:
 
 - `williams/board.rs` - Williams 2nd-gen (M6809 + M6800 sound)
-- `namco_pac.rs` - Namco Pac-Man (Z80 + Namco WSG)
-- `namco_galaga.rs` - Namco Galaga (Z80 + Namco audio)
+- `namco/pac_board.rs` - Namco Pac-Man (Z80 + Namco WSG)
+- `namco/galaga_board.rs` - Namco Galaga (Z80 + Namco audio)
+- `namco/mappy_board.rs` - Namco Mappy (two M6809 + Namco 15XX)
 - `tkg04/board.rs` - Nintendo TKG-04 (Z80 + I8035 + DMA)
 - `mcr/mcr2.rs` - Bally Midway MCR II (Z80 + SSIO + CTC)
 - `mcr/mcr_91490.rs` - Bally Midway 91490 5 MHz CPU board with the 91464 Super

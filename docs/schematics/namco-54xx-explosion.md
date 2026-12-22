@@ -3,7 +3,7 @@
 What the Galaga-family board does between the 54XX's output pins and the summing
 amplifier that also takes the WSG, and which of the MB8844's ports arrives on
 each of them. Read for `phosphor-emulator-uxi9` (Galaga) and `-pd5e` (Xevious).
-The network is modeled in `machines/src/namco_wsg_output.rs` and the MCU that
+The network is modeled in `machines/src/namco/wsg_output.rs` and the MCU that
 drives it in `core/src/device/namco54.rs`.
 
 **The two boards carry the same circuit, component for component.** That is the

@@ -58,8 +58,8 @@ Important code points:
   - `WatchpointKind`
   - watchpoint storage and checks
 - manual `BusDebug` examples:
-  - `machines/src/galaga.rs`
-  - `machines/src/digdug.rs`
+  - `machines/src/namco/galaga.rs`
+  - `machines/src/namco/digdug.rs`
 
 The debugger currently receives a snapshot-oriented view:
 

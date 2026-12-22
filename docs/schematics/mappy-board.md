@@ -360,7 +360,7 @@ Bit 2 cabinet (upright 0x04, cocktail 0x00), bit 3 service mode (off
 
 ## 13. What the emulator does with this
 
-`machines/src/namco_mappy.rs` follows `superpacman.rs`: two M6809s
+`machines/src/namco/mappy_board.rs` follows `superpacman.rs`: two M6809s
 beside a board holding the shared address space, MappyVideo (scanline
 composited), Namco15xx, a Mappy audio stage (linear 99XX stand-in, C29
 pole, flat amp), and two Namco58s. DIPs are pin levels with the

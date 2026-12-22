@@ -14,11 +14,11 @@ use phosphor_core::gfx::GfxCache;
 use phosphor_core::gfx::decode::{GfxLayout, decode_gfx};
 use phosphor_macros::{MemoryRegion, Saveable};
 
-use crate::namco_galaga::{
-    self, GALAGA_SPRITE_LAYOUT, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame,
+use crate::namco::galaga_board::{
+    self as board, GALAGA_SPRITE_LAYOUT, GalagaCpus, NamcoGalagaBoard, NamcoGalagaBus, ScanlineGame,
 };
-use crate::namco_pac::PACMAN_TILE_LAYOUT;
-use crate::namco_wsg_output::BoardParams;
+use crate::namco::pac_board::PACMAN_TILE_LAYOUT;
+use crate::namco::wsg_output::BoardParams;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -513,7 +513,7 @@ static DIGDUGAT1_CONFIG: DigDugRomConfig = DigDugRomConfig {
 /// Dig Dug's RAM windows, declared on the shared board's address map.
 ///
 /// Ids start at 4: 0 is the core's unmapped sentinel and 1-3 are the board's
-/// per-CPU ROMs ([`namco_galaga::Region`]). The names given here are what the
+/// per-CPU ROMs ([`board::Region`]). The names given here are what the
 /// debugger shows against every write and watchpoint hit in these windows.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, MemoryRegion)]
@@ -780,7 +780,7 @@ impl DigDugSystem {
                 bg_tile_cache,
                 scanline,
                 |col, trow| {
-                    let offset = crate::namco_video::namco_tilemap_offset(col as i32, trow as i32);
+                    let offset = crate::namco::video::namco_tilemap_offset(col as i32, trow as i32);
                     let code = if offset < playfield_rom.len() {
                         playfield_rom[offset | ((bg_select as usize) << 10)] as usize
                     } else {
@@ -833,7 +833,7 @@ impl DigDugSystem {
                 char_cache,
                 scanline,
                 |col, trow| {
-                    let offset = crate::namco_video::namco_tilemap_offset(col as i32, trow as i32);
+                    let offset = crate::namco::video::namco_tilemap_offset(col as i32, trow as i32);
                     let code = video_ram[offset] as usize;
                     let color = if tx_color_mode {
                         code & 0x0F
@@ -1227,14 +1227,14 @@ impl Bus for DigDugBus<'_> {
 
 impl Renderable for DigDugSystem {
     fn display_size(&self) -> (u32, u32) {
-        // Native (unrotated) landscape framebuffer. `namco_galaga::TIMING` reports
+        // Native (unrotated) landscape framebuffer. `board::TIMING` reports
         // the pre-swapped portrait size (224×288); Dig Dug declares ROT90 and lets
         // the frontend rotate centrally, so it reports the native landscape size.
         (288, 224)
     }
 
     fn display_aspect(&self) -> Option<(u32, u32)> {
-        namco_galaga::TIMING.display_aspect()
+        board::TIMING.display_aspect()
     }
 
     fn render_frame(&self, buffer: &mut [u8]) {
@@ -1392,7 +1392,7 @@ impl MachineDebug for DigDugSystem {
     }
 
     fn cycles_per_frame(&self) -> u64 {
-        namco_galaga::TIMING.cycles_per_frame()
+        board::TIMING.cycles_per_frame()
     }
 
     fn debug_tick(&mut self) -> u32 {
@@ -1402,7 +1402,7 @@ impl MachineDebug for DigDugSystem {
 }
 
 impl MachineCore for DigDugSystem {
-    crate::machine_core_metadata!("digdug", namco_galaga::TIMING, namco_galaga::clock_tree);
+    crate::machine_core_metadata!("digdug", board::TIMING, board::clock_tree);
 
     fn revision(&self) -> &str {
         self.loaded_revision
@@ -1477,7 +1477,7 @@ impl Nvram for DigDugSystem {
 
 impl phosphor_core::core::machine::InputConfigurable for DigDugSystem {
     fn input_controls(&self) -> &'static [phosphor_core::core::machine::InputControl] {
-        namco_galaga::NAMCO_GALAGA_CONTROLS
+        board::NAMCO_GALAGA_CONTROLS
     }
 
     fn handle_input(&mut self, event: phosphor_core::core::machine::InputEvent) {
@@ -1804,7 +1804,7 @@ crate::register_machine!(
             nvram_group: None
         },
     ],
-    namco_galaga::NAMCO_GALAGA_CONTROLS,
+    board::NAMCO_GALAGA_CONTROLS,
     configs = ALL_CONFIGS
 );
 
