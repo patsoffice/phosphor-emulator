@@ -675,6 +675,15 @@ pub fn run(
     // the event poll executes.
     let mut commands = crate::session::SessionState::default();
 
+    // The rewind checkpoint ring. Volatile session state: never persisted,
+    // and cleared by any rebuild, since a snapshot from the old machine would
+    // be refused by the new one and should not be offered in the first place.
+    let mut rewind = phosphor_script::RewindRing::new();
+    // Take the pinned start on the first serviced iteration, and again after
+    // every rebuild. Deferred like the rebuilds themselves, because it needs
+    // the session and the loop body holds the machine borrowed out of it.
+    let mut pin_start_requested = true;
+
     'main: loop {
         let t0 = Instant::now();
 
@@ -708,6 +717,10 @@ pub fn run(
             // rebuild raises no fresh KeyDown, so it would be dead until
             // released and pressed again.
             pending_resync = true;
+            // The old machine's checkpoints would be refused by the new one,
+            // and a power cycle is a new timeline in any case.
+            rewind.clear();
+            pin_start_requested = true;
             log::info!("Hard reset: machine rebuilt from ROM");
             notices.info("Hard reset");
         }
@@ -733,6 +746,11 @@ pub fn run(
             // carries neither watchpoints nor trace settings.
             debug_state.watchpoints_dirty = true;
             debug_state.trace_enabled_dirty = true;
+            // Same as the hard reset, and rewind is refused for the whole take
+            // anyway: a rewind mid-recording would break the movie's flat
+            // forward trace from power-on.
+            rewind.clear();
+            pin_start_requested = true;
             log::info!("{}", movie_capture.armed_message());
             notices.info("Recording movie from power-on");
         }
@@ -744,6 +762,22 @@ pub fn run(
             movie_capture.is_recording(),
             movie_playback.as_ref().is_some_and(|pb| !pb.finished()),
         );
+
+        // Pin the start of the timeline, outside the ring so no amount of play
+        // evicts it. Done here, before the machine is borrowed out of the
+        // session, and skipped during a take: a recording holds rewind off for
+        // its whole length, so a ring that grew during one would only be
+        // memory nobody can reach.
+        if pin_start_requested && take_mode == MovieMode::Live && debug_attach.is_none() {
+            pin_start_requested = false;
+            match session.borrow().snapshot() {
+                Ok(snapshot) => rewind.pin_start(0, snapshot),
+                // A machine with no save-state support, which is not an error
+                // worth a notice: rewind simply has nothing to offer, and the
+                // first Shift+F4 says so.
+                Err(e) => log::debug!("rewind: no start checkpoint: {e}"),
+            }
+        }
 
         let mut sess = session.borrow_mut();
         // Reassigned after a frame the debug socket's engine runs, which needs
@@ -1310,6 +1344,21 @@ pub fn run(
                     commands.submit(crate::session::SessionCommand::AdvanceFrame);
                 }
 
+                // Step back one rewind checkpoint. Autorepeat is deliberate
+                // and is the whole of the "hold to scrub" the design asked
+                // for: held down, SDL repeats the press and the machine walks
+                // backward a checkpoint at a time, with the OS's own key
+                // repeat rate as the interval. That is why this needs no
+                // key-up edge and no timer, and why `repeat: false` is absent
+                // here as it is on `FrameAdvance` above.
+                //
+                // Queued, so several repeats inside one event batch become one
+                // restore of the checkpoint they land on rather than a restore
+                // each.
+                Event::KeyDown { .. } if hot == Some(HostAction::Rewind) => {
+                    commands.submit(crate::session::SessionCommand::Rewind);
+                }
+
                 // Toggle pause (frontend-level control, not a game input).
                 // Queued and resolved at the drain, so two toggles in one
                 // batch toggle twice.
@@ -1443,6 +1492,9 @@ pub fn run(
                 value: change.value,
             });
         }
+        // Checkpoints to step back, taken out of the drain's effects and
+        // serviced after the block, where the session is reachable.
+        let rewind_steps;
         {
             let mut drain_ctx = crate::session::LoopCtx {
                 machine: &mut *machine,
@@ -1486,6 +1538,73 @@ pub fn run(
                     arm_requested = true;
                 }
                 None => {}
+            }
+            rewind_steps = cmd_effects.rewind_steps;
+        }
+
+        // Service a rewind, here rather than in the drain: a restore has to
+        // move the machine and the session's clock together, and the drain is
+        // handed only the machine.
+        if rewind_steps > 0 {
+            // Walk back as far as the repeats asked, then restore once. Each
+            // step truncates the forward history, so the walk itself is what
+            // abandons the branch; the clone per step is a megabyte on the
+            // fattest board and happens only on a key the player is holding
+            // down, which is a trade worth taking over threading a borrow
+            // through the walk.
+            // Read before the restore, which takes the session and invalidates
+            // this borrow of the machine.
+            let frame_rate_hz = machine.frame_rate_hz();
+            let mut landed: Option<(u64, phosphor_script::Snapshot)> = None;
+            let mut at = debug_state.frame_count;
+            for _ in 0..rewind_steps {
+                match rewind.step_back(at) {
+                    Some((frame, snapshot)) => {
+                        at = frame;
+                        landed = Some((frame, snapshot.clone()));
+                    }
+                    None => break,
+                }
+            }
+            match landed {
+                Some((frame, snapshot)) => {
+                    match sess.mutate().and_then(|mut m| m.restore(&snapshot)) {
+                        Ok(()) => {
+                            debug_state.frame_count = frame;
+                            // The machine's port bits came back with the
+                            // snapshot and no key event accompanied them, so a
+                            // direction held across the jump is dead until the
+                            // resync re-asserts it. This is the easiest thing
+                            // in the feature to leave out and the hardest to
+                            // recognize as a bug: it presents as the stick
+                            // going unresponsive after a rewind.
+                            needs_resync = true;
+                            let held = rewind.span_frames() as f64 / frame_rate_hz;
+                            log::info!(
+                                "Rewound to frame {frame} ({} checkpoint(s) held, {held:.1} s)",
+                                rewind.len()
+                            );
+                            notices.info(format!("Rewind: frame {frame} ({held:.1} s held)"));
+                        }
+                        Err(e) => {
+                            log::error!("rewind failed: {e}");
+                            notices.error(format!("Rewind failed: {e}"));
+                        }
+                    }
+                    machine = sess.machine_mut();
+                }
+                None => {
+                    // Either nothing has been checkpointed yet, or the walk is
+                    // already at the oldest point held. Say which, because
+                    // "nothing happened" is otherwise indistinguishable from a
+                    // key that is not working.
+                    let msg = match rewind.start().is_none() && rewind.is_empty() {
+                        true => "Rewind: nothing recorded yet",
+                        false => "Rewind: at the oldest checkpoint",
+                    };
+                    log::info!("{msg}");
+                    notices.info(msg);
+                }
             }
         }
 
@@ -1549,6 +1668,25 @@ pub fn run(
             if let Some(pb) = &mut movie_playback {
                 pb.advance_frame();
             }
+        }
+
+        // Capture a checkpoint, labeled with the frame count that now stands:
+        // a checkpoint labeled N is the machine after N frames have run.
+        //
+        // Off during a take, because rewind is refused for its whole length,
+        // and off with the debug socket on, for the same reason the command is
+        // refused there. `push` enforces both limits and the tape rule itself,
+        // so there is nothing to evict here.
+        if frame_executed
+            && take_mode == MovieMode::Live
+            && debug_attach.is_none()
+            && phosphor_script::RewindRing::due(debug_state.frame_count)
+        {
+            match sess.snapshot() {
+                Ok(snapshot) => rewind.push(debug_state.frame_count, snapshot),
+                Err(e) => log::trace!("rewind: no checkpoint this frame: {e}"),
+            }
+            machine = sess.machine_mut();
         }
 
         // Shown for the whole of playback, not gated behind the FPS toggle:

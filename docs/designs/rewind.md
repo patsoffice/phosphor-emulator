@@ -194,19 +194,36 @@ those three boards.
 
 ```rust
 // phosphor-script, beside Snapshot: SDL-free, unit-tested
+struct Checkpoint {
+    frame: u64,
+    snapshot: Snapshot,
+}
+
 pub struct RewindRing {
-    checkpoints: VecDeque<Snapshot>,
+    checkpoints: VecDeque<Checkpoint>,
+    /// Exempt from eviction; see "Pin the start" below.
+    start: Option<Checkpoint>,
     budget: usize,
     depth: usize,
     used: usize,
 }
 ```
 
-There is no `Checkpoint` struct because there does not need to be one.
-`phosphor_script::Snapshot` already carries the machine's bytes, the machine id,
-`frame` and `frame_tick`, and its `len()` is documented as "what a caller keeping
-a ring of these budgets against" (`tools/script/src/session.rs:120-124`). The
-ring is the one piece that type was built to be held in and does not yet have.
+`phosphor_script::Snapshot` carries the machine's bytes, the machine id, `frame`
+and `frame_tick`, and its `len()` is documented as "what a caller keeping a ring
+of these budgets against" (`tools/script/src/session.rs:120-124`). The ring is
+the one piece that type was built to be held in and did not yet have.
+
+A `Checkpoint` pairs a snapshot with **the frame its pusher counts it at**, and
+that pairing is not redundant. An earlier draft of this section said there was no
+need for the struct because the snapshot already knows its frame; wiring phase 3
+showed that wrong. A `Snapshot` carries the position of the *session* it came
+from, and a caller need not be advancing that session's counter: the SDL frontend
+calls `machine.run_frame()` directly and keeps its own frame number
+(`debug_state.frame_count`), so every snapshot it takes reports frame 0, and a
+ring ordered by that collapses to one entry. The snapshot's own position is still
+what a restore moves, and is still right for a caller that drives the session.
+The ring simply does not assume the two agree.
 
 All three tunables are global, not per machine.
 
@@ -245,19 +262,41 @@ table. The shipped one does not, and does not need to, for this reason.)
   exempt from eviction, which costs at most 1.06 MB and buys back the whole
   motivating case in the Context section: reaching the start without an `F5`
   and a self-test.
-* **Rewind**: `HostAction::Rewind` as a *hold* binding (default `R` / `Pad
-  Back`). While held, step back one checkpoint per repeat interval, `restore`
-  it, and truncate the ring past it. `DebugSession::restore` moves the frame
-  counter and `frame_tick` with the machine, so there is no separate "set the
-  frame counter" step; which counter the frontend's own UI follows is the
-  Phasing section's second obligation.
+* **Rewind**: `HostAction::Rewind` on `Shift+F4`, where MAME puts its rewind
+  step. Each press steps back one checkpoint, restores it, sets the frontend's
+  frame counter to the checkpoint's frame, and truncates the ring past it.
+  **The hold is SDL's key autorepeat**, which settles the open question this
+  design carried: held down, the OS repeats the press and the machine scrubs
+  backward a checkpoint at a time, so there is no key-up edge to track and no
+  repeat timer to write. `FrameAdvance` already works exactly that way, which
+  is the precedent. The default is `Shift+F4` rather than the `R` the draft
+  proposed, because `R` is MAME's rotate and the shifted function key was
+  already reserved here for this.
+* **Several repeats in one batch are one restore.** The command is queued like
+  every other hotkey, and the drain counts the repeats rather than applying
+  them; the loop then walks back that many checkpoints and restores once. Four
+  repeats are one restore of the fourth checkpoint back, not four restores of
+  1.06 MB each.
 * **Resync after load.** `input::resync` must run after every restore. Its
   own doc comment states the requirement: a state load "rewrite[s] the machine's
   port bits with no corresponding key event"
   (`frontend/src/input.rs:700-710`), so without it a direction held across a
   rewind goes dead until the player releases and re-presses it.
-* **Overlay** — show the rewound-to frame and the seconds of history held, so
-  the granularity is visible rather than surprising.
+* **Feedback** is a `Notices` line: the frame landed on and the seconds of
+  history held, so the granularity is visible rather than surprising, plus a
+  distinct line for each of the two ways a press can do nothing ("nothing
+  recorded yet" against "at the oldest checkpoint"). Those two matter because
+  silence is otherwise indistinguishable from a key that is not working.
+
+  This is **not** the persistent readout the draft called an overlay. A notice
+  fades after 2.5 s, so during a scrub the player sees the position update and
+  then the screen goes clean. Whether a held rewind wants a standing readout
+  instead is a question for the first person to scrub with it; the hooks are in
+  `draw_status`, which already takes the movie counter.
+* **Guards.** Refused while a movie is recording or replaying, in the same
+  `enable` arms that refuse a state load, and refused while the debug socket is
+  attached. See the Phasing notes for why the socket is a refusal rather than a
+  reconciliation.
 
 ## What rewind does not restore
 
@@ -345,9 +384,18 @@ test comparing a rewind against a machine that ran straight through: it would
 fail, for the reason in the Context section, and the failure would be
 `phosphor-emulator-ltu8` rather than anything this epic did.
 
-Manual acceptance: rewind during play on a Williams machine (large save state, a
-CMOS fixture, and two CPUs) and on Tempest (analog control, so the `resync` path
-matters), confirming input stays live across the jump.
+Manual acceptance, **still outstanding**: rewind during play on a Williams
+machine (large save state, a CMOS fixture, and two CPUs) and on Tempest (analog
+control, so the `resync` path matters), confirming input stays live across the
+jump. Nothing automated covers the wiring, because the run loop needs SDL and a
+window; what the tests cover is the ring, the guards, and the drain's counting of
+repeats. Two things to watch for that only a person at the window can see:
+
+* whether a held `Shift+F4` scrubs at a usable rate, since the interval is the
+  OS's key-repeat setting rather than ours;
+* what the audio does across the jump. The transport keeps draining and will
+  briefly hold or drop samples, and whether that wants one of the fade ramps it
+  already has is the open question below.
 
 ## Phasing
 
@@ -358,26 +406,37 @@ matters), confirming input stays live across the jump.
 2. **`RewindRing` in `phosphor-script`.** Done, in `tools/script/src/rewind.rs`
    beside `Snapshot`, with the three constants and sixteen unit tests. No
    wiring, and nothing in `phosphor-frontend` yet.
-3. **Wiring**: capture hook in the frame loop, `HostAction::Rewind`,
-   `resync`-after-load, the debug-socket guards below, settings-panel entry,
-   overlay readout.
+3. **Wiring.** Done: `HostAction::Rewind` on `Shift+F4`,
+   `SessionCommand::Rewind`, the capture hook after each executed frame, the
+   restore serviced by the loop, `resync` after it, the pinned start taken at
+   boot and after every rebuild, the ring cleared by a rebuild, and the two
+   guards. The settings panel and the key legend both iterate
+   `host_keys::DEFAULTS`, so the action appears in each with no code of its own.
 
-Phase 3 has two obligations that only exist because the debug socket shipped
-after this document was first written, and both are quiet failures rather than
-loud ones.
+Phase 3 had two obligations that only existed because the debug socket shipped
+after this document was first written. Both were quiet failures rather than loud
+ones, and both are resolved the same way: **rewind is refused while the socket is
+attached.**
 
-* **Tell an attached engine.** `frontend/src/debug_attach.rs:218` already marks
-  the timeline unreplayable when a save state is loaded, and `note_unreplayable`
-  (`:229`) is the hook. A rewind that skips it leaves an agent's `run_to_frame`
-  claiming to be exact about a timeline the player moved underneath it.
-* **Say which frame counter moves.** The frontend keeps
-  `debug_state.frame_count` for its own UI and breakpoints, while the engine's
-  timeline is the *session's* count (`tools/debugger/src/engine.rs:1012`).
-  Rewinding the session's counter under an attached engine puts `Engine::cursor`
-  ahead of the machine, which is its own bug (see References).
+* **Telling an attached engine** that the timeline moved is what
+  `frontend/src/debug_attach.rs:229` exists for, and a rewind that skipped it
+  would leave an agent's `run_to_frame` claiming to be exact about a timeline the
+  player moved underneath it.
+* **Which frame counter moves** has a real answer and it is not the obvious one.
+  The frontend keeps `debug_state.frame_count` for its own UI and breakpoints;
+  the engine's timeline is the *session's* count
+  (`tools/debugger/src/engine.rs:1012`). Rewinding the session's counter under an
+  attached engine puts `Engine::cursor` ahead of the machine, which is
+  `phosphor-emulator-restore-cursor-d56m`.
 
-The mutual-exclusion guard therefore covers an attached debug socket serving a
-call as well as an armed recording.
+Refusing is the better trade than reconciling the two: the attached case has a
+better way back already (`run_to_frame`), so the feature being off there costs
+the player nothing, and the error message says exactly that. Reconciling could
+only be justified once the cursor bug is fixed, and even then it would be work in
+service of a worse mechanism.
+
+The same refusal covers a movie: recording or replaying both reject a rewind, in
+the `enable` arms that already reject a state load.
 
 Phase 1 is still worth running on its own even if the rest waits. It is a
 five-line test, and although the roster's worst case is now known (see Sizing)
@@ -392,9 +451,15 @@ the shape of the rest of the spread is not.
   one.
 * ~~**Cost of a checkpoint on the fat boards.**~~ Measured, and affordable. See
   below.
-* **Hold vs. toggle.** Hold is the proposal. Toggle is cheaper on a gamepad but
-  collides with the existing pause chord; hold first, toggle is one binding
-  change if it proves awkward.
+* ~~**Hold vs. toggle.**~~ Settled, and the question turned out to be the wrong
+  one. SDL's key autorepeat makes a held `Shift+F4` scrub backward with no
+  key-up edge and no repeat timer, so the hold cost nothing to have and the
+  binding model needed no change. The repeat rate is the OS's, which is a
+  consequence worth knowing: a player with key repeat turned off gets a step per
+  press, which is MAME's behavior and is a reasonable floor.
+* **Gamepad.** Still unbound. `HostChord` is keyboard-only, so a pad binding is
+  a change to that model rather than a row in a table, and no other host action
+  needs one yet.
 * **Audio across a jump.** The ring will hold or drop briefly on `load_state`.
   Whether that wants a short fade — the transport already has fade-in/fade-out
   ramps — is a question for the first person to hear it.

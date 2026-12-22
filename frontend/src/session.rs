@@ -47,6 +47,9 @@ pub enum SessionCommand {
     StepFrame,
     SaveState,
     LoadState,
+    /// Step back one rewind checkpoint. The drain only asks; the loop services
+    /// it, where it holds the session rather than just the machine.
+    Rewind,
     CaptureFrame,
     SetDisplay {
         settings: phosphor_core::core::display::DisplaySettings,
@@ -170,6 +173,11 @@ pub fn meta(cmd: &SessionCommand) -> CommandMeta {
             label: HostAction::QuickLoad.label(),
             category: CommandCategory::State,
         },
+        SessionCommand::Rewind => CommandMeta {
+            id: "state.rewind",
+            label: HostAction::Rewind.label(),
+            category: CommandCategory::State,
+        },
         SessionCommand::CaptureFrame => CommandMeta {
             id: "capture.frame",
             label: HostAction::Screenshot.label(),
@@ -252,6 +260,7 @@ pub fn all() -> Vec<SessionCommand> {
         SessionCommand::StepFrame,
         SessionCommand::SaveState,
         SessionCommand::LoadState,
+        SessionCommand::Rewind,
         SessionCommand::CaptureFrame,
         SessionCommand::SetDisplay {
             settings: DisplaySettings::MEASURED,
@@ -314,6 +323,7 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
             | SessionCommand::ResetHard
             | SessionCommand::ToggleServiceMode
             | SessionCommand::LoadState
+            | SessionCommand::Rewind
             | SessionCommand::PokeMemory { .. }
             | SessionCommand::DeviceControl(..)
             | SessionCommand::StepInstruction
@@ -339,6 +349,7 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
             | SessionCommand::ResetHard
             | SessionCommand::ToggleServiceMode
             | SessionCommand::LoadState
+            | SessionCommand::Rewind
             | SessionCommand::PokeMemory { .. }
             | SessionCommand::DeviceControl(..)
             | SessionCommand::StepInstruction
@@ -389,6 +400,24 @@ pub fn enable(ctx: &EnableCtx, cmd: &SessionCommand) -> Result<(), String> {
             if !ctx.save_file_exists {
                 return Err("No saved state to load".to_string());
             }
+            Ok(())
+        }
+        SessionCommand::Rewind => {
+            // A rewind moves the machine backward along the timeline the debug
+            // engine counts, which would put its replay cursor ahead of the
+            // machine (phosphor-emulator-restore-cursor-d56m). Refusing is the
+            // honest guard until that is fixed: the alternative is an agent's
+            // run_to_frame claiming to be exact about a timeline the player
+            // moved underneath it.
+            if ctx.debug_socket {
+                return Err(
+                    "Rewind is off while the debug socket is on; the agent's run_to_frame is \
+                     how to go back on that timeline"
+                        .to_string(),
+                );
+            }
+            // Whether there is a checkpoint to reach is the loop's to answer:
+            // the ring lives there, not in this snapshot.
             Ok(())
         }
         SessionCommand::PokeMemory { .. } | SessionCommand::DeviceControl(..) => {
@@ -479,6 +508,7 @@ impl SessionState {
         let mut effects = Effects {
             resync_input: false,
             rebuild: None,
+            rewind_steps: 0,
             applied: Vec::new(),
         };
         let mut rejections = Vec::new();
@@ -594,6 +624,13 @@ impl SessionState {
                         ctx.notices.error("No saved state to load");
                     }
                 },
+                // Counted rather than applied. The loop services it where it
+                // holds the session, and a held key repeating inside one batch
+                // asks for several steps: scrubbing back four checkpoints is
+                // one restore of the fourth, not four restores.
+                SessionCommand::Rewind => {
+                    effects.rewind_steps += 1;
+                }
                 SessionCommand::StepInstruction => {
                     // Modal and paused-only, enforced above. Arms the mode;
                     // the next `execute_frame` runs to the selected CPU's
@@ -792,6 +829,13 @@ fn paused(debug: &crate::debug_ui::DebugState) -> bool {
 pub struct Effects {
     pub resync_input: bool,
     pub rebuild: Option<Rebuild>,
+    /// How many checkpoints to step back, serviced by the loop at its top
+    /// beside a rebuild. More than one when a held key repeated inside a
+    /// single event batch, which is the ordinary case for a scrub.
+    ///
+    /// The drain cannot do this itself: a restore has to move the machine and
+    /// the session's clock together, and [`LoopCtx`] holds only the machine.
+    pub rewind_steps: u32,
     /// The commands that changed the machine outside the input stream and
     /// took effect (a soft reset, a state load, a DIP change, a memory edit,
     /// a device control), in order, for the debug engine's history.
@@ -903,6 +947,92 @@ mod tests {
             assert!(err.contains("debug socket"), "{err}");
         }
         assert!(enable(&ctx, &SessionCommand::StepFrame).is_ok());
+    }
+
+    /// A held key repeats, so one event batch can carry several rewind
+    /// presses. The drain counts them into one request rather than applying
+    /// anything: four repeats mean one restore of the fourth checkpoint back,
+    /// not four restores, and the drain cannot restore at all because
+    /// [`LoopCtx`] hands it the machine without the session.
+    #[test]
+    fn the_drain_counts_rewind_repeats_without_applying_them() {
+        use crate::debug_ui::DebugState;
+        use crate::movie::MovieCapture;
+        use crate::overlay::Notices;
+
+        let mut machine = (phosphor_machines::registry::all()
+            .first()
+            .expect("the registry is not empty")
+            .create_bare)();
+        let mut debug = DebugState::new();
+        let mut notices = Notices::default();
+        let movie_dir =
+            std::env::temp_dir().join(format!("phosphor_drain_rewind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&movie_dir);
+        let mut movies = MovieCapture::new(&movie_dir, "test", "test", [0u8; 32]);
+
+        let mut s = SessionState::default();
+        for _ in 0..4 {
+            s.submit(SessionCommand::Rewind);
+        }
+        let before = debug.frame_count;
+        let (effects, rejections) = {
+            let mut ctx = LoopCtx {
+                machine: machine.as_mut(),
+                debug: &mut debug,
+                save_path: std::path::Path::new("/nonexistent-dir/quick.save"),
+                screenshot_dir: std::path::Path::new("/nonexistent-dir"),
+                machine_name: "test",
+                movies: &mut movies,
+                overlay: None,
+                notices: &mut notices,
+                debug_socket: false,
+            };
+            s.drain(&mut ctx, false)
+        };
+
+        assert!(rejections.is_empty(), "{rejections:?}");
+        assert_eq!(effects.rewind_steps, 4, "every repeat is counted");
+        assert_eq!(debug.frame_count, before, "the drain moves nothing itself");
+        assert!(
+            effects.applied.is_empty(),
+            "nothing is reported to the debug engine's history until it happens"
+        );
+        let _ = std::fs::remove_dir_all(&movie_dir);
+    }
+
+    /// Rewind moves the machine backward along the timeline the debug engine
+    /// counts, which would leave its replay cursor ahead of the machine. The
+    /// guard is refusal until `phosphor-emulator-restore-cursor-d56m` is
+    /// fixed, and the message has to point at what to use instead.
+    #[test]
+    fn the_debug_socket_refuses_a_rewind() {
+        let mut ctx = live();
+        assert!(enable(&ctx, &SessionCommand::Rewind).is_ok());
+
+        ctx.debug_socket = true;
+        let err = enable(&ctx, &SessionCommand::Rewind).unwrap_err();
+        assert!(err.contains("debug socket"), "{err}");
+        assert!(
+            err.contains("run_to_frame"),
+            "says what to use instead: {err}"
+        );
+    }
+
+    /// A take owns the input stream from power-on, and a rewind mid-take would
+    /// break a movie's flat forward trace. Refused in both directions, like a
+    /// state load, which is the same kind of jump.
+    #[test]
+    fn a_take_refuses_a_rewind() {
+        for mode in [MovieMode::Recording, MovieMode::Replaying] {
+            let mut ctx = live();
+            ctx.mode = mode;
+            let err = enable(&ctx, &SessionCommand::Rewind).unwrap_err();
+            assert!(
+                err.contains("unavailable while"),
+                "{mode:?} must refuse a rewind: {err}"
+            );
+        }
     }
 
     /// Disabled commands return their reason with nothing enqueued or

@@ -62,6 +62,22 @@ pub const REWIND_BUDGET_BYTES: usize = 64 << 20;
 /// reaches it at 6.5 MB and Pac-Man at 751 KB.
 pub const REWIND_MAX_CHECKPOINTS: usize = 120;
 
+/// One checkpoint: a snapshot and the frame its holder counts it at.
+///
+/// The frame is stated by the pusher rather than read off the snapshot, which
+/// an earlier draft of this module did and which was wrong. A `Snapshot`
+/// carries the position of the *session* it was taken from, and a caller need
+/// not be advancing that session's counter: the SDL frontend runs
+/// `machine.run_frame()` directly and keeps its own frame number, so every
+/// snapshot it takes reports frame 0 and a ring ordered by that collapses into
+/// one entry. The snapshot's own position is still what a restore moves, and is
+/// still right for a caller that does drive the session. The ring just does not
+/// assume the two are the same thing.
+struct Checkpoint {
+    frame: u64,
+    snapshot: Snapshot,
+}
+
 /// A bounded ring of checkpoints, oldest first.
 ///
 /// Push a checkpoint per [`CHECKPOINT_INTERVAL`] frames; walk back through them
@@ -69,10 +85,10 @@ pub const REWIND_MAX_CHECKPOINTS: usize = 120;
 pub struct RewindRing {
     /// Checkpoints in increasing frame order, oldest first. Never holds two at
     /// the same frame: [`push`](Self::push) drops forward history first.
-    checkpoints: VecDeque<Snapshot>,
+    checkpoints: VecDeque<Checkpoint>,
     /// The checkpoint at the start of the timeline, held out of the ring so
     /// eviction cannot reach it. See [`pin_start`](Self::pin_start).
-    start: Option<Snapshot>,
+    start: Option<Checkpoint>,
     budget: usize,
     depth: usize,
     /// Bytes held, `start` included. Summed from each checkpoint's own length
@@ -125,25 +141,25 @@ impl RewindRing {
     /// which is reaching the start without an `F5` and a self-test.
     ///
     /// Replaces whatever was pinned, so a rebuild can re-pin without clearing.
-    pub fn pin_start(&mut self, snapshot: Snapshot) {
+    pub fn pin_start(&mut self, frame: u64, snapshot: Snapshot) {
         if let Some(old) = self.start.take() {
-            self.used -= old.len();
+            self.used -= old.snapshot.len();
         }
         self.used += snapshot.len();
-        self.start = Some(snapshot);
+        self.start = Some(Checkpoint { frame, snapshot });
     }
 
-    /// Add a checkpoint, evicting until both limits hold.
+    /// Add a checkpoint taken at `frame`, evicting until both limits hold.
     ///
-    /// Anything already held at or after `snapshot`'s frame is dropped first.
-    /// That is the tape rule: a checkpoint taken after a rewind begins a new
-    /// branch, and the old branch's future is not reachable from it. Doing it
-    /// here rather than trusting the caller means the rule holds however the
-    /// run loop got to this frame.
-    pub fn push(&mut self, snapshot: Snapshot) {
-        self.truncate_from(snapshot.frame());
+    /// Anything already held at or after `frame` is dropped first. That is the
+    /// tape rule: a checkpoint taken after a rewind begins a new branch, and
+    /// the old branch's future is not reachable from it. Doing it here rather
+    /// than trusting the caller means the rule holds however the run loop got
+    /// to this frame.
+    pub fn push(&mut self, frame: u64, snapshot: Snapshot) {
+        self.truncate_from(frame);
         self.used += snapshot.len();
-        self.checkpoints.push_back(snapshot);
+        self.checkpoints.push_back(Checkpoint { frame, snapshot });
         self.evict();
     }
 
@@ -157,29 +173,30 @@ impl RewindRing {
     /// `None`, which is the frontend's cue to stop repeating.
     ///
     /// The checkpoint it returns stays held, so the next call steps back from
-    /// it again.
-    pub fn step_back(&mut self, frame: u64) -> Option<&Snapshot> {
-        let keep = self
-            .checkpoints
-            .iter()
-            .rposition(|c| (c.frame() as u64) < frame);
+    /// it again. The frame comes back with the snapshot, because that frame is
+    /// what the caller's own counter has to be set to.
+    pub fn step_back(&mut self, frame: u64) -> Option<(u64, &Snapshot)> {
+        let keep = self.checkpoints.iter().rposition(|c| c.frame < frame);
         match keep {
             Some(i) => {
                 self.truncate_after_index(i);
-                self.checkpoints.back()
+                self.checkpoints.back().map(|c| (c.frame, &c.snapshot))
             }
             // Nothing in the ring is old enough, so the start is the only
             // place left to go, and only if the machine is not already there.
             None => {
                 self.drop_all_checkpoints();
-                self.start.as_ref().filter(|s| (s.frame() as u64) < frame)
+                self.start
+                    .as_ref()
+                    .filter(|c| c.frame < frame)
+                    .map(|c| (c.frame, &c.snapshot))
             }
         }
     }
 
     /// The pinned start of the timeline, if one was pinned.
-    pub fn start(&self) -> Option<&Snapshot> {
-        self.start.as_ref()
+    pub fn start(&self) -> Option<(u64, &Snapshot)> {
+        self.start.as_ref().map(|c| (c.frame, &c.snapshot))
     }
 
     /// Checkpoints held, the pinned start excluded.
@@ -204,7 +221,7 @@ impl RewindRing {
     /// most of which cannot be rewound into.
     pub fn span_frames(&self) -> u64 {
         match (self.checkpoints.front(), self.checkpoints.back()) {
-            (Some(a), Some(b)) => (b.frame() - a.frame()) as u64,
+            (Some(a), Some(b)) => b.frame.saturating_sub(a.frame),
             _ => 0,
         }
     }
@@ -218,13 +235,13 @@ impl RewindRing {
     }
 
     /// Drop everything held at or after `frame`.
-    fn truncate_from(&mut self, frame: usize) {
+    fn truncate_from(&mut self, frame: u64) {
         while let Some(last) = self.checkpoints.back() {
-            if last.frame() < frame {
+            if last.frame < frame {
                 break;
             }
             let dropped = self.checkpoints.pop_back().expect("just observed");
-            self.used -= dropped.len();
+            self.used -= dropped.snapshot.len();
         }
     }
 
@@ -232,13 +249,13 @@ impl RewindRing {
     fn truncate_after_index(&mut self, i: usize) {
         while self.checkpoints.len() > i + 1 {
             let dropped = self.checkpoints.pop_back().expect("len > i + 1 >= 1");
-            self.used -= dropped.len();
+            self.used -= dropped.snapshot.len();
         }
     }
 
     fn drop_all_checkpoints(&mut self) {
         while let Some(dropped) = self.checkpoints.pop_back() {
-            self.used -= dropped.len();
+            self.used -= dropped.snapshot.len();
         }
     }
 
@@ -256,7 +273,7 @@ impl RewindRing {
             && (self.used > self.budget || self.checkpoints.len() > self.depth)
         {
             let dropped = self.checkpoints.pop_front().expect("len > 1");
-            self.used -= dropped.len();
+            self.used -= dropped.snapshot.len();
         }
     }
 }
@@ -265,9 +282,16 @@ impl RewindRing {
 mod tests {
     use super::*;
 
-    /// A checkpoint of a stated frame and size.
-    fn cp(frame: usize, len: usize) -> Snapshot {
-        Snapshot::for_test(frame, len)
+    /// A snapshot of a stated size, carrying a position that is deliberately
+    /// **not** the frame it gets pushed at.
+    ///
+    /// The ring orders by the frame its pusher states, not by the one inside
+    /// the snapshot, for the reason on [`Checkpoint`]. Giving every snapshot
+    /// the same wrong frame means any regression to reading `snapshot.frame()`
+    /// collapses the ordering and fails the walk-back tests, rather than
+    /// passing because the two happened to agree.
+    fn cp(len: usize) -> Snapshot {
+        Snapshot::for_test(999, len)
     }
 
     /// The budget is enforced in bytes, so a fat machine holds fewer entries
@@ -279,11 +303,11 @@ mod tests {
 
         let mut fat = RewindRing::with_limits(budget, REWIND_MAX_CHECKPOINTS);
         for i in 0..50 {
-            fat.push(cp(i * 30, 2_000));
+            fat.push(i * 30, cp(2_000));
         }
         let mut thin = RewindRing::with_limits(budget, REWIND_MAX_CHECKPOINTS);
         for i in 0..50 {
-            thin.push(cp(i * 30, 500));
+            thin.push(i * 30, cp(500));
         }
 
         assert_eq!(fat.len(), 5, "10,000 bytes holds five 2,000-byte entries");
@@ -300,7 +324,7 @@ mod tests {
         let budget = 4_096;
         let mut ring = RewindRing::with_limits(budget, REWIND_MAX_CHECKPOINTS);
         for i in 0..200 {
-            ring.push(cp(i * 30, 700));
+            ring.push(i * 30, cp(700));
             assert!(
                 ring.used_bytes() <= budget,
                 "over budget after push {i}: {} bytes",
@@ -315,7 +339,7 @@ mod tests {
     fn the_depth_cap_binds_when_the_budget_does_not() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, 10);
         for i in 0..100 {
-            ring.push(cp(i * 30, 6_257));
+            ring.push(i * 30, cp(6_257));
         }
         assert_eq!(ring.len(), 10, "the depth cap binds, not the 64 MB budget");
         assert!(ring.used_bytes() < REWIND_BUDGET_BYTES);
@@ -326,13 +350,13 @@ mod tests {
     #[test]
     fn one_oversized_checkpoint_is_kept_rather_than_evicting_to_empty() {
         let mut ring = RewindRing::with_limits(1_000, REWIND_MAX_CHECKPOINTS);
-        ring.push(cp(0, 5_000));
+        ring.push(0, cp(5_000));
         assert_eq!(ring.len(), 1, "the only checkpoint survives");
         assert_eq!(ring.used_bytes(), 5_000, "and the ring admits it is over");
 
-        ring.push(cp(30, 5_000));
+        ring.push(30, cp(5_000));
         assert_eq!(ring.len(), 1, "the newer one replaces it");
-        assert_eq!(ring.checkpoints.back().expect("one held").frame(), 30);
+        assert_eq!(ring.checkpoints.back().expect("one held").frame, 30);
     }
 
     /// Stepping back walks strictly backward, one checkpoint per call.
@@ -340,15 +364,15 @@ mod tests {
     fn step_back_walks_strictly_backward() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
         for i in 0..5 {
-            ring.push(cp(i * 30, 100));
+            ring.push(i * 30, cp(100));
         }
 
         // From frame 120 (the newest checkpoint's own frame) the first step
         // goes to 90, not to 120: strictly before.
-        assert_eq!(ring.step_back(120).map(Snapshot::frame), Some(90));
-        assert_eq!(ring.step_back(90).map(Snapshot::frame), Some(60));
-        assert_eq!(ring.step_back(60).map(Snapshot::frame), Some(30));
-        assert_eq!(ring.step_back(30).map(Snapshot::frame), Some(0));
+        assert_eq!(ring.step_back(120).map(|(f, _)| f), Some(90));
+        assert_eq!(ring.step_back(90).map(|(f, _)| f), Some(60));
+        assert_eq!(ring.step_back(60).map(|(f, _)| f), Some(30));
+        assert_eq!(ring.step_back(30).map(|(f, _)| f), Some(0));
     }
 
     /// Walking back stops at the start of what is held rather than wrapping or
@@ -356,10 +380,10 @@ mod tests {
     #[test]
     fn step_back_stops_at_the_oldest_checkpoint() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
-        ring.push(cp(0, 100));
-        ring.push(cp(30, 100));
+        ring.push(0, cp(100));
+        ring.push(30, cp(100));
 
-        assert_eq!(ring.step_back(30).map(Snapshot::frame), Some(0));
+        assert_eq!(ring.step_back(30).map(|(f, _)| f), Some(0));
         assert!(
             ring.step_back(0).is_none(),
             "nothing is older than frame 0, so the walk ends"
@@ -372,7 +396,7 @@ mod tests {
     fn stepping_back_discards_forward_history() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
         for i in 0..5 {
-            ring.push(cp(i * 30, 100));
+            ring.push(i * 30, cp(100));
         }
         assert_eq!(ring.len(), 5);
 
@@ -381,7 +405,7 @@ mod tests {
         assert_eq!(ring.used_bytes(), 400, "and its bytes are released");
 
         // Play forward from 90 and checkpoint again: the new branch.
-        ring.push(cp(120, 100));
+        ring.push(120, cp(100));
         assert_eq!(ring.len(), 5);
         assert_eq!(ring.span_frames(), 120);
     }
@@ -393,13 +417,13 @@ mod tests {
     fn a_push_at_a_held_frame_replaces_it_and_its_future() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
         for i in 0..5 {
-            ring.push(cp(i * 30, 100));
+            ring.push(i * 30, cp(100));
         }
-        ring.push(cp(60, 100));
+        ring.push(60, cp(100));
 
         assert_eq!(ring.len(), 3, "frames 0, 30 and the new 60");
         assert_eq!(ring.used_bytes(), 300);
-        assert_eq!(ring.checkpoints.back().expect("held").frame(), 60);
+        assert_eq!(ring.checkpoints.back().expect("held").frame, 60);
     }
 
     /// The start of the timeline survives any amount of play, which a bounded
@@ -407,17 +431,13 @@ mod tests {
     #[test]
     fn the_pinned_start_outlives_eviction() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, 4);
-        ring.pin_start(cp(0, 100));
+        ring.pin_start(0, cp(100));
         for i in 1..50 {
-            ring.push(cp(i * 30, 100));
+            ring.push(i * 30, cp(100));
         }
 
         assert_eq!(ring.len(), 4, "the depth cap evicted the rest");
-        assert_eq!(
-            ring.start().map(Snapshot::frame),
-            Some(0),
-            "but not the start"
-        );
+        assert_eq!(ring.start().map(|(f, _)| f), Some(0), "but not the start");
         assert_eq!(
             ring.used_bytes(),
             500,
@@ -430,15 +450,15 @@ mod tests {
     #[test]
     fn step_back_reaches_the_pinned_start_last() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, 2);
-        ring.pin_start(cp(0, 100));
+        ring.pin_start(0, cp(100));
         for i in 1..20 {
-            ring.push(cp(i * 30, 100));
+            ring.push(i * 30, cp(100));
         }
 
         // Held: frames 540 and 570. Walk back off the end of them.
-        assert_eq!(ring.step_back(570).map(Snapshot::frame), Some(540));
+        assert_eq!(ring.step_back(570).map(|(f, _)| f), Some(540));
         assert_eq!(
-            ring.step_back(540).map(Snapshot::frame),
+            ring.step_back(540).map(|(f, _)| f),
             Some(0),
             "the walk falls through to the pinned start"
         );
@@ -454,8 +474,8 @@ mod tests {
     #[test]
     fn re_pinning_the_start_replaces_rather_than_accumulates() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
-        ring.pin_start(cp(0, 100));
-        ring.pin_start(cp(0, 250));
+        ring.pin_start(0, cp(100));
+        ring.pin_start(0, cp(250));
         assert_eq!(ring.used_bytes(), 250);
     }
 
@@ -464,8 +484,8 @@ mod tests {
     #[test]
     fn clear_releases_the_start_too() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS);
-        ring.pin_start(cp(0, 100));
-        ring.push(cp(30, 100));
+        ring.pin_start(0, cp(100));
+        ring.push(30, cp(100));
         ring.clear();
 
         assert!(ring.is_empty());
@@ -514,8 +534,8 @@ mod tests {
     #[test]
     fn a_zero_depth_still_holds_one() {
         let mut ring = RewindRing::with_limits(REWIND_BUDGET_BYTES, 0);
-        ring.push(cp(0, 100));
-        ring.push(cp(30, 100));
+        ring.push(0, cp(100));
+        ring.push(30, cp(100));
         assert_eq!(ring.len(), 1);
     }
 }

@@ -43,6 +43,7 @@ pub enum HostAction {
     StepFrame,
     ToggleDebugPause,
     MovieRecord,
+    Rewind,
 }
 
 impl HostAction {
@@ -72,6 +73,7 @@ impl HostAction {
             HostAction::StepCycle => "Debugger: step cycle",
             HostAction::StepFrame => "Debugger: step frame",
             HostAction::ToggleDebugPause => "Debugger: pause/run",
+            HostAction::Rewind => "Rewind one checkpoint",
         }
     }
 
@@ -151,11 +153,14 @@ impl HostChord {
 ///   one. Left unbound so a board can claim it.
 /// - `F4` is MAME's decoded-graphics viewer. We have one, but only as the
 ///   `--gfxview` CLI mode, so the key is reserved rather than bound.
-/// - `Shift+F4` is MAME's rewind step. Reserved for the checkpoint-rewind work,
-///   which has not decided between a step and a hold.
 /// - `F9` is frameskip increment in MAME. We do not implement frameskip, so it
 ///   stays unbound.
 /// - `Insert` (fast forward) has no counterpart here.
+///
+/// `Shift+F4` is MAME's rewind step and is [`HostAction::Rewind`] here, which is
+/// both the step and the hold the design asked for: SDL's key autorepeat makes a
+/// held key scrub backward a checkpoint at a time, so it needs no key-up edge
+/// and no repeat timer of ours. `FrameAdvance` already works that way.
 ///
 /// One key is knowingly taken for something else. `F8` is MAME's frameskip
 /// decrement and `Shift+F8` its cheat toggle, neither of which exists here, so
@@ -225,6 +230,11 @@ pub const DEFAULTS: &[(HostAction, HostChord)] = &[
     (HostAction::StepFrame, HostChord::shift(Scancode::F10)),
     (HostAction::ToggleDebugPause, HostChord::bare(Scancode::F8)),
     (HostAction::MovieRecord, HostChord::shift(Scancode::F12)),
+    // Rewind one checkpoint, where MAME puts it. Held down it repeats, which
+    // is the scrub the design asked for, and the repeat comes from SDL's own
+    // key autorepeat rather than a timer of ours: see the dispatch arm in
+    // `emulator.rs`, and `FrameAdvance`, which already works that way.
+    (HostAction::Rewind, HostChord::shift(Scancode::F4)),
     // Service-mode latch: holds the machine's service switch and resets on
     // enable, the way MAME's fake Service Mode DIP did. Bare F2 stays free
     // for boards (see above); the shifted chord cannot shadow one.
@@ -493,6 +503,7 @@ mod tests {
             (HostAction::ToggleProfiler, HostChord::shift(Scancode::F11)),
             (HostAction::Screenshot, HostChord::bare(Scancode::F12)),
             (HostAction::MovieRecord, HostChord::shift(Scancode::F12)),
+            (HostAction::Rewind, HostChord::shift(Scancode::F4)),
         ];
         for (action, chord) in expected {
             assert_eq!(
@@ -514,8 +525,6 @@ mod tests {
             HostChord::bare(Scancode::F2),
             // MAME: decoded-graphics viewer. Ours is the --gfxview CLI mode.
             HostChord::bare(Scancode::F4),
-            // MAME: rewind one checkpoint. Owned by the rewind work.
-            HostChord::shift(Scancode::F4),
             // MAME: frameskip. We have none.
             HostChord::bare(Scancode::F9),
         ] {
