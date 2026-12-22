@@ -1120,7 +1120,7 @@ impl WilliamsBoard {
             }
             MainRegion::IO_BLITTER if (0xCA00..=0xCA07).contains(&addr) => {
                 // The blitter is lifted out of the board while it runs (see
-                // `williams::step_cycle`), so a blit whose destination walked
+                // `step_cycle` in this module), so a blit whose destination walked
                 // into its own registers would write to the placeholder and be
                 // lost. No game does that — dest addresses are video RAM or
                 // SRAM — and this catches it in debug builds if one ever does.
@@ -1739,7 +1739,7 @@ mod tests {
         /// across the join (the board's index 0 is the machine's index 2).
         #[test]
         fn machine_devices_join_cpus_and_board_without_shifting_indices() {
-            let mut sys = crate::joust::JoustSystem::new();
+            let mut sys = crate::williams::joust::JoustSystem::new();
             let names: Vec<&str> = sys.devices().iter().map(|(name, _)| *name).collect();
             assert_eq!(
                 names,
@@ -1797,7 +1797,7 @@ mod tests {
         fn cpu_and_out_of_range_indices_are_ignored() {
             // On the machine, indices 0/1 are CPUs and 99 is out of range;
             // all must no-op rather than hitting a device or panicking.
-            let mut sys = crate::joust::JoustSystem::new();
+            let mut sys = crate::williams::joust::JoustSystem::new();
             sys.write_device_register(0, 0, 0xFF);
             sys.write_device_register(1, 0, 0xFF);
             sys.write_device_register(99, 0, 0xFF);

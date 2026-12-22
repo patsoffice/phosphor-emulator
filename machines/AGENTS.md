@@ -130,7 +130,7 @@ Three rules follow from that default.
 
 - **A whole-frame render needs a comment saying why.** Sampling every layer once
   at the frame boundary is a choice to render a moment the beam never drew, so
-  the reason belongs next to the code. `mcr2.rs`'s `render_frame` is the worked
+  the reason belongs next to the code. `mcr/mcr2.rs`'s `render_frame` is the worked
   example: its scanline index does not map to a framebuffer row and the
   constants that would fix that are inside a custom LSI, so it renders
   whole-frame and says so.
@@ -249,21 +249,21 @@ The CPUs live in the *wrapper*, beside the board, and the wrapper derives `BusDe
 
 Obvious delegation is macro-generated, not hand-written. `impl_board_delegation!(Type, board, TIMING, ...)` expands to `Renderable` + `AudioSource` + `MachineDebug` impls with optional flags (`no_audio`, `vectors`, `overlay_stats`, `orientation`); standalone single-CPU machines use `impl_standalone_debug!`. The boundary is strict: macros may generate obvious delegation and standard save-state/core-metadata methods, but machine-specific behavior (`run_frame`, `reset`, `handle_input`, NVRAM mapping, profiling) belongs in normal trait impls in the machine file — don't widen the macro option language to hide it.
 
-When several games share a board and differ only in what is wired to it (ROMs, inputs, a board variant), the wrapper is one generic type over a game trait, with a `pub type` alias per game: `Williams<G: WilliamsGame>` in `williams_machine.rs` (Joust, Robotron, Sinistar), `Gottlieb<G: GottliebGame>` in `gottlieb_machine.rs` (Q*Bert, Qubes), `Tkg04System<G: Tkg04Game>` in `tkg04_machine.rs` (Donkey Kong, Jr.; the I/O decode that differs is four hooks called from one shared `Bus` impl) and `System1<C: System1Cartridge>` in `atari_system1_machine.rs`. The per-game hooks are trait methods (on the game's input type where it has state of its own), so they monomorphize to direct calls. A game with no state of its own is carried as a `PhantomData<G>` field, which writes nothing and takes no component tag, so converting a positional `{ cpu, board }` wrapper that way keeps its saves loading. The delegation macros emit `impl Trait for $type` with no generics, so call them once per alias in the game's file. The game traits and markers must be `pub` (inside a `pub(crate)` module), because a public alias names them.
+When several games share a board and differ only in what is wired to it (ROMs, inputs, a board variant), the wrapper is one generic type over a game trait, with a `pub type` alias per game: `Williams<G: WilliamsGame>` in `williams/machine.rs` (Joust, Robotron, Sinistar), `Gottlieb<G: GottliebGame>` in `gottlieb_machine.rs` (Q*Bert, Qubes), `Tkg04System<G: Tkg04Game>` in `tkg04_machine.rs` (Donkey Kong, Jr.; the I/O decode that differs is four hooks called from one shared `Bus` impl) and `System1<C: System1Cartridge>` in `atari_system1_machine.rs`. The per-game hooks are trait methods (on the game's input type where it has state of its own), so they monomorphize to direct calls. A game with no state of its own is carried as a `PhantomData<G>` field, which writes nothing and takes no component tag, so converting a positional `{ cpu, board }` wrapper that way keeps its saves loading. The delegation macros emit `impl Trait for $type` with no generics, so call them once per alias in the game's file. The game traits and markers must be `pub` (inside a `pub(crate)` module), because a public alias names them.
 
-See `williams_machine.rs` with `joust.rs` (generic, macro-delegated) and `gridlee.rs` (manual impls) as reference examples.
+See `williams/machine.rs` with `williams/joust.rs` (generic, macro-delegated) and `gridlee.rs` (manual impls) as reference examples.
 
 ## Shared Board Modules
 
 Games sharing hardware use a shared board struct. When adding a new game on existing hardware, use the appropriate board:
 
-- `williams.rs` - Williams 2nd-gen (M6809 + M6800 sound)
+- `williams/board.rs` - Williams 2nd-gen (M6809 + M6800 sound)
 - `namco_pac.rs` - Namco Pac-Man (Z80 + Namco WSG)
 - `namco_galaga.rs` - Namco Galaga (Z80 + Namco audio)
 - `tkg04.rs` - Nintendo TKG-04 (Z80 + I8035 + DMA)
-- `mcr2.rs` - Bally Midway MCR II (Z80 + SSIO + CTC)
+- `mcr/mcr2.rs` - Bally Midway MCR II (Z80 + SSIO + CTC)
 - `mcr_91490.rs` - Bally Midway 91490 5 MHz CPU board with the 91464 Super
-  Video Gen (Z80 + SSIO + CTC); reuses `mcr2.rs`'s graphics decoders and palette
+  Video Gen (Z80 + SSIO + CTC); reuses `mcr/mcr2.rs`'s graphics decoders and palette
   word
 - `atari_dvg.rs` - Atari DVG vector (M6502 + DVG)
 - `gottlieb.rs` - Gottlieb System 80 (I8088 + M6502 sound)
@@ -274,5 +274,5 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
 
 ## Reference Examples
 
-- `williams_machine.rs` and `joust.rs` - Reference for the Board Wrapper Pattern, in its generic form (Williams board)
+- `williams/machine.rs` and `williams/joust.rs` - Reference for the Board Wrapper Pattern, in its generic form (Williams board)
 - `support/simple_system.rs` - Minimal test harnesses: one generic `SimpleSystem<C>` over a flat bus with no I/O devices, plus the `Simple6502System`/`Simple6800System`/`Simple6809System`/`SimpleZ80System`/`SimpleI8035System` aliases and a 32-bit `SimpleSystem32<C>` for 68000-class cores. These replaced the per-CPU `simple*.rs` files; the type names survived the consolidation, the file names did not

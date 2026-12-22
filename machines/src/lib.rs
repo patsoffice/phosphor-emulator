@@ -812,7 +812,7 @@ pub mod gridlee;
 pub mod gyruss;
 pub mod gyruss_sound;
 pub mod irobot;
-pub mod joust;
+
 pub mod lunarba1;
 pub mod lunarlander;
 pub mod lunarlander_sound;
@@ -836,10 +836,10 @@ pub mod qbert;
 pub mod qbertsqubes;
 pub mod quantum;
 pub mod roadrunner;
-pub mod robotron;
+
 pub mod scramble;
 pub mod sega_zaxxon;
-pub mod sinistar;
+
 pub mod skyhook;
 pub mod spaceduel;
 pub mod starwars;
@@ -851,7 +851,7 @@ pub mod tkg04;
 pub(crate) mod tkg04_machine;
 pub mod toobin;
 pub mod williams;
-pub(crate) mod williams_machine;
+
 pub mod xevious;
 pub mod zaxxon;
 pub mod zaxxon_sound;
@@ -869,7 +869,6 @@ pub use foodfight::FoodFightSystem;
 pub use galaxian::GalaxianSystem;
 pub use gridlee::GridleeSystem;
 pub use irobot::IrobotSystem;
-pub use joust::JoustSystem;
 pub use lunarlander::LunarLanderSystem;
 pub use marblemadness::MarbleSystem;
 pub use mario_bros::MarioBrosSystem;
@@ -880,14 +879,15 @@ pub use pacman::PacmanSystem;
 pub use qbert::QbertSystem;
 pub use quantum::QuantumSystem;
 pub use roadrunner::RoadRunnerSystem;
-pub use robotron::RobotronSystem;
 pub use simple_system::{
     Simple6502System, Simple6800System, Simple6809System, SimpleI8035System, SimpleI8088System,
     SimpleSystem, SimpleSystem32, SimpleZ80System,
 };
-pub use sinistar::SinistarSystem;
 pub use skyhook::SkyhookSystem;
 pub use tempest::TempestSystem;
+pub use williams::joust::JoustSystem;
+pub use williams::robotron::RobotronSystem;
+pub use williams::sinistar::SinistarSystem;
 pub use xevious::XeviousSystem;
 
 /// Shared DIP-table validator for machine tests.

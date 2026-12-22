@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn the_header_reads_back_what_save_machine_wrote() {
         use phosphor_core::core::save_state::save_machine;
-        let sys = phosphor_machines::joust::JoustSystem::new();
+        let sys = phosphor_machines::williams::joust::JoustSystem::new();
         let data = save_machine(&sys, "majorhavoc", "mhavoc");
 
         let h = parse_header(&data).unwrap();
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn a_non_default_revision_reads_back_with_its_own_tag() {
         use phosphor_core::core::save_state::save_machine;
-        let sys = phosphor_machines::joust::JoustSystem::new();
+        let sys = phosphor_machines::williams::joust::JoustSystem::new();
         let data = save_machine(&sys, "majorhavoc", "mhavocp");
 
         let h = parse_header(&data).unwrap();

@@ -5,7 +5,7 @@
 
 use phosphor_core::core::machine::{InputConfigurable, MachineCore, Orientation, Renderable};
 use phosphor_machines::SinistarSystem;
-use phosphor_machines::williams;
+use phosphor_machines::williams::board;
 
 #[test]
 fn renders_native_landscape_under_a_declared_rot270() {
@@ -56,7 +56,7 @@ fn boots_and_runs_frames_without_panicking() {
     // Timing advanced by exactly one frame's worth of cycles each frame.
     assert_eq!(
         sys.board.clock(),
-        frames * williams::TIMING.cycles_per_frame(),
+        frames * board::TIMING.cycles_per_frame(),
         "clock should advance one frame of cycles per run_frame"
     );
 

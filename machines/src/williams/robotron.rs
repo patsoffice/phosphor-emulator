@@ -3,11 +3,11 @@ use phosphor_macros::Saveable;
 
 use crate::rom_loader::{RomEntry, RomRegion};
 use crate::set_bit_active_high;
-use crate::williams::{self, WilliamsBoard};
-use crate::williams_machine::{Williams, WilliamsGame, WilliamsInputs};
+use crate::williams::board::{self, WilliamsBoard};
+use crate::williams::machine::{Williams, WilliamsGame, WilliamsInputs};
 
 // Re-export decoder PROM under the game-specific name.
-pub use crate::williams::WILLIAMS_DECODER_PROM as ROBOTRON_DECODER_PROM;
+pub use crate::williams::board::WILLIAMS_DECODER_PROM as ROBOTRON_DECODER_PROM;
 
 // ---------------------------------------------------------------------------
 // Robotron ROM definitions (from MAME williams.cpp)
@@ -312,7 +312,7 @@ impl WilliamsInputs for RobotronInputs {
 /// Robotron 2084 (Williams, 1982) on the shared Williams gen-1 machine.
 pub type RobotronSystem = Williams<Robotron>;
 
-crate::impl_board_delegation!(RobotronSystem, board, williams::TIMING);
+crate::impl_board_delegation!(RobotronSystem, board, board::TIMING);
 crate::impl_board_debug_trace!(RobotronSystem, board);
 
 // ---------------------------------------------------------------------------
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn save_load_round_trip() {
-        use crate::williams::{MainRegion, SoundRegion};
+        use crate::williams::board::{MainRegion, SoundRegion};
 
         let mut sys = RobotronSystem::new();
 

@@ -3,7 +3,7 @@ use phosphor_core::core::machine::{
 };
 use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::m6809::CcFlag;
-use phosphor_machines::joust::JoustSystem;
+use phosphor_machines::williams::joust::JoustSystem;
 
 // =================================================================
 // Machine traits tests
@@ -116,7 +116,7 @@ fn test_render_frame_black_palette() {
 
 #[test]
 fn test_set_input_active_high() {
-    use phosphor_machines::joust::INPUT_P1_LEFT;
+    use phosphor_machines::williams::joust::INPUT_P1_LEFT;
     let mut sys = JoustSystem::new();
 
     // Configure Widget PIA to read Port A data: set DDRA=0 (all input), then CRA.2=1
@@ -147,7 +147,7 @@ fn test_set_input_active_high() {
 
 #[test]
 fn test_set_input_multiple_buttons() {
-    use phosphor_machines::joust::{INPUT_P1_FLAP, INPUT_P1_LEFT};
+    use phosphor_machines::williams::joust::{INPUT_P1_FLAP, INPUT_P1_LEFT};
     let mut sys = JoustSystem::new();
 
     // Set CB2 high to select P1 controls
@@ -185,7 +185,7 @@ fn test_set_input_multiple_buttons() {
 
 #[test]
 fn test_set_input_coin() {
-    use phosphor_machines::joust::INPUT_COIN;
+    use phosphor_machines::williams::joust::INPUT_COIN;
     let mut sys = JoustSystem::new();
 
     // Configure ROM PIA Port A as all input, data select
@@ -210,7 +210,7 @@ fn test_set_input_coin() {
 
 #[test]
 fn test_input_muxing() {
-    use phosphor_machines::joust::{INPUT_P1_RIGHT, INPUT_P2_LEFT};
+    use phosphor_machines::williams::joust::{INPUT_P1_RIGHT, INPUT_P2_LEFT};
     let mut sys = JoustSystem::new();
 
     // Configure Widget PIA Port A as input, data select
@@ -533,8 +533,8 @@ fn test_load_program_rom_slice() {
 
 #[test]
 fn test_load_rom_set_by_name_fallback() {
-    use phosphor_machines::joust::JOUST_PROGRAM_ROM;
     use phosphor_machines::rom_loader::RomSet;
+    use phosphor_machines::williams::joust::JOUST_PROGRAM_ROM;
 
     // Use MAME filenames with test data — CRC32 won't match but
     // load_skip_checksums falls back to name-based matching.

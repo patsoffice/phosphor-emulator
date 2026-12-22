@@ -3,7 +3,7 @@ use phosphor_core::core::machine::{
     InputConfigurable, InputEvent, InputId, MachineCore, Renderable,
 };
 use phosphor_core::cpu::m6809::CcFlag;
-use phosphor_machines::robotron::RobotronSystem;
+use phosphor_machines::williams::robotron::RobotronSystem;
 
 // =================================================================
 // Machine traits tests
@@ -39,7 +39,7 @@ fn test_render_frame_correct_size() {
 
 #[test]
 fn test_move_stick_wiring() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure Widget PIA Port A as all input, data select
@@ -109,7 +109,7 @@ fn test_move_stick_wiring() {
 
 #[test]
 fn test_fire_stick_port_a_wiring() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure Widget PIA Port A as all input, data select
@@ -146,7 +146,7 @@ fn test_fire_stick_port_a_wiring() {
 
 #[test]
 fn test_fire_stick_port_b_wiring() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure Widget PIA Port B as all input, data select
@@ -191,7 +191,7 @@ fn test_fire_stick_port_b_wiring() {
 
 #[test]
 fn test_start_buttons_wiring() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure Widget PIA Port A as all input, data select
@@ -232,7 +232,7 @@ fn test_start_buttons_wiring() {
 
 #[test]
 fn test_coin_wiring() {
-    use phosphor_machines::robotron::INPUT_COIN;
+    use phosphor_machines::williams::robotron::INPUT_COIN;
     let mut sys = RobotronSystem::new();
 
     // Configure ROM PIA Port A as all input, data select
@@ -381,7 +381,7 @@ fn test_reset_masks_interrupts() {
 
 #[test]
 fn test_reset_clears_input_state() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure PIAs for reading
@@ -535,7 +535,7 @@ fn test_default_impl() {
 
 #[test]
 fn test_twin_stick_simultaneous_input() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure both PIA ports as input
@@ -596,7 +596,7 @@ fn test_twin_stick_simultaneous_input() {
 
 #[test]
 fn test_no_mux_required() {
-    use phosphor_machines::robotron::*;
+    use phosphor_machines::williams::robotron::*;
     let mut sys = RobotronSystem::new();
 
     // Configure Widget PIA Port A as input, data select

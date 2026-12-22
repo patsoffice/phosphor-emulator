@@ -42,7 +42,7 @@ use phosphor_core::cpu::m6800::M6800;
 use phosphor_core::cpu::m6809::M6809;
 
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
-use crate::williams::{self, WilliamsBoard, WilliamsBus, WilliamsConfig, WilliamsCpus};
+use crate::williams::board::{self, WilliamsBoard, WilliamsBus, WilliamsConfig, WilliamsCpus};
 
 /// A game on the Williams gen-1 board: what it brings to the shared machine.
 pub trait WilliamsGame {
@@ -235,7 +235,7 @@ impl<G: WilliamsGame> Williams<G> {
     /// (for the debugger, which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (mut cpus, mut bus) = self.split();
-        williams::tick(&mut cpus, &mut bus);
+        board::tick(&mut cpus, &mut bus);
         WilliamsCpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
     }
 
@@ -249,7 +249,7 @@ impl<G: WilliamsGame> Williams<G> {
     pub fn load_rom_set(&mut self, rom_set: &RomSet) -> Result<(), RomLoadError> {
         // Validate the decoder PROMs (shared across gen-1 boards, not yet
         // wired into memory, but required to be present).
-        williams::WILLIAMS_DECODER_PROM.load(rom_set)?;
+        board::WILLIAMS_DECODER_PROM.load(rom_set)?;
         let [banked, program, sound] = G::rom_regions();
         self.board.load_rom_regions(rom_set, banked, program, sound)
     }
@@ -262,12 +262,12 @@ impl<G: WilliamsGame> Default for Williams<G> {
 }
 
 impl<G: WilliamsGame> MachineCore for Williams<G> {
-    crate::machine_core_metadata!(G::MACHINE_ID, williams::TIMING, williams::clock_tree);
+    crate::machine_core_metadata!(G::MACHINE_ID, board::TIMING, board::clock_tree);
 
     fn run_frame(&mut self) {
         self.apply_inputs();
         let (mut cpus, mut bus) = self.split();
-        williams::run_frame(&mut cpus, &mut bus);
+        board::run_frame(&mut cpus, &mut bus);
     }
 
     fn reset(&mut self) {

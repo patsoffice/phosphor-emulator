@@ -20,8 +20,8 @@
 //! cannot read as a pass.
 
 use phosphor_core::core::machine::{FrontendMachine, InputEvent, InputId};
-use phosphor_machines::joust::INPUT_P1_START;
 use phosphor_machines::registry;
+use phosphor_machines::williams::joust::INPUT_P1_START;
 
 mod common;
 

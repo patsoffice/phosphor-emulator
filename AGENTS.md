@@ -46,6 +46,20 @@ refactors like "rewrite this call pattern" or "delete every block of this shape"
 - Apply in place once the diff looks right: add `-U` (update all).
 - Metavariables are `$NAME` (single node) and `$$$NAME` (variadic), e.g.
   `ast-grep run -p 'foo($A, $B)' -r 'bar($A, $B)' -l rust`.
+- **A path rename is not one codemod, and running several in a row can rewrite
+  an earlier one's output.** Renaming `a::x` to `a::b::x` and then `a` to `a::c`
+  turns the first result into `a::c::b::x`, because the second pattern matches
+  the prefix the first just produced. This bit the `williams` move twice in one
+  sitting. Either make each pattern specific enough that it cannot match its own
+  output (rewrite `a::x` and `a::y` by name, never bare `a`), or run the broad
+  pattern first and the narrow ones after. Re-grep between steps: the clobber is
+  obvious in the output and invisible in the exit status.
+- **ast-grep sees code, not tokens inside a macro call.** `foo!(a, b::TIMING)`
+  does not match a path pattern for `b::TIMING`, so a codemod leaves macro
+  arguments untouched the same way it leaves comments and strings untouched.
+  That is the behavior we want from it, but it means a rename needs a follow-up
+  pass over macro invocations, doc comments and intra-doc links. `cargo build`
+  catches the macro arguments; only `cargo doc` catches the links.
 
 Use an exact-match edit (your editor, or an agent's string-replace edit tool,
 with replace-all where needed) for literal single-file substitutions; reach for

@@ -6,8 +6,8 @@ use phosphor_macros::Saveable;
 
 use crate::rom_loader::{RomEntry, RomRegion};
 use crate::set_bit_active_high;
-use crate::williams::{self, WilliamsBoard, WilliamsConfig};
-use crate::williams_machine::{Williams, WilliamsGame, WilliamsInputs};
+use crate::williams::board::{self, WilliamsBoard, WilliamsConfig};
+use crate::williams::machine::{Williams, WilliamsGame, WilliamsInputs};
 
 // ---------------------------------------------------------------------------
 // Sinistar ROM definitions (parent set "sinistar", rev 3). ROMs are matched by
@@ -374,14 +374,14 @@ pub type SinistarSystem = Williams<Sinistar>;
 // same landscape raster as Joust and Robotron and differs from them in the
 // orientation it declares and the aspect that follows from it.
 crate::impl_board_audio!(SinistarSystem, board);
-crate::impl_board_debug!(SinistarSystem, board, williams::TIMING);
+crate::impl_board_debug!(SinistarSystem, board, board::TIMING);
 
 impl Renderable for SinistarSystem {
     /// The board's landscape raster, which is what `render_frame` fills. The
     /// cabinet's rotation is declared rather than baked in, so this is the
     /// native size and the height is the line count.
     fn display_size(&self) -> (u32, u32) {
-        williams::TIMING.display_size()
+        board::TIMING.display_size()
     }
 
     fn display_aspect(&self) -> Option<(u32, u32)> {
@@ -495,8 +495,8 @@ mod tests {
     #[test]
     fn declares_rot270_and_renders_the_board_raster_unrotated() {
         let mut sys = SinistarSystem::new();
-        let sw = williams::TIMING.display_width as usize; // 292
-        let sh = williams::TIMING.display_height as usize; // 240
+        let sw = board::TIMING.display_width as usize; // 292
+        let sh = board::TIMING.display_height as usize; // 240
 
         // Native is the board's landscape raster, so the height is the line
         // count. The portrait cabinet is a declared orientation, not a rotation
@@ -540,9 +540,7 @@ mod tests {
     fn save_load_round_trip() {
         let mut sys = SinistarSystem::new();
         sys.board.write_video_ram(0x200, 0x5C);
-        sys.board
-            .main_map
-            .region_data_mut(williams::MainRegion::Sram)[0x10] = 0x9E;
+        sys.board.main_map.region_data_mut(board::MainRegion::Sram)[0x10] = 0x9E;
         sys.inputs.port_b = 0b0010_0011;
         sys.inputs.dir = 0b0000_0101; // up + left held
 
@@ -553,7 +551,7 @@ mod tests {
 
         assert_eq!(sys2.board.read_video_ram(0x200), 0x5C);
         assert_eq!(
-            sys2.board.main_map.region_data(williams::MainRegion::Sram)[0x10],
+            sys2.board.main_map.region_data(board::MainRegion::Sram)[0x10],
             0x9E
         );
         assert_eq!(sys2.inputs.port_b, 0b0010_0011);
