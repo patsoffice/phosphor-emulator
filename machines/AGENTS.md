@@ -29,6 +29,37 @@ Do not reach for a re-export just because it makes a move smaller. The question
 is whether the directory name carries information; where it does, the path
 should carry it too.
 
+### Board audio goes with its board, not in an audio tree
+
+The 18 board-level audio files (17,897 lines, with `zaxxon_sound.rs` at 4,031
+the largest file in the crate) are **not** collected into an `audio/`
+directory. A sound module files exactly where the thing it models sits in the
+hardware, which is the same rule as everything else here. Settled in
+`phosphor-emulator-cqbc.2` on four measurements:
+
+- **The reusable part is already elsewhere.** `DiscreteCircuit`, the
+  discrete-analog runtime, is in `phosphor-core` at
+  `core/src/device/discrete/mod.rs`. What lives in this crate is per-board
+  wiring of that runtime, which has no more claim to a shared directory than
+  any other per-board code. The argument for an `audio/` tree was to keep the
+  analog modeling legible as one body of work; that is already true, in core.
+- **Ten of fifteen sound modules have a fan-in of one.** `zaxxon_sound` serves
+  `zaxxon` and nothing else, `congo_sound` serves `congo_bongo`, and so on.
+  They are as coupled to their machine as its video code is.
+- **The ones that are shared are shared *boards*.** `atari_regulator_audio` is
+  Atari's Regulator/Audio II PCB 035435, driven by 8 machines;
+  `namco_wsg_output` is the WSG analog stage shared by every board in that
+  family. A shared board module goes at the family level, which is the existing
+  rule and needs no audio-specific exception.
+- **The generated tables are already submodules.** `zaxxon_sound_derived`,
+  `asteroids_sound_derived` and `lunarlander_sound_derived` are `pub(super)`
+  with a fan-in of one, written to sit under their parent. Pooling them
+  elsewhere would mean widening that visibility for nothing.
+
+`tools/sound-compare/targets.toml` remains the place the analog work is
+surveyed as a whole. That is a catalog, and a catalog is the right tool for a
+cross-cutting view: it does not require the files to be neighbors.
+
 ## Adding a New Machine
 
 - Implement the `Bus` trait for whatever the CPU talks *to* — the board, or a small view struct over the board plus the game's bus-visible state — never for the struct that owns the CPU
