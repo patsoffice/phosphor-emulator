@@ -206,6 +206,24 @@ SCROLL_BY   equ 8
 IMGBASE     equ $000000
 IMGWORDS    equ $1000           ; 8 KB / 2
 
+; Hardware display build: -D HWBUILD=1. Off by default, and every block it
+; guards assembles to nothing when off, so the default image cannot drift.
+;
+;   asl -q -o roadrunner_video.p roadrunner_video.asm
+;   asl -q -D HWBUILD=1 -o roadrunner_video_hw.p roadrunner_video.asm
+;
+; THE TWO BUILDS DRAW TEXT THROUGH DIFFERENT FONTS, and only the hardware one is
+; legible. A ROM-less board has no graphics at all, so the CI-safe suite installs
+; a synthetic font (roadrunner_video_timing_test.rs) defining a handful of glyphs
+; at low codes; a real board has the motherboard font ROM 136032.104.f5, which
+; carries plain ASCII across $20-$7F. The default build's TextData is written in
+; the synthetic codes and the hardware build's text in ASCII, and each is
+; meaningless under the other. The RESULT BLOCK is identical either way: the
+; display code below only reads it.
+            ifndef  HWBUILD
+HWBUILD     equ     0
+            endif
+
 ; Work RAM is 400000-401FFF (8 KB, undisplayed). Unlike Williams there is no
 ; video RAM to hide scratch in, and no need: the result block, the variables and
 ; the stack all live here with kilobytes to spare between them.
@@ -887,6 +905,9 @@ SprDone
             bsr     WaitActive          ; the last phase written in its own frame
             move.w  #17,R_PHASE
             move.w  #MAGIC,R_MAGIC
+            if      HWBUILD
+            bra     HwShow              ; never returns: it re-runs via Reset
+            endif
 Spin
             bsr     WaitVblank
             bsr     PetDog
@@ -1133,3 +1154,338 @@ StrayException
 StraySpin
             bsr     PetDog
             bra     StraySpin
+
+            if      HWBUILD
+; ===========================================================================
+; Hardware build: on-screen results and a re-run button (HWBUILD=1 only)
+;
+; After Done publishes the magic word, this renders the 21 result words as hex
+; beside their expectations and polls a start button to re-run. It only READS
+; the result block, so the block stays byte-identical with the tested build;
+; re-running jumps to Reset, which clears the block again, so a wedge still
+; reads as a wedge.
+;
+; NUMBERS, NEVER "PASS": every cell is raw hex, including the magic word and the
+; phase, so a wedged run is legible as one. No meaning rides on color.
+;
+; ONE PAGE, NO PAGING, which is where this departs from the Williams build. The
+; display is 336x240 and an alpha cell is 8x8, so 42 columns by 30 rows of the
+; 64x32 alpha RAM are on screen, and 21 results in two columns of eleven fit
+; with room for a title and a prompt. Williams needed two pages because it draws
+; its own 8x8 font at 2x into a bitmap; here the hardware does the character
+; generation and the whole verdict is visible in one photograph, which is better
+; evidence than two.
+;
+; THE FONT IS THE MOTHERBOARD'S, NOT THE CARTRIDGE'S. 136032.104.f5 at F5 is
+; shared by every System 1 game, and the conformance image replaces the
+; motherboard BIOS at L13/L12, so the font is present on any System 1 board
+; whatever cartridge is seated. Its codes are plain ASCII over $20-$7F: digits
+; at $30-$39 and A-F at $41-$46, read off a sheet of the real ROM with
+; `disasm gfxview --machine roadrunner --region alpha`. TWO CODES ARE TRAPS.
+; Code $20 is a SOLID BLOCK rather than a space, so blanks are code 0, which is
+; also what clearing alpha RAM paints; and codes $01-$1A are a second A-Z
+; alphabet, which is the one the CI-safe suite's synthetic font defines.
+;
+; Button: F60000 bits 0 and 1 are the two start buttons, ACTIVE LOW, so either
+; cabinet's 1P start re-runs. Press and release are each settled over a frame
+; boundary so contact bounce cannot double-trigger. This board needs no PIA
+; setup: F60000 is a plain input port.
+; ===========================================================================
+
+HW_BTN      equ $0003           ; start 1 and start 2 in F60000, ACTIVE LOW
+
+HW_CH_0     equ $30             ; ASCII '0'; 'A'-'F' continue from HW_CH_A
+HW_CH_A     equ $41
+HW_CH_DASH  equ $2D
+HW_CH_SP    equ $0000           ; the blank glyph; $20 is a solid block
+
+AL_STRIDE   equ 64*2            ; bytes per alpha row (64 cells of one word)
+HW_NRES     equ 21              ; result words 0-20
+HW_SPLIT    equ 11              ; left column 0-10, right column 11-20
+; ROW 0 IS NOT USABLE AND NEITHER ARE THE LAST TWO. Rendered under our own
+; compositor the top scanline of a row-0 glyph is already clipped, and a real
+; CRT's overscan eats more than that at every edge, so the layout keeps a row of
+; margin at the top and two at the bottom. Everything lands in rows 1-27.
+HW_TITLEROW equ 1
+HW_HDRROW   equ 3
+HW_ROW0     equ 5               ; first result row
+HW_RSTEP    equ 2               ; a blank row between entries, for a CRT
+HW_COL_L    equ 3
+HW_COL_R    equ 24
+
+; One expectation per result word, in result order. These are the values the
+; harness asserts (roadrunner_video_timing_test.rs); where it asserts a RATIO
+; rather than a value, HwExact marks the entry and the renderer draws "----"
+; instead, because printing a number that could never match is the failure this
+; display exists to avoid.
+HwExpect
+            dc.w    MAGIC               ;  0 R_MAGIC
+            dc.w    17                  ;  1 R_PHASE, the final phase
+            dc.w    0                   ;  2 R_TRAP, no stray exception
+            dc.w    0                   ;  3 R_TRAPV
+            dc.w    STACKTOP>>16        ;  4 R_SSP, high word
+            dc.w    STACKTOP&$FFFF      ;  5 R_SSP, low word
+            dc.w    0                   ;  6 R_CKSUM: see HwExact
+            dc.w    VB_TARGET           ;  7 R_VBCOUNT
+            dc.w    0                   ;  8 R_T1_BLANK    ratio
+            dc.w    0                   ;  9 R_T1_ACTIVE   ratio (the calibration)
+            dc.w    0                   ; 10 R_T1_BLANK2   ratio
+            dc.w    1                   ; 11 R_T2_COUNT
+            dc.w    2                   ; 12 R_T2_HELD
+            dc.w    1                   ; 13 R_T2_VB
+            dc.w    0                   ; 14 R_T3_POLL_A   ratio
+            dc.w    0                   ; 15 R_T3_END_A    ratio
+            dc.w    0                   ; 16 R_T3_POLL_B   ratio
+            dc.w    0                   ; 17 R_T4_CNT      bounded, not fixed
+            dc.w    0                   ; 18 R_T4_FIRST    ratio
+            dc.w    0                   ; 19 R_T5_POLL     ratio
+            dc.w    0                   ; 20 R_TIMEOUT, no wait gave up
+
+; 1 = the entry above carries an exact expectation. The nine ratio entries are
+; the same ones the harness divides by iterations-per-line, and their value on
+; hardware is the measurement itself rather than a match.
+;
+; R_CKSUM IS MARKED DON'T-CARE FOR A DIFFERENT REASON: it is a sum of this
+; image, so an expectation stored inside the image would have to predict its own
+; bytes. The burned EPROM's expected sum is recorded in
+; docs/designs/hardware-conformance.md instead, where it can be computed after
+; the fact rather than circularly.
+HwExact
+            dc.b    1,1,1,1,1,1,0,1,0,0,0,1,1,1,0,0,0,0,0,0,1
+            align   2
+
+HwTitle     dc.b    "ROAD RUNNER VIDEO CONFORMANCE",$FF
+HwHdr       dc.b    "IX EXPT ACTL",$FF
+HwLegend    dc.b    "---- = MEASURED",$FF
+HwPrompt    dc.b    "PRESS START TO RE-RUN",$FF
+            align   2
+
+; ---------------------------------------------------------------------------
+
+HwShow
+            ori.w   #SR_MASKON,sr       ; the measurement is over; IRQ3 is still
+                                        ; armed on the timer entry and has
+                                        ; nothing left to contribute
+            bsr     HwQuiet
+            bsr     HwClear
+            bsr     HwDraw
+
+; Wait for a press, then a release, settling each over a frame so bounce cannot
+; double-trigger. The watchdog is strobed on every pass: this loop is where the
+; board spends the whole visit.
+HwWait
+            bsr     WaitVblank
+            bsr     PetDog
+            bsr     HwBtn
+            beq.s   HwWait              ; nothing down
+            bsr     WaitVblank
+            bsr     PetDog
+            bsr     HwBtn
+            beq.s   HwWait              ; bounce, ignore
+HwRel
+            bsr     WaitVblank
+            bsr     PetDog
+            bsr     HwBtn
+            bne.s   HwRel               ; still held
+            bsr     WaitVblank
+            bsr     PetDog
+            bsr     HwBtn
+            bne.s   HwRel               ; bounce, keep waiting
+            jmp     Reset               ; re-run: the block is cleared again, so
+                                        ; a wedge on the second run reads as one
+
+; Z SET = nothing is pressed. Both bits read high with the buttons up, so the
+; compare against the mask is the test. Clobbers d0.
+HwBtn
+            move.w  SWITCHES,d0
+            andi.w  #HW_BTN,d0
+            cmpi.w  #HW_BTN,d0
+            rts
+
+; Black out every layer but the alpha text. Zeroing the whole palette is what
+; makes this independent of the cartridge: whatever tiles and motion objects the
+; test left behind, and whatever the seated cartridge's tile ROM holds, they
+; draw black on black. Only alpha color 0's three ink pens are lit, so a glyph
+; is white whichever pen its pixels use.
+HwQuiet
+            move.l  d0,-(a7)
+            move.l  a0,-(a7)
+            move.w  #0,XSCROLL
+            move.w  #0,YSCROLL
+            move.w  #0,PRIORITY
+            lea     PAL,a0
+            move.w  #1024-1,d0
+HwPalLp
+            clr.w   (a0)+
+            dbra    d0,HwPalLp
+            bsr     PetDog
+            move.w  #C_WHITE,PAL+$002   ; alpha color 0, pen 1
+            move.w  #C_WHITE,PAL+$004   ; ... pen 2
+            move.w  #C_WHITE,PAL+$006   ; ... pen 3
+            move.l  (a7)+,a0
+            move.l  (a7)+,d0
+            rts
+
+; Clear all 64x32 alpha cells to the blank glyph, not just the visible 42x30: a
+; cell parked off-screen by a different cartridge's overscan would otherwise
+; show up as a stray character.
+HwClear
+            move.l  d0,-(a7)
+            move.l  a0,-(a7)
+            bsr     PetDog
+            lea     ALPHA,a0
+            move.w  #(64*32)-1,d0
+HwClrLp
+            move.w  #HW_CH_SP,(a0)+
+            dbra    d0,HwClrLp
+            bsr     PetDog
+            move.l  (a7)+,a0
+            move.l  (a7)+,d0
+            rts
+
+; Title, two column headers, the 21 entries in two columns, then the legend and
+; the prompt.
+HwDraw
+            movem.l d0-d4/a0-a2,-(a7)
+            lea     HwTitle,a1
+            lea     ALPHA+(HW_TITLEROW*AL_STRIDE)+(6*2),a0
+            bsr     HwStr
+            lea     HwHdr,a1
+            lea     ALPHA+(HW_HDRROW*AL_STRIDE)+(HW_COL_L*2),a0
+            bsr     HwStr
+            lea     HwHdr,a1
+            lea     ALPHA+(HW_HDRROW*AL_STRIDE)+(HW_COL_R*2),a0
+            bsr     HwStr
+
+            moveq   #0,d4               ; result index
+            lea     ALPHA+(HW_ROW0*AL_STRIDE)+(HW_COL_L*2),a2
+HwDrawLp
+            move.l  a2,a0
+            bsr     HwEntry
+            addq.w  #1,d4
+            lea     HW_RSTEP*AL_STRIDE(a2),a2
+            cmpi.w  #HW_SPLIT,d4
+            bne.s   HwDrawChk
+            lea     ALPHA+(HW_ROW0*AL_STRIDE)+(HW_COL_R*2),a2   ; second column
+HwDrawChk
+            cmpi.w  #HW_NRES,d4
+            bne.s   HwDrawLp
+
+            bsr     PetDog
+            ; The legend goes where the right column's twelfth entry would have
+            ; been: there are 21 results, so that slot is free and using it keeps
+            ; the whole layout inside rows 1-27.
+            lea     HwLegend,a1
+            lea     ALPHA+(25*AL_STRIDE)+(HW_COL_R*2),a0
+            bsr     HwStr
+            lea     HwPrompt,a1
+            lea     ALPHA+(27*AL_STRIDE)+(HW_COL_L*2),a0
+            bsr     HwStr
+            movem.l (a7)+,d0-d4/a0-a2
+            rts
+
+; d4 = result word index, a0 = the entry's leftmost alpha cell. Draws
+; "IX EXPT ACTL": the index, its expectation or four dashes, and the measured
+; word. a0 is restored, so the caller keeps the column origin.
+HwEntry
+            movem.l d0-d1/a0-a1,-(a7)
+            move.w  d4,d0
+            bsr     HwDec2              ; DECIMAL, unlike every other number
+            bsr     HwGap               ; here: the index names a result word,
+                                        ; and the source and the design doc both
+                                        ; label those in decimal. An operator
+                                        ; reading "0B" off a photograph would
+                                        ; have to convert, which is friction at
+                                        ; a cabinet and a chance to misread.
+            move.w  d4,d1
+            lea     HwExact,a1
+            tst.b   0(a1,d1.w)
+            beq.s   HwEntNone
+            move.w  d4,d1
+            add.w   d1,d1
+            lea     HwExpect,a1
+            move.w  0(a1,d1.w),d0
+            bsr     HwHex4
+            bra.s   HwEntAct
+HwEntNone
+            bsr     HwDash4
+HwEntAct
+            bsr     HwGap
+            move.w  d4,d1
+            add.w   d1,d1
+            lea     RES,a1
+            move.w  0(a1,d1.w),d0
+            bsr     HwHex4
+            movem.l (a7)+,d0-d1/a0-a1
+            rts
+
+; d0 = value, a0 = cell. Draws the whole word as four hex digits, advancing a0.
+; The leading rotate is what makes the first digit the most significant one.
+HwHex4
+            movem.l d0-d2,-(a7)
+            moveq   #3,d2
+HwHexLp
+            rol.w   #4,d0
+            move.w  d0,d1
+            andi.w  #$000F,d1
+            cmpi.w  #10,d1
+            blt.s   HwHexNum
+            addi.w  #HW_CH_A-10,d1
+            bra.s   HwHexPut
+HwHexNum
+            addi.w  #HW_CH_0,d1
+HwHexPut
+            move.w  d1,(a0)+
+            dbra    d2,HwHexLp
+            movem.l (a7)+,d0-d2
+            rts
+
+; d0 = 0-99, a0 = cell. Draws two decimal digits, advancing a0. DIVU wants a
+; clean long, and leaves the quotient in the low word and the remainder in the
+; high one.
+HwDec2
+            movem.l d0-d2,-(a7)
+            andi.l  #$0000FFFF,d0
+            divu    #10,d0
+            move.w  d0,d1               ; tens
+            swap    d0
+            move.w  d0,d2               ; units
+            addi.w  #HW_CH_0,d1
+            move.w  d1,(a0)+
+            addi.w  #HW_CH_0,d2
+            move.w  d2,(a0)+
+            movem.l (a7)+,d0-d2
+            rts
+
+HwGap
+            move.w  #HW_CH_SP,(a0)+
+            rts
+
+HwDash4
+            move.l  d0,-(a7)
+            moveq   #3,d0
+HwDashLp
+            move.w  #HW_CH_DASH,(a0)+
+            dbra    d0,HwDashLp
+            move.l  (a7)+,d0
+            rts
+
+; a1 = $FF-terminated ASCII, a0 = first cell. A space in the source becomes code
+; 0 rather than $20, which in this font is a solid block.
+HwStr
+            move.l  d0,-(a7)
+HwStrLp
+            move.b  (a1)+,d0
+            cmpi.b  #$FF,d0
+            beq.s   HwStrEnd
+            andi.w  #$00FF,d0
+            cmpi.w  #$20,d0
+            bne.s   HwStrPut
+            moveq   #0,d0
+HwStrPut
+            move.w  d0,(a0)+
+            bra.s   HwStrLp
+HwStrEnd
+            move.l  (a7)+,d0
+            rts
+            endif

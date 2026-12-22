@@ -41,6 +41,16 @@ mod common;
 /// so the two cannot drift.
 const PROGRAM: &[u8] = include_bytes!("roms/roadrunner_video.bin");
 
+/// The same source assembled with `-D HWBUILD=1`: the image to burn for a
+/// hardware run, which renders the result block on screen and re-runs on a start
+/// button. See `phosphor-emulator-9sr9.3` and
+/// `docs/designs/hardware-conformance.md`.
+///
+/// It is **not** the image the conformance assertions run against. Everything
+/// above the display code is shared, and the result block is identical, but only
+/// the default build is what MAME is cross-checked against.
+const PROGRAM_HW: &[u8] = include_bytes!("roms/roadrunner_video_hw.bin");
+
 /// Where the image is poked, and where the 68000 looks for its reset vectors.
 const LOAD_ADDR: u32 = 0x00_0000;
 /// The `p2bin -r` window, and therefore the range the program checksums.
@@ -1450,6 +1460,191 @@ fn mame_agrees_about_every_signal_the_rom_measures() {
 }
 
 // ---------------------------------------------------------------------------
+// The hardware display build (-D HWBUILD=1)
+// ---------------------------------------------------------------------------
+//
+// These assert the CODES written into alpha RAM, not pixels, and that is the
+// whole contract worth testing here. A ROM-less board has no font, so this
+// suite installs a synthetic one that defines a handful of low codes; the
+// hardware build writes ASCII, which that font does not define. Rendering it in
+// CI would therefore prove nothing about what a cabinet shows, while the codes
+// are exactly what the real motherboard font turns into glyphs.
+//
+// What makes the codes trustworthy is `machines/src/atari_system1.rs`'s
+// `alpha_hex_code`, read off a sheet of the genuine ROM
+// (`disasm gfxview --machine roadrunner --region alpha`).
+
+/// Alpha RAM, and the visible window inside it.
+const ALPHA: u32 = 0x00A0_3000;
+
+/// Run the hardware build and return its alpha RAM, one `u16` per cell.
+fn run_hw() -> Vec<u16> {
+    let mut sys = RoadRunnerSystem::new();
+    sys.board.load_alpha(&font_rom());
+    sys.board.load_gfx(&prom(), &tile_rom());
+    let mut m: Box<dyn FrontendMachine> = Box::new(sys);
+    common::load_and_reset(&mut *m, MACHINE, PROGRAM_HW, LOAD_ADDR);
+
+    // The display is drawn straight after the magic word, so give it a couple of
+    // extra frames to finish rather than reading mid-draw.
+    let mut drawn = 0;
+    for _ in 0..MAX_FRAMES {
+        m.run_frame();
+        if word(&*m, R_MAGIC) == MAGIC {
+            drawn += 1;
+            if drawn == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        word(&*m, R_MAGIC),
+        MAGIC,
+        "the hardware build should reach the same completion as the default one; \
+         phase {}, trap {:#06X}",
+        word(&*m, R_PHASE),
+        word(&*m, R_TRAP)
+    );
+
+    (0..64 * 32)
+        .map(|i| {
+            let a = ALPHA + i * 2;
+            u16::from_be_bytes([peek(&*m, a), peek(&*m, a + 1)])
+        })
+        .collect()
+}
+
+/// Read `len` cells from (row, col) back as text, mapping the font's ASCII codes
+/// to characters and code 0 to a space.
+fn cells(alpha: &[u16], row: usize, col: usize, len: usize) -> String {
+    (0..len)
+        .map(|i| match alpha[row * 64 + col + i] & 0x3FF {
+            0 => ' ',
+            c @ 0x20..=0x7E => c as u8 as char,
+            c => panic!(
+                "cell ({row},{}) holds {c:#05X}, which is not a character",
+                col + i
+            ),
+        })
+        .collect()
+}
+
+/// The display puts every result word on screen with its expectation beside it.
+///
+/// Indices 0-10 run down the left column and 11-20 down the right, two rows
+/// apart so a photograph of a CRT stays legible.
+#[test]
+fn the_hardware_build_draws_every_result_with_its_expectation() {
+    let alpha = run_hw();
+
+    assert_eq!(cells(&alpha, 1, 6, 29), "ROAD RUNNER VIDEO CONFORMANCE");
+    assert_eq!(cells(&alpha, 3, 3, 12), "IX EXPT ACTL");
+    assert_eq!(cells(&alpha, 3, 24, 12), "IX EXPT ACTL");
+
+    // Index 0 is the magic word: its expectation and its measurement are both
+    // 5A5A, which is also the proof the renderer reads the live block.
+    assert_eq!(cells(&alpha, 5, 3, 12), "00 5A5A 5A5A");
+    // Index 1 is the final phase, 17 decimal.
+    assert_eq!(cells(&alpha, 7, 3, 12), "01 0011 0011");
+    // Index 4-5 are the stack pointer the CPU was handed, as two words.
+    assert_eq!(cells(&alpha, 13, 3, 12), "04 0040 0040");
+    assert_eq!(cells(&alpha, 15, 3, 12), "05 1F00 1F00");
+    // Index 7 is the vblank ride, 16 decimal.
+    assert_eq!(cells(&alpha, 19, 3, 12), "07 0010 0010");
+
+    // The right column starts at index 11, the first IRQ4 count.
+    assert_eq!(cells(&alpha, 5, 24, 12), "11 0001 0001");
+    assert_eq!(cells(&alpha, 7, 24, 12), "12 0002 0002");
+    assert_eq!(cells(&alpha, 9, 24, 12), "13 0001 0001");
+    // Index 20 is the timeout marker, last in the right column.
+    assert_eq!(cells(&alpha, 23, 24, 12), "20 0000 0000");
+
+    assert_eq!(cells(&alpha, 25, 24, 15), "---- = MEASURED");
+    assert_eq!(cells(&alpha, 27, 3, 21), "PRESS START TO RE-RUN");
+}
+
+/// The burned image's checksum is what the operator checks index 6 against.
+///
+/// Index 6 carries no expectation inside the ROM, because a sum of the image
+/// stored in the image would have to predict its own bytes. The value therefore
+/// lives in `docs/designs/hardware-conformance.md` instead, and this is what
+/// stops that number going stale: edit the hardware build and this fails,
+/// naming the new sum to copy across.
+///
+/// It is also the EPROM check. A burn that dropped or doubled a byte shows a
+/// different number here than the one on screen at the cabinet.
+#[test]
+fn the_hardware_image_checksums_to_the_value_the_design_doc_records() {
+    const RECORDED: u16 = 0x0C90;
+    let actual = PROGRAM_HW
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0u16, |acc, w| acc.wrapping_add(u16::from_be_bytes(*w)));
+    assert_eq!(
+        actual, RECORDED,
+        "the hardware image now sums to {actual:#06X}; update the burn-check \
+         value in docs/designs/hardware-conformance.md to match"
+    );
+}
+
+/// A measured quantity draws dashes where its expectation would go.
+///
+/// Nine of the twenty-one results are ratios the harness divides by
+/// iterations-per-line, and one (the image checksum) is a sum of the image that
+/// would have to predict its own bytes. Printing a number for any of them would
+/// be a value that can never match, which is the exact failure this display is
+/// built to avoid, so they get `----` and their measurement.
+#[test]
+fn a_measured_result_draws_dashes_rather_than_an_expectation() {
+    let alpha = run_hw();
+
+    // Index 6, the checksum: dashes, and a measurement that is not zero.
+    let cksum = cells(&alpha, 17, 3, 12);
+    assert_eq!(
+        &cksum[..8],
+        "06 ---- ",
+        "the checksum carries no fixed value"
+    );
+    assert_ne!(&cksum[8..], "0000", "but it is still measured and shown");
+
+    // Index 9, the active-display calibration: the count every ratio divides by.
+    let active = cells(&alpha, 23, 3, 12);
+    assert_eq!(&active[..8], "09 ---- ");
+    assert_ne!(&active[8..], "0000");
+
+    // And the entries either side of the split keep their columns.
+    assert_eq!(cells(&alpha, 25, 3, 8), "10 ---- ");
+    assert_eq!(cells(&alpha, 11, 24, 8), "14 ---- ");
+}
+
+/// Everything the display draws sits inside the margin it claims.
+///
+/// Alpha RAM is 64x32 and the display is 336x240, so columns past 41 and rows
+/// past 29 are written but never seen. The layout keeps a further row of margin
+/// at the top and two at the bottom, because under our own compositor the top
+/// scanline of a row-0 glyph is already clipped and a CRT's overscan eats more
+/// at every edge. This is the test that a later edit cannot quietly spend that
+/// margin: the renderer clears all 2048 cells first, so anything outside the
+/// band is something this build drew.
+#[test]
+fn the_hardware_display_stays_inside_its_margin() {
+    let alpha = run_hw();
+    for row in 0..32 {
+        for col in 0..64 {
+            let c = alpha[row * 64 + col] & 0x3FF;
+            if c == 0 {
+                continue;
+            }
+            assert!(
+                (1..=27).contains(&row) && col < 42,
+                "cell ({row},{col}) holds {c:#05X}, outside rows 1-27 / columns 0-41"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The committed binary cannot drift from its source
 // ---------------------------------------------------------------------------
 
@@ -1470,14 +1665,27 @@ fn the_committed_binary_matches_its_source() {
     common::assert_binary_matches_source(
         "roadrunner_video.asm",
         "roadrunner_video",
-        &[common::Image {
-            committed: PROGRAM,
-            name: "roadrunner_video.bin",
-            base: LOAD_ADDR,
-            len: IMAGE_LEN,
-            fill: 0xA5,
-            define: None,
-        }],
+        &[
+            common::Image {
+                committed: PROGRAM,
+                name: "roadrunner_video.bin",
+                base: LOAD_ADDR,
+                len: IMAGE_LEN,
+                fill: 0xA5,
+                define: None,
+            },
+            // The hardware-display build, which shares every line of the source
+            // with the image above. A source edit that only breaks one of them
+            // is exactly what a single-image guard would miss.
+            common::Image {
+                committed: PROGRAM_HW,
+                name: "roadrunner_video_hw.bin",
+                base: LOAD_ADDR,
+                len: IMAGE_LEN,
+                fill: 0xA5,
+                define: Some("HWBUILD=1"),
+            },
+        ],
     );
 }
 

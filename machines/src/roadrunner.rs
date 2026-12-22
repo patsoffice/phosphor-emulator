@@ -20,12 +20,13 @@ use phosphor_core::core::machine::{
 };
 use phosphor_core::device::adc0809::Adc0809;
 
-use crate::atari_system1::AtariSystem1Board;
+use crate::atari_system1::{ALPHA_LAYOUT, ALPHA_TILE_COUNT, AtariSystem1Board};
 use crate::atari_system1_machine::{
     INPUT_COIN, INPUT_SERVICE, INPUT_START1, INPUT_START2, System1, System1Cartridge, System1Ports,
     impl_system1_delegation,
 };
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
+use crate::gfx_registry::GfxRegion;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 
 // ---------------------------------------------------------------------------
@@ -767,6 +768,30 @@ inventory::submit! {
         org: 0x8000,
         size: 0x8000,
         load: |rs| ROADRUNNER_SOUND_ROM.load(rs).map(|v| v[0x8000..0x10000].to_vec()),
+    }
+}
+
+// The motherboard alpha font, viewable with `disasm gfxview --region alpha`.
+//
+// Registered because the hardware build of the video conformance ROM
+// (`machines/tests/roms/roadrunner_video.asm`, `HWBUILD=1`) renders its results
+// as text through this font, and the character codes it writes are a property of
+// these ROM bytes rather than anything the program can assert. A sheet of the
+// font is how those codes are checked by eye; `alpha_hex_code` in
+// `atari_system1.rs` records what the check found.
+//
+// No color PROM: System 1 drives color from the RAM palette, so the viewer falls
+// back to a grayscale ramp, which is what the pen indices mean here.
+inventory::submit! {
+    GfxRegion {
+        machine: "roadrunner",
+        region: "alpha",
+        count: ALPHA_TILE_COUNT as u32,
+        width: 8,
+        height: 8,
+        layout: &ALPHA_LAYOUT,
+        load: |rs| ROADRUNNER_ALPHA_ROM.load(rs),
+        palette: None,
     }
 }
 

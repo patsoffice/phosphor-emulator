@@ -128,7 +128,7 @@ pub enum Region {
 /// 8×8 2bpp alpha tiles. The two bitplanes sit at bit offsets 0 and 4 within
 /// each 16-bit row, MSB-first; `decode_gfx` wants LSB-first (entry 0 = pen bit
 /// 0), so the plane list is reversed to `{4, 0}`.
-const ALPHA_LAYOUT: GfxLayout<'static> = GfxLayout {
+pub const ALPHA_LAYOUT: GfxLayout<'static> = GfxLayout {
     plane_offsets: &[4, 0],
     x_offsets: &[0, 1, 2, 3, 8, 9, 10, 11],
     y_offsets: &[0, 16, 32, 48, 64, 80, 96, 112],
@@ -137,6 +137,36 @@ const ALPHA_LAYOUT: GfxLayout<'static> = GfxLayout {
 
 /// Number of 8×8 alpha tiles in the font ROM (0x2000 / 16 bytes per tile).
 pub const ALPHA_TILE_COUNT: usize = 512;
+
+/// Alpha character code for the blank glyph, which is also what clearing alpha
+/// RAM to zero paints.
+///
+/// Note that `0x20` is *not* a space in this font: it is a solid block. Code
+/// zero is the only blank.
+pub const ALPHA_BLANK: u16 = 0x000;
+
+/// Alpha character code for hex digit `n` (0-15) in the motherboard font.
+///
+/// The font (`136032.104.f5`, shared by every System 1 cartridge) carries plain
+/// ASCII across `0x20-0x7F`, so digits sit at `0x30-0x39` and `A-F` at
+/// `0x41-0x46`. Read off a sheet of the real ROM with
+/// `disasm gfxview --machine roadrunner --region alpha`; the codes are a
+/// property of those ROM bytes and nothing in software can assert them, which is
+/// why they are recorded here rather than derived.
+///
+/// Codes `0x01-0x1A` are a *second* A-Z alphabet, which is the trap this
+/// constant exists to avoid: the CI-safe conformance suite installs a synthetic
+/// font that defines only the low codes, so a string written in the low alphabet
+/// is legible in CI and meaningless on hardware, and one written in ASCII is the
+/// other way round. See `machines/tests/roms/roadrunner_video.asm`.
+pub const fn alpha_hex_code(n: u8) -> u16 {
+    debug_assert!(n < 16);
+    if n < 10 {
+        0x30 + n as u16
+    } else {
+        0x41 + (n - 10) as u16
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Playfield / motion-object GFX decode (PROM-driven bank + bpp selection)

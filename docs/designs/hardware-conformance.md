@@ -154,7 +154,66 @@ Filed under `phosphor-emulator-9sr9`:
    reviewed. The MAME screenshot cross-check was not run (no `mame` binary in
    this environment), so it stays open for whoever has one. Burn
    `machines/tests/roms/williams_video_hw.bin`, linked at `$D000`.
-3. `9sr9.3` Road Runner the same, using the cartridge font.
+3. `9sr9.3` Road Runner the same: **done**. One source behind `-D HWBUILD=1`,
+   drift guard covering both images, four display tests green, and the result
+   screen rendered under our emulator with the genuine font and reviewed. Burn
+   `machines/tests/roms/roadrunner_video_hw.bin`, a flat 8 KB at `0x000000`.
 
-The order is deliberate: (1) is research and cheap, and (2) is the board we have
-schematics for and the simplest display path.
+The order was deliberate: (1) is research and cheap, and (2) is the board we
+have schematics for and the simplest display path.
+
+### The Road Runner hardware display
+
+One page, no paging, which is where it departs from Williams. The display is
+336x240 and an alpha cell is 8x8, so 42 columns by 30 rows of the 64x32 alpha
+RAM are on screen, and 21 results in two columns of eleven fit with a title and
+a prompt. Williams needed two pages because it draws its own font at 2x into a
+bitmap; here the hardware does the character generation and the whole verdict is
+one photograph, which is better evidence than two.
+
+The layout keeps a row of margin at the top and two at the bottom. Rendered
+under our own compositor the top scanline of a row-0 glyph is already clipped,
+and a CRT's overscan eats more at every edge;
+`the_hardware_display_stays_inside_its_margin` is what stops a later edit
+spending that margin.
+
+**The font is the motherboard's, not the cartridge's.** `136032.104.f5` at F5 is
+shared by every System 1 game, so it is present whatever cartridge is seated,
+and the conformance image replaces the BIOS at L13/L12 rather than anything on
+the cartridge. Its codes are plain ASCII over `0x20-0x7F`: digits at
+`0x30-0x39`, `A-F` at `0x41-0x46`. Read them off a sheet of the real ROM with:
+
+```bash
+cargo run -p phosphor-disasm --bin disasm -- gfxview \
+    --machine roadrunner --region alpha --cols 16 --scale 4 /path/to/roms
+```
+
+Two codes are traps, and both are recorded in `machines/src/atari_system1.rs`
+beside `alpha_hex_code`. Code `0x20` is a **solid block** rather than a space,
+so blanks are code 0, which is also what clearing alpha RAM paints. And codes
+`0x01-0x1A` are a **second A-Z alphabet**, which is the one the CI-safe suite's
+synthetic font defines: a string written in the low alphabet is legible in CI
+and meaningless on hardware, and one written in ASCII is the other way round.
+That asymmetry is why the display tests assert the character codes written into
+alpha RAM rather than pixels. Rendering in CI would prove nothing about what a
+cabinet shows, because CI has no real font to render through.
+
+**Nine of the twenty-one results draw `----` instead of an expectation.** They
+are the ratios the harness divides by iterations-per-line, whose value on
+hardware is the measurement rather than a match. A tenth, the image checksum at
+index 6, is a sum of the image and so cannot carry an expectation stored inside
+that image. Its value for the committed build is **`0x0C90`**, pinned by
+`the_hardware_image_checksums_to_the_value_the_design_doc_records` so this number
+cannot go stale; it is also the EPROM check, since a burn that dropped or
+doubled a byte shows a different number on screen.
+
+The button is `F60000` bits 0 and 1, the two start buttons, **active low**, so
+either cabinet's 1P start re-runs. A re-run jumps to the reset entry, which
+clears the result block again, so a wedge on the second run still reads as a
+wedge. There is no PIA to set up: `F60000` is a plain input port, which is the
+one way this board is easier than Williams.
+
+Before drawing, the build zeroes the whole 1024-entry palette and lights only
+alpha color 0's three ink pens. That is what makes the display independent of
+the seated cartridge: whatever tiles and motion objects are left over, and
+whatever the cartridge's tile ROM holds, they draw black on black.
