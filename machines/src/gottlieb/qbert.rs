@@ -1,7 +1,7 @@
 //! Q*Bert (1982, Gottlieb) — Gottlieb System 80 (GG-III) platform.
 //!
 //! The game's ROMs and its control and DIP tables, on the machine Q*Bert's
-//! Qubes shares (`gottlieb_machine`). This file also holds the board's `Bus`
+//! Qubes shares ([`machine`](super::machine)). This file also holds the board's `Bus`
 //! implementation for the main I8088's memory map, which both games decode.
 
 use phosphor_core::core::bus::InterruptState;
@@ -13,8 +13,8 @@ use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::gfx::GfxLayout;
 
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::gottlieb::{self, GottliebBoard};
-use crate::gottlieb_machine::{
+use crate::gottlieb::board::{self, GottliebBoard};
+use crate::gottlieb::machine::{
     Gottlieb, GottliebGame, GottliebRoms, INPUT_COIN1, INPUT_COIN2, INPUT_DOWN, INPUT_LEFT,
     INPUT_RIGHT, INPUT_SERVICE, INPUT_START1, INPUT_START2, INPUT_UP,
 };
@@ -129,7 +129,7 @@ static QBERT_VOTRAX_ROM: RomRegion = RomRegion {
 // Input definitions
 // ---------------------------------------------------------------------------
 
-// The control ids are shared with Qubes and live in `gottlieb_machine`.
+// The control ids are shared with Qubes and live in `machine`.
 
 /// Typed logical controls. `InputId`s reuse the `INPUT_*` numbering; default
 /// bindings mirror the legacy name-matched defaults.
@@ -379,9 +379,8 @@ impl Bus for GottliebBoard {
     /// window is applied on the clock the CPU asks in. Transcribed, with what
     /// the drawing does not settle, in `docs/schematics/qbert-playfield-buffer.md`.
     fn memory_ready(&self, _master: BusMaster, addr: u32) -> bool {
-        let h = self.clock % gottlieb::TIMING.cycles_per_scanline;
-        let v =
-            self.clock / gottlieb::TIMING.cycles_per_scanline % gottlieb::TIMING.total_scanlines;
+        let h = self.clock % board::TIMING.cycles_per_scanline;
+        let v = self.clock / board::TIMING.cycles_per_scanline % board::TIMING.total_scanlines;
         match addr & 0xF800 {
             0x3000 => (254..318).contains(&h),
             0x3800 => !(240..248).contains(&v),
@@ -393,9 +392,9 @@ impl Bus for GottliebBoard {
         match target {
             BusMaster::Cpu(0) => {
                 // VBLANK NMI: asserted during blanking period (scanlines 240-255)
-                let scanline = self.clock / gottlieb::TIMING.cycles_per_scanline
-                    % gottlieb::TIMING.total_scanlines;
-                let in_vblank = scanline >= gottlieb::VISIBLE_LINES;
+                let scanline =
+                    self.clock / board::TIMING.cycles_per_scanline % board::TIMING.total_scanlines;
+                let in_vblank = scanline >= board::VISIBLE_LINES;
                 InterruptState {
                     nmi: in_vblank,
                     ..Default::default()
@@ -413,7 +412,7 @@ impl Bus for GottliebBoard {
 crate::impl_board_delegation!(
     QbertSystem,
     board,
-    gottlieb::TIMING,
+    board::TIMING,
     orientation,
     overlay_stats
 );
@@ -559,7 +558,7 @@ inventory::submit! {
 // Graphics viewer regions
 // ---------------------------------------------------------------------------
 
-/// The sprite decode `gottlieb::decode_gfx` builds at load time, restated as a
+/// The sprite decode `board::decode_gfx` builds at load time, restated as a
 /// `'static` layout for `disasm gfxview`.
 ///
 /// The plane offsets there are computed from the ROM length (`(3 - p) * len/4 *
@@ -598,7 +597,7 @@ inventory::submit! {
         count: 256, // 0x2000 bytes / 32 bytes per 8x8 4bpp tile
         width: 8,
         height: 8,
-        layout: &gottlieb::GOTTLIEB_TILE_LAYOUT,
+        layout: &board::GOTTLIEB_TILE_LAYOUT,
         load: |rs| QBERT_TILE_ROM.load(rs),
         palette: None,
     }
@@ -620,7 +619,7 @@ mod tests {
     #[test]
     fn rdy1_holds_object_ram_outside_hblank_and_the_playfield_during_its_dma() {
         let mut board = GottliebBoard::new();
-        let line = gottlieb::TIMING.cycles_per_scanline;
+        let line = board::TIMING.cycles_per_scanline;
         let mut ready_at = |v: u64, h: u64, addr: u32| {
             board.clock = v * line + h;
             board.memory_ready(BusMaster::Cpu(0), addr)
@@ -702,9 +701,9 @@ mod tests {
         let mut sys = QbertSystem::new();
 
         // Set known state
-        sys.board.map.region_data_mut(gottlieb::Region::Nvram)[0x100] = 0xAA;
-        sys.board.map.region_data_mut(gottlieb::Region::Ram)[0x50] = 0xBB;
-        sys.board.map.region_data_mut(gottlieb::Region::VideoRam)[0x10] = 0xCC;
+        sys.board.map.region_data_mut(board::Region::Nvram)[0x100] = 0xAA;
+        sys.board.map.region_data_mut(board::Region::Ram)[0x50] = 0xBB;
+        sys.board.map.region_data_mut(board::Region::VideoRam)[0x10] = 0xCC;
         sys.board.palette_ram[0] = 0x55;
         sys.board.clock = 50_000;
         sys.board.watchdog_counter = 42;
@@ -720,15 +719,12 @@ mod tests {
 
         // Verify
         assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::Nvram)[0x100],
+            sys2.board.map.region_data(board::Region::Nvram)[0x100],
             0xAA
         );
+        assert_eq!(sys2.board.map.region_data(board::Region::Ram)[0x50], 0xBB);
         assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::Ram)[0x50],
-            0xBB
-        );
-        assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::VideoRam)[0x10],
+            sys2.board.map.region_data(board::Region::VideoRam)[0x10],
             0xCC
         );
         assert_eq!(sys2.board.palette_ram[0], 0x55);
@@ -891,12 +887,12 @@ mod tests {
     fn the_fast_path_never_disagrees_with_the_full_decode() {
         let mut sys = QbertSystem::new();
         for (region, key) in [
-            (gottlieb::Region::Nvram, 0x5Au8),
-            (gottlieb::Region::Ram, 0xA5),
-            (gottlieb::Region::SpriteRam, 0x3C),
-            (gottlieb::Region::VideoRam, 0xC3),
-            (gottlieb::Region::CharRam, 0x69),
-            (gottlieb::Region::ProgramRom, 0x96),
+            (board::Region::Nvram, 0x5Au8),
+            (board::Region::Ram, 0xA5),
+            (board::Region::SpriteRam, 0x3C),
+            (board::Region::VideoRam, 0xC3),
+            (board::Region::CharRam, 0x69),
+            (board::Region::ProgramRom, 0x96),
         ] {
             for (i, b) in sys.board.map.region_data_mut(region).iter_mut().enumerate() {
                 *b = fill(i, key);
@@ -931,7 +927,7 @@ mod tests {
         for (i, b) in sys
             .board
             .map
-            .region_data_mut(gottlieb::Region::SpriteRam)
+            .region_data_mut(board::Region::SpriteRam)
             .iter_mut()
             .enumerate()
         {

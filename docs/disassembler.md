@@ -130,7 +130,7 @@ For a `raw`/`rom` dump of a banked image, use `--org` to set the window base and
 
 `gfxview` decodes a machine's tile/sprite GFX ROM region into a PNG sheet, using
 the same bit-plane layout and color PROM the runtime renderer uses (both come
-from the [`gfx_registry`](../machines/src/gfx_registry.rs)), so the sheet is what
+from the [`gfx_registry`](../machines/src/support/gfx_registry.rs)), so the sheet is what
 the machine actually draws with — a fast way to confirm a planar decode and
 palette before wiring up rendering.
 
@@ -545,7 +545,7 @@ through the switches one instruction at a time.
 ## Adding a machine to `machine` mode
 
 `machine` mode is backed by the disasm registry in
-[`machines/src/disasm_registry.rs`](../machines/src/disasm_registry.rs). Only
+[`machines/src/support/disasm_registry.rs`](../machines/src/support/disasm_registry.rs). Only
 machines that register regions appear there (Mario Bros and Crystal Castles are
 seeded). To expose a new machine's code ROMs, add one `inventory::submit!` per
 region next to the machine's ROM definitions — see the flat `DisasmRegion`

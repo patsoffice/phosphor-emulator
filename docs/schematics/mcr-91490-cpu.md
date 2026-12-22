@@ -4,7 +4,7 @@ The CPU board under Tapper (and, per the board-stack lists, Discs of Tron and
 Demolition Derby). It replaces MCR II's Super CPU `A084-90010`; the Super Sound
 I/O behind it is unchanged. What is read here is the part of the board the
 emulation's timing rests on: the oscillator and its dividers, the CTC's trigger
-inputs, and the sync decode. Model: `machines/src/mcr_91490.rs`.
+inputs, and the sync decode. Model: `machines/src/mcr/mcr_91490.rs`.
 
 ## Provenance
 

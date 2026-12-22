@@ -159,7 +159,7 @@ the next one. That asymmetry is itself worth an assertion.
 
 Satan's Hollow has no video counter and no vblank bit. It has a Z80 CTC at ports
 `$F0-$F3`, fully readable and writable by the program
-(`machines/src/satans_hollow.rs:374,388`), and that turns out to be enough:
+(`machines/src/mcr/satans_hollow.rs:374,388`), and that turns out to be enough:
 
 - CTC channel 2 is triggered by the board at scanlines 0 and 240, channel 3 at
   scanline 0 (`mcr_m.cpp:107-126`, mirrored at `mcr2.rs:406-418`). Those are the

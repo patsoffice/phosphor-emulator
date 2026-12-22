@@ -806,7 +806,7 @@ pub mod galaga;
 pub mod galaxian;
 pub mod galaxian_video;
 pub mod gottlieb;
-pub(crate) mod gottlieb_machine;
+
 pub mod gravitar;
 pub mod gridlee;
 pub mod gyruss;
@@ -832,8 +832,7 @@ pub mod namco_video;
 pub mod namco_wsg_output;
 pub mod pacman;
 pub mod pisces;
-pub mod qbert;
-pub mod qbertsqubes;
+
 pub mod quantum;
 pub mod roadrunner;
 
@@ -867,6 +866,7 @@ pub use donkey_kong::DkongSystem;
 pub use donkey_kong_jr::DkongJrSystem;
 pub use foodfight::FoodFightSystem;
 pub use galaxian::GalaxianSystem;
+pub use gottlieb::qbert::QbertSystem;
 pub use gridlee::GridleeSystem;
 pub use irobot::IrobotSystem;
 pub use lunarlander::LunarLanderSystem;
@@ -876,7 +876,6 @@ pub use mcr::satans_hollow::SatansHollowSystem;
 pub use missile_command::MissileCommandSystem;
 pub use mspacman::MsPacmanSystem;
 pub use pacman::PacmanSystem;
-pub use qbert::QbertSystem;
 pub use quantum::QuantumSystem;
 pub use roadrunner::RoadRunnerSystem;
 pub use simple_system::{

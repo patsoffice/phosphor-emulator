@@ -33,7 +33,7 @@ Important code points:
 
 - `core/src/core/machine.rs` defines `Renderable`, `AudioSource`,
   `InputReceiver`, `MachineDebug`, and `Machine`.
-- `machines/src/registry.rs` stores `fn(&RomSet) -> Result<Box<dyn Machine>, _>`.
+- `machines/src/support/registry.rs` stores `fn(&RomSet) -> Result<Box<dyn Machine>, _>`.
 - `frontend/src/main.rs` uses `Machine` for startup-only concerns:
   `display_size`, `input_map`, `load_nvram`, `save_nvram`, and `reset`.
 - `frontend/src/emulator.rs` uses `Machine` for per-frame concerns:
@@ -370,7 +370,7 @@ input-port state.
 >   `PhysicalInput` / `InputBinding` / `BindingSet` types and translates the
 >   portable descriptors to SDL scancodes/buttons/axes.
 > - Shared default bindings live in
->   [machines/src/input_defaults.rs](../../machines/src/input_defaults.rs) so
+>   [machines/src/support/input_defaults.rs](../../machines/src/support/input_defaults.rs) so
 >   every machine's defaults come from one place.
 > - Trackball / spinner / analog-stick controls use `InputId`s distinct from the
 >   digital ids (one `InputId` namespace, unlike the old split button/analog ids).
@@ -544,7 +544,7 @@ exceptions. That shifts complexity rather than reducing it.
 
 Update:
 
-- `machines/src/registry.rs`: `Box<dyn Machine>` to
+- `machines/src/support/registry.rs`: `Box<dyn Machine>` to
   `Box<dyn FrontendMachine>`.
 - `frontend/src/main.rs`: local return type to `Box<dyn FrontendMachine>`.
 - `frontend/src/emulator.rs`: argument type to `&mut dyn FrontendMachine`.

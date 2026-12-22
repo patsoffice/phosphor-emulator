@@ -2,7 +2,7 @@
 
 What the CPU reads when it polls `$CB00`, and where the value comes from.
 
-**Derives:** `machines/src/williams.rs`, the `MainRegion::IO_VIDEO` read.
+**Derives:** `machines/src/williams/board.rs`, the `MainRegion::IO_VIDEO` read.
 **Discussed in:** [`williams-video-conformance.md`](../designs/williams-video-conformance.md),
 the "video counter aliases" note.
 **Settles:** whether the counter saturates or wraps above line 255, which we and

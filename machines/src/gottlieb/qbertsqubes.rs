@@ -1,7 +1,7 @@
 //! Q*Bert's Qubes (1983, Mylstar) on the Gottlieb board.
 //!
 //! The game's ROMs and its control and DIP tables, on the machine it shares
-//! with Q*Bert (`gottlieb_machine`). The `Bus` implementation lives on the
+//! with Q*Bert ([`machine`](super::machine)). The `Bus` implementation lives on the
 //! shared board (see `qbert.rs`):
 //! Qubes decodes the same map, with four program ROMs from $8000 instead of
 //! three from $A000 and 64 KB of sprite ROMs instead of 32 KB.
@@ -22,8 +22,8 @@ use phosphor_core::core::machine::{
 use phosphor_core::gfx::GfxLayout;
 
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
-use crate::gottlieb;
-use crate::gottlieb_machine::{
+use crate::gottlieb::board;
+use crate::gottlieb::machine::{
     Gottlieb, GottliebGame, GottliebRoms, INPUT_COIN1, INPUT_COIN2, INPUT_DOWN, INPUT_LEFT,
     INPUT_RIGHT, INPUT_SERVICE, INPUT_START1, INPUT_START2, INPUT_UP,
 };
@@ -267,7 +267,7 @@ pub type QbertQubesSystem = Gottlieb<QbertsQubes>;
 crate::impl_board_delegation!(
     QbertQubesSystem,
     board,
-    gottlieb::TIMING,
+    board::TIMING,
     orientation,
     overlay_stats
 );
@@ -461,7 +461,7 @@ inventory::submit! {
 // Graphics viewer regions
 // ---------------------------------------------------------------------------
 
-/// The sprite decode `gottlieb::decode_gfx` builds at load time, restated as a
+/// The sprite decode `board::decode_gfx` builds at load time, restated as a
 /// `'static` layout for `disasm gfxview`.
 ///
 /// The plane offsets there are computed from the ROM length (`(3 - p) * len/4 *
@@ -501,7 +501,7 @@ inventory::submit! {
         count: 256, // 0x2000 bytes / 32 bytes per 8x8 4bpp tile
         width: 8,
         height: 8,
-        layout: &gottlieb::GOTTLIEB_TILE_LAYOUT,
+        layout: &board::GOTTLIEB_TILE_LAYOUT,
         load: |rs| QBERTSQUBES_TILE_ROM.load(rs),
         palette: None,
     }
@@ -577,9 +577,9 @@ mod tests {
         let mut sys = QbertQubesSystem::new();
 
         // Set known state
-        sys.board.map.region_data_mut(gottlieb::Region::Nvram)[0x100] = 0xAA;
-        sys.board.map.region_data_mut(gottlieb::Region::Ram)[0x50] = 0xBB;
-        sys.board.map.region_data_mut(gottlieb::Region::VideoRam)[0x10] = 0xCC;
+        sys.board.map.region_data_mut(board::Region::Nvram)[0x100] = 0xAA;
+        sys.board.map.region_data_mut(board::Region::Ram)[0x50] = 0xBB;
+        sys.board.map.region_data_mut(board::Region::VideoRam)[0x10] = 0xCC;
         sys.board.palette_ram[0] = 0x55;
         sys.board.clock = 50_000;
         sys.board.watchdog_counter = 42;
@@ -595,15 +595,12 @@ mod tests {
 
         // Verify
         assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::Nvram)[0x100],
+            sys2.board.map.region_data(board::Region::Nvram)[0x100],
             0xAA
         );
+        assert_eq!(sys2.board.map.region_data(board::Region::Ram)[0x50], 0xBB);
         assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::Ram)[0x50],
-            0xBB
-        );
-        assert_eq!(
-            sys2.board.map.region_data(gottlieb::Region::VideoRam)[0x10],
+            sys2.board.map.region_data(board::Region::VideoRam)[0x10],
             0xCC
         );
         assert_eq!(sys2.board.palette_ram[0], 0x55);

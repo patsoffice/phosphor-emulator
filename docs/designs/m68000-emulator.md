@@ -31,7 +31,7 @@ vectored exception table. This is a multi-milestone effort.
   (`snapshot()`), plus `Debuggable`/`DebugCpu`. See `core/src/cpu/m6809/mod.rs:605-691`.
 - `Bus` trait: `core/src/core/bus.rs:11-37` — `type Address: Copy + Into<u64>`, `type Data`.
   `bus_split!` macro (`bus.rs:80-94`) has `u16/u8` and `u32/u8` arms today.
-- `machines/src/simple_system.rs` — `SimpleSystem<C>` (u16/u8) and `SimpleSystem32<C>`
+- `machines/src/support/simple_system.rs` — `SimpleSystem<C>` (u16/u8) and `SimpleSystem32<C>`
   (u32/u8). No word-bus system exists yet.
 - Flags: each CPU defines its own `#[repr]` flag enum; shared helpers in
   `core/src/cpu/flags.rs` (`set_flag`, `flag_is_set`, `detect_rising_edge`). The 68000 CCR
@@ -64,7 +64,7 @@ byte-addressable; only access is word-granular.
 **New infrastructure required (because no word bus exists yet):**
 
 1. `core/src/core/bus.rs` — add a `bus_split!` arm: `u32 word => &mut dyn Bus<Address=u32, Data=u16>`.
-2. `machines/src/simple_system.rs` — add `SimpleSystem68k<C>` (byte-addressable
+2. `machines/src/support/simple_system.rs` — add `SimpleSystem68k<C>` (byte-addressable
    `Vec<u8>` storage, `read/write` serving u16 over even addresses, byte helpers for test
    loading). Alias `pub type Simple68000System = SimpleSystem68k<M68000>;`.
 3. `cpu-validation/src/lib.rs` — add `TracingBus68k` (u32/u16 tracing bus, byte storage)
@@ -266,7 +266,7 @@ ships tests, and updates `m68000/README.md` opcode count.
 **Modify:** `core/src/cpu/mod.rs` (register module + state re-export),
 `core/src/cpu/state.rs` (add `M68000State`), `core/src/core/bus.rs`
 (`bus_split!` word arm + `InterruptState.irq_level`), `core/src/lib.rs` (re-export `M68000`),
-`machines/src/simple_system.rs` (`SimpleSystem68k` + `Simple68000System`),
+`machines/src/support/simple_system.rs` (`SimpleSystem68k` + `Simple68000System`),
 `cpu-validation/src/lib.rs` (`TracingBus68k` + 68000 serde structs),
 `core/tests/common/mod.rs` (`TestBus68k`), `README.md` (roadmap checkbox).
 

@@ -33,7 +33,7 @@ use phosphor_core::core::{Bus, BusMaster};
 use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::i8088::I8088;
 
-use crate::gottlieb::{self, GottliebBoard};
+use crate::gottlieb::board::{self, GottliebBoard};
 use crate::rom_loader::{RomLoadError, RomRegion, RomSet};
 use crate::{set_bit_active_high, set_bit_active_low};
 
@@ -113,7 +113,7 @@ impl<G: GottliebGame> Gottlieb<G> {
     /// One CPU cycle, returning the instruction-boundary mask the debugger
     /// steps instructions with: bit 0 the I8088, bit 1 the sound board's 6502.
     pub fn step_cycle(&mut self) -> u32 {
-        gottlieb::tick(&mut self.cpu, &mut self.board);
+        board::tick(&mut self.cpu, &mut self.board);
         self.board.instruction_boundaries(&self.cpu)
     }
 
@@ -206,7 +206,7 @@ impl<G: GottliebGame> InputConfigurable for Gottlieb<G> {
 }
 
 impl<G: GottliebGame> MachineCore for Gottlieb<G> {
-    crate::machine_core_metadata!(G::MACHINE_ID, gottlieb::TIMING, gottlieb::clock_tree);
+    crate::machine_core_metadata!(G::MACHINE_ID, board::TIMING, board::clock_tree);
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
         use phosphor_core::core::machine::GfxSheet;
@@ -229,7 +229,7 @@ impl<G: GottliebGame> MachineCore for Gottlieb<G> {
 
         // The board renders on the frame's last cycle inside `tick`, so the
         // single render site is shared with the debugger's `debug_tick` path.
-        gottlieb::run_frame(&mut self.cpu, &mut self.board);
+        board::run_frame(&mut self.cpu, &mut self.board);
 
         if let Some(t0) = t0 {
             // The render now runs inside the loop, so split it back out of the
@@ -262,11 +262,11 @@ impl<G: GottliebGame> SaveState for Gottlieb<G> {
 
 impl<G: GottliebGame> Nvram for Gottlieb<G> {
     fn save_nvram(&self) -> Option<&[u8]> {
-        Some(self.board.map.region_data(gottlieb::Region::Nvram))
+        Some(self.board.map.region_data(board::Region::Nvram))
     }
 
     fn load_nvram(&mut self, data: &[u8]) {
-        let nvram = self.board.map.region_data_mut(gottlieb::Region::Nvram);
+        let nvram = self.board.map.region_data_mut(board::Region::Nvram);
         let len = data.len().min(nvram.len());
         nvram[..len].copy_from_slice(&data[..len]);
     }

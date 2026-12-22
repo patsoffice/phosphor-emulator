@@ -51,7 +51,7 @@ single-subsystem changes**, and nothing about the format let the damage be
 contained.
 
 The second symptom is conditional fields. `WilliamsBoard::save_state`
-(`machines/src/williams.rs:747-777`) is hand-written and emits fields
+(`machines/src/williams/board.rs:747-777`) is hand-written and emits fields
 conditionally, with the workaround documented in its own comments:
 
 ```rust
@@ -624,7 +624,7 @@ migrated components has a byte-identical save.
 * Glue: `machines/src/lib.rs`, `machine_save_state!`;
   `core/src/core/machine.rs`, `SaveState` (and `Nvram`, a raw blob that does
   not use this format at all); `frontend/src/main.rs` writes the NVRAM file.
-* Boards with optional components: `machines/src/williams.rs`,
+* Boards with optional components: `machines/src/williams/board.rs`,
   `machines/src/starwars.rs`, `machines/src/atari_system1_sound.rs`.
 * Manual impls: `core/src/cpu/i8035/mod.rs`, `mb88xx/mod.rs`, `m6502/mod.rs`,
   `m68000/mod.rs`, and 35 sites in `machines/src/`.

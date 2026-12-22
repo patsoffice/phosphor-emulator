@@ -38,7 +38,7 @@ apart, were both needed to make Joust draw correctly:
   run_frame()"*
 
 The coupling is still explicit in the code. `WilliamsBoard::begin_scanline`
-(`machines/src/williams.rs:648`) renders line N **before** the CPU runs line N's
+(`machines/src/williams/board.rs:648`) renders line N **before** the CPU runs line N's
 cycles, then drives the ROM PIA's CB1 from VA11 and CA1 from count240. The
 blitter writes VRAM in response to a PIA interrupt that fires at a beam-relative
 line, and the renderer samples VRAM at a beam-relative line. Two phase-locked
@@ -124,7 +124,7 @@ behaves on hardware and in MAME.
 
 ## Board facts the tests are derived from
 
-All from `machines/src/williams.rs` and `core/src/device/{pia6820,williams_blitter}.rs`.
+All from `machines/src/williams/board.rs` and `core/src/device/{pia6820,williams_blitter}.rs`.
 
 | Quantity | Value | Source |
 |---|---|---|
@@ -299,7 +299,7 @@ derivation, except `T4_SLOW`, which is the bug.
 (`core/tests/williams_blitter_test.rs:62`). **The board discards it**:
 
 ```rust
-// machines/src/williams.rs:333
+// machines/src/williams/board.rs:333
 blitter.do_dma_cycle(bus);
 ```
 
@@ -683,11 +683,11 @@ enough for the picture tests and not for the signal tests. Only `btime`,
 
 ## References
 
-- `machines/src/williams.rs` — `begin_scanline` `:648`, `render_scanline` `:600`,
+- `machines/src/williams/board.rs` — `begin_scanline` `:648`, `render_scanline` `:600`,
   `step_cycle` `:321`, map `:451`, video counter `:1000`, reset `:767`
 - `core/src/device/williams_blitter.rs` — register map, `do_dma_cycle` `:283`
 - `core/src/device/pia6820.rs` — CRA/CRB semantics, `set_ca1` / `set_cb1`
 - `core/src/core/address_space16.rs:509` — `debug_write`, the loading mechanism
-- `machines/src/registry.rs` — `MachineEntry::create_bare`
+- `machines/src/support/registry.rs` — `MachineEntry::create_bare`
 - Sean Riddle, <https://seanriddle.com/blitter.html> — SC1/SC2 behaviour
 - MAME `src/mame/midway/williamsblitter.cpp`, `williams.cpp`

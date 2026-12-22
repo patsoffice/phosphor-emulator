@@ -3,7 +3,7 @@
 Where the board's clocks come from, and why a scanline is exactly 64 CPU cycles
 rather than approximately 64.
 
-**Derives:** `machines/src/williams.rs`, `clock_tree()` and `TIMING`.
+**Derives:** `machines/src/williams/board.rs`, `clock_tree()` and `TIMING`.
 **Related:** [`williams-video-counter.md`](williams-video-counter.md), which
 reads the same counter chain from the other end.
 **Settles:** the last entry in `clock_tree_test.rs`'s `NO_RASTER_DERIVATION`

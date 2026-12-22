@@ -3,7 +3,7 @@
 What Williams' gen-1 sound board does between its MC1408 and the cabinet
 speaker. Shared by Joust, Robotron and Sinistar, so one reading covers three
 machines. Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the
-project-wide audit. The model is `machines/src/williams.rs`.
+project-wide audit. The model is `machines/src/williams/board.rs`.
 
 ## Provenance
 

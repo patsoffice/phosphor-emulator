@@ -62,11 +62,26 @@ mcr/
   `pub use` block in `lib.rs` is the public name for a machine type, and moving
   the module should not move the type: `pub use mcr::satans_hollow::SatansHollowSystem;`.
 
-**Check every referrer, not just the obvious ones.** A path rewrite has to
-cover `machines/tests/` and `machines/examples/` as well as the other crates.
-The MCR pilot shipped a broken build once because the sweep looked at
-`harness`, `tools` and `frontend` and forgot the crate's own test directory,
-where `clock_tree_test.rs` names boards by path.
+**Check every referrer, not just the obvious ones.** Six places, and a move is
+not done until all six are swept:
+
+1. `machines/src/` itself, including the moved files' own test modules.
+2. `machines/tests/` and `machines/examples/`.
+3. `harness`, `tools` and `frontend`.
+4. `lib.rs`, for both `mod` declarations and the crate-root `pub use` block.
+5. Macro arguments, doc comments and intra-doc links, which `ast-grep` does not
+   rewrite. `cargo build` catches the first, `cargo doc` the last.
+6. **`docs/`**, which cites implementation files by path and line
+   (`machines/src/williams/board.rs:648`), sometimes as a Markdown link whose
+   target needs the same edit as its text.
+
+The MCR pilot shipped a broken build once because the sweep stopped at `harness`,
+`tools` and `frontend` and forgot the crate's own test directory, where
+`clock_tree_test.rs` names boards by path. Worse, the first three moves all
+shipped with stale `docs/` paths, because nothing in the build or the test suite
+reads them: 25 references across 15 files had to be repaired afterward. Nothing
+checks this one for you, so grep for `machines/src/<oldname>.rs` across `docs/`
+before committing.
 
 ### Board audio goes with its board, not in an audio tree
 
@@ -171,7 +186,7 @@ first alone passes on a board that never samples anything:
 
 The scanline hook itself is a house pattern: `begin_scanline`, `run_scanlines`,
 a scanline-outer `run_frame`, and the same boundary test in `tick` so the
-debugger's single-step path samples too. `gottlieb.rs` and `btime.rs` are the
+debugger's single-step path samples too. `gottlieb/board.rs` and `btime.rs` are the
 copies to work from. Per-row state derived from live registers is `#[save_skip]`
 and reseeded from the live value after a load, or the first post-load frame
 resolves against another machine's data.
@@ -217,7 +232,7 @@ impl InputConfigurable for PacmanSystem {
 crate::impl_default_frontend_capabilities!(PacmanSystem);
 ```
 
-Machines with battery-backed RAM write `impl Nvram` by hand (plus `impl Profilable for X {}`); machines with sub-span profiling write `impl Profilable` by hand (see `qbert.rs`).
+Machines with battery-backed RAM write `impl Nvram` by hand (plus `impl Profilable for X {}`); machines with sub-span profiling write `impl Profilable` by hand (see `gottlieb/qbert.rs`).
 
 ### DIP switches
 
@@ -249,7 +264,7 @@ The CPUs live in the *wrapper*, beside the board, and the wrapper derives `BusDe
 
 Obvious delegation is macro-generated, not hand-written. `impl_board_delegation!(Type, board, TIMING, ...)` expands to `Renderable` + `AudioSource` + `MachineDebug` impls with optional flags (`no_audio`, `vectors`, `overlay_stats`, `orientation`); standalone single-CPU machines use `impl_standalone_debug!`. The boundary is strict: macros may generate obvious delegation and standard save-state/core-metadata methods, but machine-specific behavior (`run_frame`, `reset`, `handle_input`, NVRAM mapping, profiling) belongs in normal trait impls in the machine file — don't widen the macro option language to hide it.
 
-When several games share a board and differ only in what is wired to it (ROMs, inputs, a board variant), the wrapper is one generic type over a game trait, with a `pub type` alias per game: `Williams<G: WilliamsGame>` in `williams/machine.rs` (Joust, Robotron, Sinistar), `Gottlieb<G: GottliebGame>` in `gottlieb_machine.rs` (Q*Bert, Qubes), `Tkg04System<G: Tkg04Game>` in `tkg04_machine.rs` (Donkey Kong, Jr.; the I/O decode that differs is four hooks called from one shared `Bus` impl) and `System1<C: System1Cartridge>` in `atari_system1_machine.rs`. The per-game hooks are trait methods (on the game's input type where it has state of its own), so they monomorphize to direct calls. A game with no state of its own is carried as a `PhantomData<G>` field, which writes nothing and takes no component tag, so converting a positional `{ cpu, board }` wrapper that way keeps its saves loading. The delegation macros emit `impl Trait for $type` with no generics, so call them once per alias in the game's file. The game traits and markers must be `pub` (inside a `pub(crate)` module), because a public alias names them.
+When several games share a board and differ only in what is wired to it (ROMs, inputs, a board variant), the wrapper is one generic type over a game trait, with a `pub type` alias per game: `Williams<G: WilliamsGame>` in `williams/machine.rs` (Joust, Robotron, Sinistar), `Gottlieb<G: GottliebGame>` in `gottlieb/machine.rs` (Q*Bert, Qubes), `Tkg04System<G: Tkg04Game>` in `tkg04_machine.rs` (Donkey Kong, Jr.; the I/O decode that differs is four hooks called from one shared `Bus` impl) and `System1<C: System1Cartridge>` in `atari_system1_machine.rs`. The per-game hooks are trait methods (on the game's input type where it has state of its own), so they monomorphize to direct calls. A game with no state of its own is carried as a `PhantomData<G>` field, which writes nothing and takes no component tag, so converting a positional `{ cpu, board }` wrapper that way keeps its saves loading. The delegation macros emit `impl Trait for $type` with no generics, so call them once per alias in the game's file. The game traits and markers must be `pub` (inside a `pub(crate)` module), because a public alias names them.
 
 See `williams/machine.rs` with `williams/joust.rs` (generic, macro-delegated) and `gridlee.rs` (manual impls) as reference examples.
 
@@ -266,7 +281,7 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
   Video Gen (Z80 + SSIO + CTC); reuses `mcr/mcr2.rs`'s graphics decoders and palette
   word
 - `atari_dvg.rs` - Atari DVG vector (M6502 + DVG)
-- `gottlieb.rs` - Gottlieb System 80 (I8088 + M6502 sound)
+- `gottlieb/board.rs` - Gottlieb System 80 (I8088 + M6502 sound)
 - `sega_zaxxon.rs` - Sega Zaxxon family video (Zaxxon, Congo Bongo). A video
   engine rather than a board: it owns the GFX caches, the PROM palette, the
   ROM-resident background pixmap and sprite RAM, and each game's board keeps its

@@ -1467,8 +1467,8 @@ distinction.
   `update_starfield_at_vblank` used to be cited here and was an empty function;
   it is deleted. `machines/src/atari_system1.rs` (`mo_shadow`) is a
   whole-frame-render compensation rather than a hardware latch; see W3.
-* Identical index→RGB passes: `machines/src/gottlieb.rs:873`,
-  `machines/src/mcr2.rs:539`.
+* Identical index→RGB passes: `machines/src/gottlieb/board.rs:873`,
+  `machines/src/mcr/mcr2.rs:539`.
 * Burgertime background: `machines/src/btime.rs:274` (`bnj_scroll0`), `:576`
   (enable gate), `:701` (`draw_background`).
 * Scanline helpers: `core/src/gfx/tilemap.rs:55,107,162,216`,

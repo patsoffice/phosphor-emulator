@@ -3,7 +3,7 @@
 How the Gottlieb System 80 Sound/Speech board gets from its two MC1408 DACs and
 its Votrax SC-01 to the cabinet speaker. Read for
 `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the project-wide audit. The
-model is `machines/src/gottlieb.rs`.
+model is `machines/src/gottlieb/board.rs`.
 
 ## Provenance
 

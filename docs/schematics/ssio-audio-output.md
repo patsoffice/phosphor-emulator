@@ -3,7 +3,7 @@
 What Bally Midway's Super Sound I/O board does between its two AY-3-8910s and
 the cabinet. Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the
 project-wide audit. The model is `core/src/device/ssio.rs`, used by Satan's
-Hollow through `machines/src/mcr2.rs`.
+Hollow through `machines/src/mcr/mcr2.rs`.
 
 ## Provenance
 

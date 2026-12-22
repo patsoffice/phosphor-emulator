@@ -94,7 +94,7 @@ said bytes and not entries; the survey below is what corrected it.
 
 A Williams save state is about 50 KB — `save_state` writes VideoRam (48 KB),
 16 palette bytes, CMOS, sound RAM and optional SRAM, and no ROM
-(`machines/src/williams.rs:750-769`). But that is a per-board number, and boards
+(`machines/src/williams/board.rs:750-769`). But that is a per-board number, and boards
 carrying large persisted pixel buffers will differ substantially. A fixed entry
 count alone would give one machine a generous history and another an unbounded
 memory footprint.
@@ -536,7 +536,7 @@ the shape of the rest of the spread is not.
   `harness/tests/save_state_rom_test.rs`.
 * Why it is only that: `phosphor-emulator-ltu8`, which measured four clocks on
   Skyhook and names the `#[save_skip]` fields responsible.
-* Save-state sizes: `machines/src/williams.rs:750-769` (about 50 KB), and
+* Save-state sizes: `machines/src/williams/board.rs:750-769` (about 50 KB), and
   `snapshot-call-oracle.md:701-705` (1,083,032 bytes on Atari System 1).
 * The ring's building block: `phosphor_script::Snapshot` and
   `DebugSession::snapshot`/`restore`, `tools/script/src/session.rs:92-144` and
