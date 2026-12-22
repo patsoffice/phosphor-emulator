@@ -796,10 +796,7 @@ pub mod crystalcastles;
 pub mod digdug;
 pub mod digdug2;
 pub mod docastle;
-pub mod donkey_kong;
-pub mod donkey_kong_jr;
-pub mod donkeykong_sound;
-pub mod donkeykongjunior_sound;
+
 pub mod foodfight;
 pub mod frogger;
 pub mod galaga;
@@ -847,7 +844,7 @@ pub mod tempest;
 pub mod timepilot;
 pub mod timepilot_sound;
 pub mod tkg04;
-pub(crate) mod tkg04_machine;
+
 pub mod toobin;
 pub mod williams;
 
@@ -862,8 +859,6 @@ pub use atari_system1::AtariSystem1Board;
 pub use burgertime::BurgertimeSystem;
 pub use crystalcastles::CrystalCastlesSystem;
 pub use digdug::DigDugSystem;
-pub use donkey_kong::DkongSystem;
-pub use donkey_kong_jr::DkongJrSystem;
 pub use foodfight::FoodFightSystem;
 pub use galaxian::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
@@ -884,6 +879,8 @@ pub use simple_system::{
 };
 pub use skyhook::SkyhookSystem;
 pub use tempest::TempestSystem;
+pub use tkg04::donkey_kong::DkongSystem;
+pub use tkg04::donkey_kong_jr::DkongJrSystem;
 pub use williams::joust::JoustSystem;
 pub use williams::robotron::RobotronSystem;
 pub use williams::sinistar::SinistarSystem;

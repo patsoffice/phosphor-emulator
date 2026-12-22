@@ -2,10 +2,10 @@ use phosphor_core::core::machine::{
     DipApplyTiming, DipChoice, DipOption, DipSwitchBank, InputControl,
 };
 
-use crate::donkeykongjunior_sound::DkongJrDiscreteSound;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board};
-use crate::tkg04_machine::{Tkg04Game, Tkg04System};
+use crate::tkg04::board::{self, MainRegion, SoundRegion, Tkg04Board};
+use crate::tkg04::donkeykongjunior_sound::DkongJrDiscreteSound;
+use crate::tkg04::machine::{Tkg04Game, Tkg04System};
 
 // ---------------------------------------------------------------------------
 // Donkey Kong Jr ROM definitions
@@ -161,7 +161,7 @@ impl Tkg04Game for DonkeyKongJr {
     type Sound = DkongJrDiscreteSound;
     const MACHINE_ID: &'static str = "donkeykongjunior";
     // Identical input layout to Donkey Kong.
-    const CONTROLS: &'static [InputControl] = crate::donkey_kong::DKONG_CONTROLS;
+    const CONTROLS: &'static [InputControl] = crate::tkg04::donkey_kong::DKONG_CONTROLS;
 
     fn new_board() -> Tkg04Board {
         Tkg04Board::new(0x1000) // 8KB tile ROM → plane 1 at 0x1000
@@ -279,9 +279,9 @@ pub type DkongJrSystem = Tkg04System<DonkeyKongJr>;
 
 // Audio comes from the game's own sound device rather than from the board, so
 // the three delegation impls are spelled out instead of taken together.
-crate::impl_board_renderable!(DkongJrSystem, board, tkg04::TIMING, orientation);
+crate::impl_board_renderable!(DkongJrSystem, board, board::TIMING, orientation);
 crate::impl_board_audio!(DkongJrSystem, sound);
-crate::impl_board_debug!(DkongJrSystem, board, tkg04::TIMING);
+crate::impl_board_debug!(DkongJrSystem, board, board::TIMING);
 /// DIP switch metadata for Donkey Kong Jr's DSW0 byte (read at 0x7D80). Same
 /// layout as Donkey Kong except the Bonus Life thresholds; the option defaults
 /// OR to the historical 0x80 (3 lives, 10000 bonus, 1C/1C, upright).
@@ -458,6 +458,6 @@ crate::register_machine!(
     DkongJrSystem,
     "donkeykongjunior",
     &["dkongjr", "dkongjr2"],
-    crate::donkey_kong::DKONG_CONTROLS,
+    crate::tkg04::donkey_kong::DKONG_CONTROLS,
     former_names = &["dkongjr"]
 );

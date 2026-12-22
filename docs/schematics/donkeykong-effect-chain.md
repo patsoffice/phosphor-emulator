@@ -2,7 +2,7 @@
 
 What sits between an effect's oscillator and the summing bus on Donkey Kong's
 CPU board, and it is the shape of that path rather than the whole analog section
-that this file is for. The model is `machines/src/donkeykong_sound.rs`.
+that this file is for. The model is `machines/src/tkg04/donkeykong_sound.rs`.
 
 Read for `phosphor-emulator-dkong-sound-excerpt-yfbx`, which exists because that
 file asserts specific component values throughout and nothing recorded where any
@@ -19,7 +19,7 @@ evidence for it and not proof.
 | Read from | `arcade-museum.com/manuals-videogames/D/dk-tkg4u.pdf`, PDF pp29-30 |
 | Transcribed | 2026-09-18 |
 
-The scan quirks are already written up in `machines/src/tkg04.rs`'s header and
+The scan quirks are already written up in `machines/src/tkg04/board.rs`'s header and
 are repeated here only where they cost a pass: this is a 300 dpi 1-bit scan with
 no text layer, so nothing in it is searchable, and the sheet is **cut across two
 PDF pages, left half then right half**, so a sheet number and a PDF page never

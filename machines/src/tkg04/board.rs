@@ -7,7 +7,7 @@
 //! conventions with each other. Their sound sections are three different
 //! designs rather than revisions of one, which is the fact this section mainly
 //! exists to record: see "Sound is per game" below before assuming anything in
-//! [`crate::donkeykong_sound`] generalizes.
+//! [`crate::tkg04::donkeykong_sound`] generalizes.
 //!
 //! | Game | Drawing | Source | Page |
 //! |---|---|---|---|
@@ -44,7 +44,7 @@
 //!   inverter oscillators, and envelope networks on Q1-Q7 2SC1815 with 1S553
 //!   steering diodes. Music through a DAC-08 at 8K off an MB8884 (8035) at 7H,
 //!   command latch LS75 x2 at 4H/4F, two 2716 at 3H/3F. This is the drawing
-//!   behind the 555 constants in [`crate::donkeykong_sound`].
+//!   behind the 555 constants in [`crate::tkg04::donkeykong_sound`].
 //! - Donkey Kong Jr.: digital tone sources. No NE556 and no 4049 anywhere. Two
 //!   74LS629 VCOs (5K and 8L), a 4020 ripple counter at 6L, an LS157 at 6K
 //!   selecting counter taps, and an LS123 one-shot at 4K, with only Q1/Q3/Q4

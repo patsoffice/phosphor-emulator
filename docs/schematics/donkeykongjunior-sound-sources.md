@@ -3,7 +3,7 @@
 What generates Donkey Kong Jr.'s sound effects, which latch bit triggers each,
 and why none of Donkey Kong's model applies. Read for
 `phosphor-emulator-dkongjr-wrong-discrete-sound-0tx9`. The emulator currently
-plays Donkey Kong Jr.'s effects through `machines/src/donkeykong_sound.rs`, which was
+plays Donkey Kong Jr.'s effects through `machines/src/tkg04/donkeykong_sound.rs`, which was
 wired in deliberately to give the machine some audio and was never meant to be
 correct. This is the reading that says what correct would be.
 
@@ -20,7 +20,7 @@ The sheet is cut across two PDF pages, left half then right half, so its sheet
 number and its PDF page never agree. The voices are on the right half (p31); the
 noise clock, the shift registers and the trigger latches are on the left half
 (p30). Scan quirks for the whole package are in the module header of
-`machines/src/tkg04.rs`.
+`machines/src/tkg04/board.rs`.
 
 ## Four voices, not three
 
@@ -36,7 +36,7 @@ latch bit that retunes one of them.
 | (walking pitch) | 6H bit 7 | selects which counter tap the walking voice uses |
 
 The two latches are `0x7D00`-`0x7D07` (the 6H latch) and `0x7D80`-`0x7D87` (the
-5H latch). Both are already decoded in `machines/src/donkey_kong_jr.rs`; only
+5H latch). Both are already decoded in `machines/src/tkg04/donkey_kong_jr.rs`; only
 bits 0 to 2 of the 6H latch currently reach a sound device, and they reach the
 wrong one.
 
@@ -151,7 +151,7 @@ Same topology and the same values but for the shunt. `R25` 47 k is the DAC's
 mixer leg rather than a series element, so the five legs sum at the node `C155`
 shunts, and `C161` takes that node to the base.
 
-**There is no 1 kOhm amplifier input**, which `machines/src/donkeykongjunior_sound.rs`
+**There is no 1 kOhm amplifier input**, which `machines/src/tkg04/donkeykongjunior_sound.rs`
 modeled for a long time. `C13` comes off the emitter and feeds `VR1`, the volume
 control inside the amplifier's dashed optional-parts box.
 

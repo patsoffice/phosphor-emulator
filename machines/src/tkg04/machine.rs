@@ -38,14 +38,14 @@ use phosphor_core::cpu::i8035::I8035;
 use phosphor_core::cpu::z80::Z80;
 use phosphor_core::device::Device;
 
-use crate::donkey_kong::{
+use crate::rom_loader::{RomLoadError, RomSet};
+use crate::set_bit_active_high;
+use crate::tkg04::board::{self, MainRegion, Tkg04Board, Tkg04Bus, Tkg04Cpus, Tkg04Sound};
+use crate::tkg04::donkey_kong::{
     INPUT_COIN, INPUT_P1_DOWN, INPUT_P1_JUMP, INPUT_P1_LEFT, INPUT_P1_RIGHT, INPUT_P1_START,
     INPUT_P1_UP, INPUT_P2_DOWN, INPUT_P2_JUMP, INPUT_P2_LEFT, INPUT_P2_RIGHT, INPUT_P2_START,
     INPUT_P2_UP,
 };
-use crate::rom_loader::{RomLoadError, RomSet};
-use crate::set_bit_active_high;
-use crate::tkg04::{self, MainRegion, Tkg04Board, Tkg04Bus, Tkg04Cpus, Tkg04Sound};
 
 /// A game on the TKG-04 board: what it brings to the shared machine.
 ///
@@ -330,7 +330,7 @@ impl<G: Tkg04Game> Tkg04System<G> {
     /// (for the debugger, which steps instructions rather than cycles).
     pub fn step_cycle(&mut self) -> u32 {
         let (mut cpus, mut bus) = self.split();
-        tkg04::tick(&mut cpus, &mut bus);
+        board::tick(&mut cpus, &mut bus);
         Tkg04Cpus::instruction_boundaries(&self.cpu, &self.sound_cpu)
     }
 
@@ -389,11 +389,11 @@ impl<G: Tkg04Game> InputConfigurable for Tkg04System<G> {
 }
 
 impl<G: Tkg04Game> MachineCore for Tkg04System<G> {
-    crate::machine_core_metadata!(G::MACHINE_ID, tkg04::TIMING, tkg04::clock_tree);
+    crate::machine_core_metadata!(G::MACHINE_ID, board::TIMING, board::clock_tree);
 
     fn run_frame(&mut self) {
         let (mut cpus, mut bus) = self.split();
-        tkg04::run_frame(&mut cpus, &mut bus);
+        board::run_frame(&mut cpus, &mut bus);
     }
 
     fn reset(&mut self) {

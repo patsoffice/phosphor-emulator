@@ -181,7 +181,7 @@ excluded from fitting unless the reference manifest declares it trusted.
   the value is behavioral rather than physical.
 - **Calibration** — output scaling or mix trim mapping modeled voltage into
   finite PCM range. `DAC_GAIN = 0.55` and `STOMP_GAIN = 7.0` in
-  `machines/src/donkeykong_sound.rs` are exactly this. Fittable only when absolute
+  `machines/src/tkg04/donkeykong_sound.rs` are exactly this. Fittable only when absolute
   capture level is trusted.
 
 ### 7. A fit result is machine-applicable, and write-back is classified
@@ -1736,7 +1736,7 @@ concise; JSON and CSV carry the evidence.
 ```text
 donkeykong.jump.c
   class: schematic
-  source: machines/src/donkeykong_sound.rs:...
+  source: machines/src/tkg04/donkeykong_sound.rs:...
   schematic/default: 47 nF (tolerance ±20%)
   best continuous fit: 51.2 nF
   preferred candidate: 47 nF (E12)
@@ -1764,8 +1764,8 @@ score is lower.
 parameter it emits — and with `--apply`, lands — an ordinary diff:
 
 ```diff
---- a/machines/src/donkeykong_sound.rs
-+++ b/machines/src/donkeykong_sound.rs
+--- a/machines/src/tkg04/donkeykong_sound.rs
++++ b/machines/src/tkg04/donkeykong_sound.rs
 @@
 -const JUMP_C: f64 = 47e-9;
 +const JUMP_C: f64 = 51e-9;
@@ -2093,7 +2093,7 @@ tooling:
 - [tools/sound-reference/README.md](../../tools/sound-reference/README.md) — the
   manual rig being replaced
 - `core/src/device/discrete/` — circuit runtime and primitives
-- `machines/src/donkeykong_sound.rs`, `machines/src/tkg04.rs` — first target
+- `machines/src/tkg04/donkeykong_sound.rs`, `machines/src/tkg04/board.rs` — first target
 - `machines/src/asteroids_sound.rs`, `machines/src/lunarlander_sound.rs`,
   `machines/src/congo_sound.rs`, `core/src/device/galaxian_sound.rs` — later
   targets

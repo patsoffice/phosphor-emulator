@@ -18,7 +18,7 @@
 //! the voice.
 
 use phosphor_core::device::DiscreteCircuit;
-use phosphor_machines::donkeykongjunior_sound::DkongJrDiscreteSound;
+use phosphor_machines::tkg04::donkeykongjunior_sound::DkongJrDiscreteSound;
 
 use crate::scenario::Value;
 use crate::target::{ControlSpec, ProbeSpec, SoundTarget, TargetSpec};

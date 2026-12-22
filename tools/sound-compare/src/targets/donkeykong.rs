@@ -17,7 +17,7 @@
 //! measured; that is the level at which the board can be.
 
 use phosphor_core::device::DiscreteCircuit;
-use phosphor_machines::donkeykong_sound::DkongDiscreteSound;
+use phosphor_machines::tkg04::donkeykong_sound::DkongDiscreteSound;
 
 use crate::scenario::Value;
 use crate::target::{ControlSpec, ProbeSpec, SoundTarget, TargetSpec};

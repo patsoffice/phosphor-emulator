@@ -363,13 +363,13 @@ fn the_migrated_dividers_kept_their_ratios() {
 /// holding the tree to.
 #[test]
 fn tkg04_sound_ratio_matches_its_declared_constant() {
-    let tree = phosphor_machines::tkg04::clock_tree();
+    let tree = phosphor_machines::tkg04::board::clock_tree();
     let mcu = tree.find(Clk::Mcu).expect("declared I8035 domain");
     assert_eq!(
         tree.domain(mcu).step_ratio(),
         (
-            phosphor_machines::tkg04::SOUND_TICK_NUM,
-            phosphor_machines::tkg04::SOUND_TICK_DEN
+            phosphor_machines::tkg04::board::SOUND_TICK_NUM,
+            phosphor_machines::tkg04::board::SOUND_TICK_DEN
         )
     );
     // 6 MHz / 15 machine cycles, against the 61.44 MHz board's 3.072 MHz Z80.

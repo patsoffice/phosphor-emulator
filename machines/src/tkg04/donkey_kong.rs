@@ -5,11 +5,11 @@ use phosphor_core::core::machine::{
 
 use phosphor_core::gfx::decode::GfxLayout;
 
-use crate::donkeykong_sound::DkongDiscreteSound;
 use crate::gfx_registry::GfxRegion;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::tkg04::{self, MainRegion, SoundRegion, Tkg04Board};
-use crate::tkg04_machine::{Tkg04Game, Tkg04System};
+use crate::tkg04::board::{self, MainRegion, SoundRegion, Tkg04Board};
+use crate::tkg04::donkeykong_sound::DkongDiscreteSound;
+use crate::tkg04::machine::{Tkg04Game, Tkg04System};
 
 // ---------------------------------------------------------------------------
 // Donkey Kong ROM definitions (TKG-04 / "dkong" MAME set)
@@ -223,7 +223,7 @@ inventory::submit! {
 /// first 0x200 bytes (c-2k + c-2j); v-5e (color codes) is not needed here.
 fn dkong_gfx_palette(rom_set: &RomSet) -> Result<Vec<(u8, u8, u8)>, RomLoadError> {
     let proms = DKONG_PALETTE_PROMS.load(rom_set)?;
-    Ok(tkg04::compute_tkg04_palette(&proms[..0x200]).to_vec())
+    Ok(board::compute_tkg04_palette(&proms[..0x200]).to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -479,9 +479,9 @@ pub type DkongSystem = Tkg04System<DonkeyKong>;
 
 // Audio comes from the game's own sound device rather than from the board, so
 // the three delegation impls are spelled out instead of taken together.
-crate::impl_board_renderable!(DkongSystem, board, tkg04::TIMING, orientation);
+crate::impl_board_renderable!(DkongSystem, board, board::TIMING, orientation);
 crate::impl_board_audio!(DkongSystem, sound);
-crate::impl_board_debug!(DkongSystem, board, tkg04::TIMING);
+crate::impl_board_debug!(DkongSystem, board, board::TIMING);
 /// DIP switch metadata for Donkey Kong's DSW0 byte (read at 0x7D80). Choice
 /// bits and labels follow MAME's `dkong` layout; the option defaults OR to the
 /// historical 0x80 the board powers on with (3 lives, 7000 bonus, 1C/1C,
@@ -802,7 +802,7 @@ mod tests {
         sys.board.palette_prom.copy_from_slice(&prom);
         sys.board.build_palette();
 
-        let via_hook = tkg04::compute_tkg04_palette(&prom);
+        let via_hook = board::compute_tkg04_palette(&prom);
         assert_eq!(via_hook, sys.board.palette_rgb);
     }
 

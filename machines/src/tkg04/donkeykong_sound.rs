@@ -1033,7 +1033,7 @@ impl Default for DkongDiscreteSound {
     }
 }
 
-impl crate::tkg04::Tkg04Sound for DkongDiscreteSound {
+impl crate::tkg04::board::Tkg04Sound for DkongDiscreteSound {
     fn write_sound_bit(&mut self, bit: u8, value: bool) {
         self.write_sound_bit(bit, value);
     }

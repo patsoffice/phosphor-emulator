@@ -36,7 +36,7 @@
 //!
 //! THE DAC PATH IS DONKEY KONG'S, part for part: the same Q7 signal-decay
 //! network of 10 kΩ across 10 µF and the same Sallen-Key reconstruction filter
-//! at 1916 Hz with Q 0.74. That half of [`crate::donkeykong_sound`] transfers
+//! at 1916 Hz with Q 0.74. That half of [`crate::tkg04::donkeykong_sound`] transfers
 //! unchanged and is not re-derived here.
 
 use phosphor_core::core::debug::{DebugRegister, Debuggable};
@@ -710,7 +710,7 @@ impl Default for DkongJrDiscreteSound {
     }
 }
 
-impl crate::tkg04::Tkg04Sound for DkongJrDiscreteSound {
+impl crate::tkg04::board::Tkg04Sound for DkongJrDiscreteSound {
     fn write_sound_bit(&mut self, bit: u8, value: bool) {
         self.write_sound_bit(bit, value);
     }

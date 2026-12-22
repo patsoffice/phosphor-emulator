@@ -30,7 +30,7 @@
 //! `OCOL0`..`OCOL3` onto the `OBJ` path.
 //!
 //! **This board is drawn in the TKG-04 family's packages, and the family table
-//! lives in [`crate::tkg04`],** alongside the finding that the three games' sound
+//! lives in [`crate::tkg04::board`],** alongside the finding that the three games' sound
 //! sections are three different designs rather than revisions of one. That table
 //! is the place to compare this board against Donkey Kong's and Donkey Kong Jr.'s;
 //! the two transcriptions linked above are authoritative for designators on this
