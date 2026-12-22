@@ -18,6 +18,12 @@
 //!   reference image (e.g. a MAME snapshot).
 //! - `imgdiff`   — compare two RGB PNGs and report the pixel diff percentage,
 //!   optionally writing a red-highlight image of the differing pixels.
+//!
+//! Every comparison here reports **where** the pictures differ, not only how
+//! many pixels do. A count on its own cannot tell a missing sprite from a
+//! drifted palette cycle, which is the usual question, so each diff carries the
+//! bounding box of the changed region and either writes a comparison image
+//! (`--diff-png`) or names the `imgdiff` command that would.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -192,9 +198,17 @@ enum Command {
         /// Output PNG path (default: `<machine>_f<frames>.png`).
         #[arg(short = 'o', long)]
         out: Option<PathBuf>,
-        /// Optional reference PNG to diff the captured frame against.
+        /// Optional reference PNG to diff the captured frame against. The
+        /// report gives the differing-pixel count and the bounding box of the
+        /// changed region.
         #[arg(long)]
         compare: Option<PathBuf>,
+        /// With --compare, also write a comparison image here: differing
+        /// pixels solid red, the rest dimmed. The count alone cannot
+        /// distinguish a missing sprite from a drifted palette cycle; this
+        /// shows which it is.
+        #[arg(long, requires = "compare")]
+        diff_png: Option<PathBuf>,
         /// Load a factory-initialized NVRAM before running (skips the on-boot
         /// self-test / factory-restore so attract mode is reached sooner).
         #[arg(long)]
@@ -428,9 +442,15 @@ enum Command {
         /// Output PNG path (default: `<machine>_f<frames>.png`).
         #[arg(short = 'o', long)]
         out: Option<PathBuf>,
-        /// Optional reference PNG to diff the captured frame against.
+        /// Optional reference PNG to diff the captured frame against. The
+        /// report gives the differing-pixel count and the bounding box of the
+        /// changed region.
         #[arg(long)]
         compare: Option<PathBuf>,
+        /// With --compare, also write a comparison image here: differing
+        /// pixels solid red, the rest dimmed.
+        #[arg(long, requires = "compare")]
+        diff_png: Option<PathBuf>,
         /// Write the replayed session's audio to this path as a 16-bit mono
         /// WAV, for comparing a recorded game by ear or by spectrum against a
         /// reference capture.
@@ -796,6 +816,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             out,
             compare,
+            diff_png,
             nvram,
             dump_nvram,
             coin_at,
@@ -809,6 +830,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             out.as_deref(),
             compare.as_deref(),
+            diff_png.as_deref(),
             nvram.as_deref(),
             dump_nvram.as_deref(),
             coin_at,
@@ -926,6 +948,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             out,
             compare,
+            diff_png,
             audio_out,
             path,
             verify,
@@ -935,6 +958,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             frames,
             out.as_deref(),
             compare.as_deref(),
+            diff_png.as_deref(),
             audio_out.as_deref(),
             &path,
             verify.no_verify,
@@ -1055,6 +1079,7 @@ fn run_frameshot(
     frames: usize,
     out: Option<&Path>,
     compare: Option<&Path>,
+    diff_png: Option<&Path>,
     nvram: Option<&Path>,
     dump_nvram: Option<&Path>,
     coin_at: Option<usize>,
@@ -1132,12 +1157,12 @@ fn run_frameshot(
                 reference.display()
             ));
         }
-        let (ndiff, total) = count_diff(&buf, &rgb, 12);
         msg.push_str(&format!(
-            "diff vs {}: {ndiff}/{total} ({:.1}%)\n",
+            "diff vs {}: {}\n",
             reference.display(),
-            100.0 * ndiff as f64 / total as f64
+            diff_report(&buf, &rgb, w, DIFF_THRESHOLD)
         ));
+        msg.push_str(&diff_png_note(diff_png, &buf, &rgb, w, h, out, reference)?);
     }
     Ok(msg)
 }
@@ -1192,6 +1217,7 @@ fn run_replay(
     frames: Option<usize>,
     out: Option<&Path>,
     compare: Option<&Path>,
+    diff_png: Option<&Path>,
     audio_out: Option<&Path>,
     roms: &str,
     no_verify: bool,
@@ -1248,12 +1274,12 @@ fn run_replay(
                 reference.display()
             ));
         }
-        let (ndiff, total) = count_diff(&buf, &rgb, 12);
         msg.push_str(&format!(
-            "diff vs {}: {ndiff}/{total} ({:.1}%)\n",
+            "diff vs {}: {}\n",
             reference.display(),
-            100.0 * ndiff as f64 / total as f64
+            diff_report(&buf, &rgb, w, DIFF_THRESHOLD)
         ));
+        msg.push_str(&diff_png_note(diff_png, &buf, &rgb, w, h, out, reference)?);
     }
     Ok(msg)
 }
@@ -1474,34 +1500,11 @@ fn run_imgdiff(a: &Path, b: &Path, out: Option<&Path>, threshold: u32) -> Result
     if (aw, ah) != (bw, bh) {
         return Err(format!("size mismatch: {aw}×{ah} vs {bw}×{bh}"));
     }
-    let (ndiff, total) = count_diff(&ap, &bp, threshold);
-
     if let Some(out_path) = out {
-        // Dim the matching pixels, paint differing pixels solid red.
-        let mut hi = vec![0u8; ap.len()];
-        for (i, (pa, pb)) in ap
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(bp.as_chunks::<3>().0)
-            .enumerate()
-        {
-            if channel_sum_delta(pa, pb) > threshold {
-                hi[i * 3] = 255;
-            } else {
-                hi[i * 3] = pa[0] / 3;
-                hi[i * 3 + 1] = pa[1] / 3;
-                hi[i * 3 + 2] = pa[2] / 3;
-            }
-        }
-        gfxsheet::write_png(out_path, &hi, aw, ah)
-            .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
+        write_diff_png(out_path, &ap, &bp, aw, ah, threshold)?;
     }
 
-    Ok(format!(
-        "diff: {ndiff}/{total} ({:.2}%)\n",
-        100.0 * ndiff as f64 / total as f64
-    ))
+    Ok(format!("diff: {}\n", diff_report(&ap, &bp, aw, threshold)))
 }
 
 /// The captures to compare, and the window taken from each.
@@ -1675,6 +1678,131 @@ fn count_diff(a: &[u8], b: &[u8], threshold: u32) -> (usize, usize) {
         .filter(|(pa, pb)| channel_sum_delta(*pa, *pb) > threshold)
         .count();
     (ndiff, total)
+}
+
+/// Per-channel difference a pixel must exceed to count as changed, for the
+/// `frameshot` comparisons. Loose enough to ignore a one-bit rounding
+/// difference and tight enough to catch a palette entry that moved.
+const DIFF_THRESHOLD: u32 = 12;
+
+/// Write the comparison image if asked, or say how to get one if not.
+///
+/// The "or" matters more than the "if". A caller comparing two frames almost
+/// always wants to see them once the count says they differ, and a report that
+/// names the exact command is the difference between looking and not
+/// bothering. `frameshot` is also usually run by something that reads its
+/// stdout rather than by a person, so the command has to be in the text.
+fn diff_png_note(
+    diff_png: Option<&Path>,
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    height: u32,
+    rendered: Option<&Path>,
+    reference: &Path,
+) -> Result<String, String> {
+    match (diff_png, rendered) {
+        (Some(path), _) => {
+            write_diff_png(path, a, b, width, height, DIFF_THRESHOLD)?;
+            Ok(format!(
+                "diff image: {} (differing pixels red, the rest dimmed)\n",
+                path.display()
+            ))
+        }
+        // The rendered frame is on disk, so name the command that compares it.
+        (None, Some(shot)) => Ok(format!(
+            "for a diff image: disasm imgdiff {} {} --out diff.png\n",
+            shot.display(),
+            reference.display()
+        )),
+        // Nothing was written, so there is nothing to point imgdiff at. Say
+        // which flag fixes that rather than printing a command that cannot run.
+        (None, None) => Ok(
+            "for a diff image: re-run with --diff-png <PATH> (or --out to keep the \
+                frame)\n"
+                .to_string(),
+        ),
+    }
+}
+
+/// The smallest rectangle containing every differing pixel, as
+/// `(x, y, width, height)`, or `None` when nothing differs.
+///
+/// This is what makes a difference count mean something. A bare "373/80640"
+/// says a picture moved but not where, and under drift that number is nearly
+/// meaningless: a changed palette cycle and a missing sprite produce the same
+/// sort of figure. The box separates them at a glance, because a sprite is a
+/// small box somewhere specific and a drift is a box the size of the screen.
+fn diff_bounds(a: &[u8], b: &[u8], width: u32, threshold: u32) -> Option<(u32, u32, u32, u32)> {
+    let w = width as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for (i, (pa, pb)) in a
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<3>().0)
+        .enumerate()
+    {
+        if channel_sum_delta(pa, pb) > threshold {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    match x0 == usize::MAX {
+        true => None,
+        false => Some((
+            x0 as u32,
+            y0 as u32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        )),
+    }
+}
+
+/// One line describing how two frames differ: the count, the percentage, and
+/// where the difference is.
+fn diff_report(a: &[u8], b: &[u8], width: u32, threshold: u32) -> String {
+    let (ndiff, total) = count_diff(a, b, threshold);
+    let pct = 100.0 * ndiff as f64 / total as f64;
+    match diff_bounds(a, b, width, threshold) {
+        Some((x, y, w, h)) => {
+            format!("{ndiff}/{total} ({pct:.2}%), changed region {w}×{h} at ({x},{y})")
+        }
+        None => format!("{ndiff}/{total} ({pct:.2}%)"),
+    }
+}
+
+/// Write a comparison image: matching pixels dimmed to a third, differing
+/// pixels painted solid red.
+fn write_diff_png(
+    out: &Path,
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    height: u32,
+    threshold: u32,
+) -> Result<(), String> {
+    let mut hi = vec![0u8; a.len()];
+    for (i, (pa, pb)) in a
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<3>().0)
+        .enumerate()
+    {
+        if channel_sum_delta(pa, pb) > threshold {
+            hi[i * 3] = 255;
+        } else {
+            hi[i * 3] = pa[0] / 3;
+            hi[i * 3 + 1] = pa[1] / 3;
+            hi[i * 3 + 2] = pa[2] / 3;
+        }
+    }
+    gfxsheet::write_png(out, &hi, width, height)
+        .map_err(|e| format!("writing {}: {e}", out.display()))
 }
 
 /// Decode an 8-bit RGB/RGBA PNG into a tightly-packed RGB byte buffer.
@@ -2000,6 +2128,77 @@ mod tests {
     /// The whole ROM, no range/count limits.
     fn all<T: Disassemble>(data: &[u8], org: u32) -> String {
         run::<T>(data, org, org, None, None)
+    }
+
+    /// An 8x4 RGB image, all black.
+    fn black(w: usize, h: usize) -> Vec<u8> {
+        vec![0u8; w * h * 3]
+    }
+
+    /// Paint one pixel white.
+    fn poke_px(buf: &mut [u8], w: usize, x: usize, y: usize) {
+        let i = (y * w + x) * 3;
+        buf[i..i + 3].copy_from_slice(&[255, 255, 255]);
+    }
+
+    /// Identical frames have no changed region, and the report says so without
+    /// inventing a box at the origin.
+    #[test]
+    fn identical_frames_have_no_changed_region() {
+        let a = black(8, 4);
+        let b = black(8, 4);
+        assert_eq!(diff_bounds(&a, &b, 8, DIFF_THRESHOLD), None);
+        let report = diff_report(&a, &b, 8, DIFF_THRESHOLD);
+        assert!(report.starts_with("0/32"), "{report}");
+        assert!(
+            !report.contains("changed region"),
+            "nothing changed, so no box: {report}"
+        );
+    }
+
+    /// The box is the smallest rectangle covering every differing pixel, which
+    /// is the whole point: a count of 2 says nothing, a 3×2 box at (2,1) says
+    /// where to look.
+    #[test]
+    fn the_changed_region_is_the_bounding_box_of_the_differences() {
+        let a = black(8, 4);
+        let mut b = black(8, 4);
+        poke_px(&mut b, 8, 2, 1);
+        poke_px(&mut b, 8, 4, 2);
+
+        assert_eq!(diff_bounds(&a, &b, 8, DIFF_THRESHOLD), Some((2, 1, 3, 2)));
+        let report = diff_report(&a, &b, 8, DIFF_THRESHOLD);
+        assert!(report.contains("2/32"), "{report}");
+        assert!(report.contains("changed region 3×2 at (2,1)"), "{report}");
+    }
+
+    /// A single changed pixel is a 1x1 box at its own coordinates, including
+    /// in the last row and column, where an off-by-one in the span arithmetic
+    /// would show.
+    #[test]
+    fn one_changed_pixel_in_the_corner_is_a_unit_box() {
+        let a = black(8, 4);
+        let mut b = black(8, 4);
+        poke_px(&mut b, 8, 7, 3);
+        assert_eq!(diff_bounds(&a, &b, 8, DIFF_THRESHOLD), Some((7, 3, 1, 1)));
+    }
+
+    /// A difference under the threshold is not a difference, and must not drag
+    /// the box out to cover it. This is what keeps the box meaningful on a
+    /// frame carrying rounding noise.
+    #[test]
+    fn a_sub_threshold_difference_does_not_widen_the_box() {
+        let a = black(8, 4);
+        let mut b = black(8, 4);
+        // The pixel at the origin, channel sum 9, under DIFF_THRESHOLD.
+        b[0..3].copy_from_slice(&[3, 3, 3]);
+        poke_px(&mut b, 8, 5, 2);
+
+        assert_eq!(
+            diff_bounds(&a, &b, 8, DIFF_THRESHOLD),
+            Some((5, 2, 1, 1)),
+            "the faint pixel at the origin is below the threshold"
+        );
     }
 
     #[test]
