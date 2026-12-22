@@ -30,6 +30,7 @@ Use `sak` (Swiss Army Knife for LLMs), a read-only inspection tool, when you rea
 
 - Discover flags with `sak <domain> <command> --help`.
 - To drop a tool's stderr noise (e.g. nix's "dirty tree" warning), redirect with `2>/dev/null` — **don't** pipe through `grep -v`, the hook blocks `grep`.
+- **Put `2>/dev/null` on the command that prints the noise, never on a `sak` call whose output you are about to believe.** `sak` reports a bad flag on stderr and exits 2, so a redirect turns "you used this tool wrong" into what looks exactly like "no matches found". `sak fs grep -r pattern path 2>/dev/null` prints nothing and means nothing: `-r` is not a flag, because `sak fs grep` already recurses into a directory argument. A search that comes back empty is only evidence when you have seen its stderr.
 - Escape hatch when a sak path genuinely won't work under the hook: prefix the command with `SAK_HOOK_BYPASS=1`.
 
 ### Structural Code Mods (ast-grep)

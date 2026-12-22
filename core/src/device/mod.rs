@@ -92,6 +92,7 @@ pub mod williams_blitter;
 pub mod x2212;
 pub mod ym2151;
 pub mod z80ctc;
+pub mod z80dma;
 
 pub use adc0809::Adc0809;
 pub use avg::{Avg, AvgVariant};
@@ -134,3 +135,6 @@ pub use williams_blitter::WilliamsBlitter;
 pub use x2212::X2212;
 pub use ym2151::Ym2151;
 pub use z80ctc::Z80Ctc;
+// Only the controller, not its `DmaTransfer`: `i8257` has one of that name too
+// and neither is re-exported, so the two stay distinguished by their module.
+pub use z80dma::Z80Dma;

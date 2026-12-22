@@ -88,7 +88,7 @@ use crate::set_bit_active_high;
 // The palette DAC model comes from core, not from `tkg04.rs`. Mario Bros. has
 // its own board and shares only the color network with the TKG-04 games; this
 // used to be a machine-to-machine import that read as though it ran on theirs.
-use crate::z80dma::Z80Dma;
+use phosphor_core::device::Z80Dma;
 
 // ---------------------------------------------------------------------------
 // Memory map region IDs

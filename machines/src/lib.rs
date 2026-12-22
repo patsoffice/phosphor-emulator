@@ -853,7 +853,6 @@ pub mod toobin;
 pub mod williams;
 pub(crate) mod williams_machine;
 pub mod xevious;
-pub mod z80dma;
 pub mod zaxxon;
 pub mod zaxxon_sound;
 
