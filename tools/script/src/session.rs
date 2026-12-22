@@ -141,6 +141,25 @@ impl Snapshot {
     pub fn is_empty(&self) -> bool {
         self.machine.is_empty()
     }
+
+    /// A snapshot of a stated position and size, for tests that need control
+    /// over both.
+    ///
+    /// The byte-budget tests in [`crate::rewind`] have to feed a ring entries
+    /// of chosen sizes at chosen frames, which no real machine will oblige
+    /// with: a given board's save state is one size, give or take the
+    /// resampler band. The bytes are zeros because nothing in the ring reads
+    /// them; a test that restores one wants a real snapshot from a real
+    /// machine, not this.
+    #[cfg(test)]
+    pub(crate) fn for_test(frame: usize, len: usize) -> Self {
+        Self {
+            machine: vec![0u8; len],
+            machine_id: "test".to_string(),
+            frame,
+            frame_tick: 0,
+        }
+    }
 }
 
 /// One exception noticed since boot, with the frame it was noticed in.

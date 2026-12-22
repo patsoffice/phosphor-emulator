@@ -200,9 +200,17 @@ went behind fires again on the way forward, which is what a replaying timeline
 wants. (`snapshot-call-oracle.md:552` still says a snapshot must capture that
 table. The shipped one does not, and does not need to, for this reason.)
 
-* **Capture** — after each frame, if `frame % CHECKPOINT_INTERVAL == 0`, push a
-  checkpoint and evict oldest until within budget. Also push at frame 0 after
-  `reset()`, so rewind-to-start always exists.
+* **Capture**: after each frame, if `RewindRing::due(frame)`, `push` a
+  checkpoint. The ring evicts for itself, on both limits.
+* **Pin the start.** At frame 0 of a fresh boot, `pin_start` rather than
+  `push`. An earlier draft of this list said to push at frame 0 "so
+  rewind-to-start always exists", which a bounded ring cannot deliver: with a
+  120-checkpoint cap the frame-0 entry is evicted a minute into play, and
+  rewind-to-start would stop working exactly when a player had been playing
+  long enough to want it. `pin_start` holds one snapshot outside the ring,
+  exempt from eviction, which costs at most 1.06 MB and buys back the whole
+  motivating case in the Context section: reaching the start without an `F5`
+  and a self-test.
 * **Rewind**: `HostAction::Rewind` as a *hold* binding (default `R` / `Pad
   Back`). While held, step back one checkpoint per repeat interval, `restore`
   it, and truncate the ring past it. `DebugSession::restore` moves the frame
@@ -288,6 +296,15 @@ taken from `test_support::stub_session`, which the crate already has:
 * truncate semantics — resuming discards forward history;
 * a checkpoint is always present at frame 0 after reset.
 
+All four are in, plus: the budget holds after *every* push rather than only at
+the end, the depth cap binds where the budget does not, a push onto a held frame
+replaces it and its future, the pinned start outlives eviction and is reached
+last by a walk back, re-pinning does not double-count, and an empty ring answers
+every question without panicking. One guard is there for a case no board
+reaches: a checkpoint larger than the whole budget leaves the ring holding one
+entry and over budget, rather than evicting itself to empty and turning the
+feature off in silence.
+
 Beyond unit tests, the property rewind relies on is restore against restore, and
 `save_state_tests.rs` and `save_state_rom_test.rs` already cover it. Do not add a
 test comparing a rewind against a machine that ran straight through: it would
@@ -304,7 +321,8 @@ matters), confirming input stays live across the jump.
    `save_state_sizes_are_surveyed_and_stay_in_band` in
    `machines/tests/save_state_tests.rs`. See [What the survey
    found](#what-the-survey-found) for the numbers and the depth cap they forced.
-2. **`RewindRing` in `phosphor-script`**, beside `Snapshot`, plus unit tests. No
+2. **`RewindRing` in `phosphor-script`.** Done, in `tools/script/src/rewind.rs`
+   beside `Snapshot`, with the three constants and sixteen unit tests. No
    wiring, and nothing in `phosphor-frontend` yet.
 3. **Wiring**: capture hook in the frame loop, `HostAction::Rewind`,
    `resync`-after-load, the debug-socket guards below, settings-panel entry,

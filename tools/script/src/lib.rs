@@ -17,9 +17,12 @@
 //!   in a machine's saved state, attributed to the field that holds it.
 //! - [`effects`] turns that into an addressed report, joins the declared
 //!   correspondences, and qualifies what agreement is allowed to mean.
+//! - [`rewind`] holds the bounded ring of checkpoints behind the frontend's
+//!   player-facing rewind. A container and an eviction rule, nothing else.
 
 pub mod chunks;
 pub mod effects;
+pub mod rewind;
 pub mod rhai_api;
 pub mod rhai_oracle;
 pub mod session;
@@ -32,6 +35,7 @@ pub use effects::{
     Comparison, Correspondence, CorrespondenceVerdict, Effect, EffectReport, Location,
     RegisterComparison, RegisterDiff, RegisterRules, RegisterTier, Verdict, Witness,
 };
+pub use rewind::{CHECKPOINT_INTERVAL, REWIND_BUDGET_BYTES, REWIND_MAX_CHECKPOINTS, RewindRing};
 pub use rhai_api::{
     Machine, build_engine, open_machine, open_machine_lenient, open_machine_set,
     open_machine_set_lenient,
