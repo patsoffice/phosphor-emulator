@@ -87,32 +87,83 @@ this design.
 
 ## Sizing
 
-Budget the ring in **bytes, not entries**.
+Budget the ring in **bytes and entries both**. An earlier draft of this section
+said bytes and not entries; the survey below is what corrected it.
 
 A Williams save state is about 50 KB — `save_state` writes VideoRam (48 KB),
 16 palette bytes, CMOS, sound RAM and optional SRAM, and no ROM
 (`machines/src/williams.rs:750-769`). But that is a per-board number, and boards
 carrying large persisted pixel buffers will differ substantially. A fixed entry
-count would give one machine a generous history and another an unbounded memory
-footprint.
+count alone would give one machine a generous history and another an unbounded
+memory footprint.
 
-How substantially has since been measured. An Atari System 1 save is
-**1,083,032 bytes** on Skyhook, because the board maps a 1 MB cartridge-RAM
-window at `900000-9FFFFF` and the region is sized to it
-(`snapshot-call-oracle.md:701-705`, measured 2026-12-18). That is twenty times
-the Williams figure, and it is the number the budget has to survive: at 64 MB
-and a 30-frame interval it buys about 59 checkpoints, so roughly 30 seconds of
-history, where Williams is limited by nothing. The spread is the whole argument
-for budgeting in bytes, and the survey now starts with its worst case known.
+### What the survey found
+
+Phase 1 is done: `machines/tests/save_state_tests.rs`,
+`save_state_sizes_are_surveyed_and_stay_in_band`. Fifty-seven machines, blank
+ROMs, largest of six samples between frames 30 and 80.
+
+| Machine | Bytes | Per 64 MB | History at 30 frames |
+|---|---|---|---|
+| `roadrunner` | 1,084,022 | 61 | 30.5 s |
+| `marblemadness` | 1,083,038 | 61 | 30.5 s |
+| `skyhook` | 1,083,032 | 61 | 30.5 s |
+| `irobot` | 156,791 | 428 | 3.6 min |
+| `toobin` | 72,791 | 921 | 7.7 min |
+| `joust` | 54,229 | 1,237 | 10.3 min |
+| `pacman` | 6,257 | 10,725 | 89 min |
+| `lunarlander` | 4,943 | 13,576 | 113 min |
+
+Mean 76,602 bytes. The three Atari System 1 boards are 219 times Lunar Lander,
+because they map a 1 MB cartridge-RAM window at `900000-9FFFFF` and the region
+is sized to it.
+
+**A save state is not a fixed size.** Its length jitters inside a narrow band,
+by up to 120 bytes on Gyruss and tens of bytes on most of the roster, and the
+whole of it is audio resamplers: `Ay8910.channel_resamplers` moves between 1,278
+and 1,314 bytes, `VotraxSc01.resampler` between 422 and 434, and the board total
+moves by exactly as much. Gyruss is the widest band because it has five AYs.
+This is a band, not growth: the figures go down as often as up, which is why the
+test samples six times and bounds the spread rather than asserting a constant.
+It does not affect the accounting, since the ring sums each checkpoint's own
+length, and the test exists so that a machine whose length really does follow
+the run gets noticed rather than quietly widening the band.
+
+### The sizing decision
+
+**A byte budget alone is the wrong shape**, and the survey is what shows it. At
+64 MB the budget binds on four machines and nothing else: Road Runner gets 30.5
+seconds of history, and Lunar Lander gets 113 minutes. Nobody wants 113 minutes
+of undo, and holding it means a long session sits at the full 64 MB to store
+attract mode from an hour ago.
+
+So the ring takes **two** limits, and evicts on whichever binds first:
+
+```rust
+const REWIND_BUDGET_BYTES: usize = 64 << 20;  // bounds the fat boards
+const REWIND_MAX_CHECKPOINTS: usize = 120;    // 60 s at CHECKPOINT_INTERVAL
+const CHECKPOINT_INTERVAL: u32 = 30;          // ~0.5 s at 60 Hz
+```
+
+What that costs, worst case per machine: Road Runner is byte-bound at 61
+checkpoints and 64 MB; Joust is depth-bound at 120 checkpoints and 6.5 MB;
+Pac-Man is depth-bound at 751 KB. History is a uniform 60 seconds everywhere
+except the three System 1 boards, which get 30.
+
+Two things deliberately not done. The interval does **not** vary per machine:
+granularity a player can feel should not depend on which game is loaded, and
+the depth cap is what equalizes the history instead. And the budget stays at 64
+MB rather than the 128 MB that would buy System 1 the full 60 seconds too, on
+the grounds that a quarter of a gigabyte of resident undo buffer is not a
+default to impose; raising it is a one-line change if 30 seconds proves short on
+those three boards.
 
 ```rust
 // phosphor-script, beside Snapshot: SDL-free, unit-tested
-const REWIND_BUDGET_BYTES: usize = 64 << 20;
-const CHECKPOINT_INTERVAL: u32 = 30;   // ~0.5 s at 60 Hz, see below
-
 pub struct RewindRing {
     checkpoints: VecDeque<Snapshot>,
     budget: usize,
+    depth: usize,
     used: usize,
 }
 ```
@@ -123,15 +174,7 @@ There is no `Checkpoint` struct because there does not need to be one.
 a ring of these budgets against" (`tools/script/src/session.rs:120-124`). The
 ring is the one piece that type was built to be held in and does not yet have.
 
-A machine with a compact save state gets a long history; a fat one gets a
-shorter history rather than blowing the budget. Both tunables are global, not
-per machine.
-
-**Measure before fixing the interval.** A registry-driven test reporting
-`save_state().len()` for every machine costs almost nothing and turns
-`CHECKPOINT_INTERVAL` from a guess into a decision — it sets how many seconds of
-history the budget buys on the worst machine, and whether ~0.5 s is the right
-trade against `save_state()` call cost. This is Phase 1.
+All three tunables are global, not per machine.
 
 ## Frontend integration
 
@@ -257,8 +300,10 @@ matters), confirming input stays live across the jump.
 
 ## Phasing
 
-1. **Save-state size survey** — a registry-driven test reporting
-   `save_state().len()` per machine; pick `CHECKPOINT_INTERVAL` from it.
+1. **Save-state size survey.** Done, as
+   `save_state_sizes_are_surveyed_and_stay_in_band` in
+   `machines/tests/save_state_tests.rs`. See [What the survey
+   found](#what-the-survey-found) for the numbers and the depth cap they forced.
 2. **`RewindRing` in `phosphor-script`**, beside `Snapshot`, plus unit tests. No
    wiring, and nothing in `phosphor-frontend` yet.
 3. **Wiring**: capture hook in the frame loop, `HostAction::Rewind`,
@@ -288,10 +333,16 @@ the shape of the rest of the spread is not.
 
 ## Open questions
 
-* **Checkpoint interval.** Decided by the Phase 1 survey, not up front. The
-  question it has to answer is now specific: 64 MB at 30 frames buys about 30
-  seconds on an Atari System 1 board, so is that enough history, or does the
-  interval widen on the boards with a megabyte-scale save?
+* ~~**Checkpoint interval.**~~ Settled by the survey: 30 frames, with a
+  120-checkpoint depth cap beside the 64 MB budget. The remaining judgment call
+  is whether 30 seconds of history on the three Atari System 1 boards is short
+  enough to want a larger budget, and that is answerable only by rewinding on
+  one.
+* **Cost of a checkpoint on the fat boards.** The survey measured size, not
+  time. A 1.06 MB `save_state` every 30 frames is 2.1 MB/s of serialization on
+  System 1, and whether that is free at 60 Hz is unmeasured. If it is not, the
+  interval widens or those boards checkpoint less often. `phosphor-bench` is the
+  instrument.
 * **Hold vs. toggle.** Hold is the proposal. Toggle is cheaper on a gamepad but
   collides with the existing pause chord; hold first, toggle is one binding
   change if it proves awkward.

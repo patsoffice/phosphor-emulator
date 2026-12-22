@@ -358,6 +358,152 @@ fn a_snapshot_from_one_revision_refuses_on_another() {
     );
 }
 
+/// Frames the size survey runs before its first measurement, to get the audio
+/// resamplers up to their working depth.
+const SIZE_WARMUP: usize = 30;
+
+/// How many lengths the survey samples per machine, and how far apart, so the
+/// band in [`drained_state_len`] is measured rather than sampled once.
+const SIZE_SAMPLES: usize = 6;
+const SIZE_SAMPLE_EVERY: usize = 10;
+
+/// The most a machine's save-state length may vary across those samples.
+///
+/// Set from the measurement, with headroom: the widest band on the roster is
+/// Gyruss at 180 bytes, which is five AY-8910s' worth of resampler jitter, and
+/// every other machine is inside 40. This is an absolute bound rather than a
+/// proportional one because the jitter comes from a fixed number of audio
+/// parts, not from the size of the board's RAM: Road Runner is 165 times
+/// Pac-Man's size and jitters less.
+const MAX_SIZE_JITTER: usize = 512;
+
+/// One machine's save-state length, with the speaker queue drained first.
+///
+/// **A save state is not a fixed size for a given machine.** It grows over the
+/// first frames and then stops, and the growth is entirely in the audio
+/// resamplers: on Time Pilot `Ay8910.channel_resamplers` goes from 1278 to 1314
+/// bytes, on Q*Bert `VotraxSc01.resampler` from 422 to 434, and the board total
+/// moves by exactly as much. A resampler fills to its working depth and stays
+/// there, so the figure the survey wants is the settled one. 42 of 57 machines
+/// differ from their size at reset; comparing two post-warmup measurements is
+/// what distinguishes that from unbounded growth.
+///
+/// Draining first removes the other variable. Queued output samples are
+/// serialized too, so the length also moves with the speaker backlog, which is
+/// emulator plumbing the frontend empties every frame. Draining makes the two
+/// measurements comparable by construction rather than by luck about where in
+/// the audio cycle they land.
+fn drained_state_len(sys: &mut dyn FrontendMachine, name: &str) -> usize {
+    drain_audio(sys);
+    sys.save_state()
+        .unwrap_or_else(|| panic!("{name}: save_state() returned None"))
+        .len()
+}
+
+/// Every machine's settled save-state size, and that it has in fact settled.
+///
+/// This is the survey the checkpoint-rewind ring's byte budget is set from
+/// (`docs/designs/rewind.md`, `phosphor-emulator-rewind-jgqx.1`). The spread
+/// across the roster is the whole argument for budgeting that ring in bytes
+/// rather than in entries, and it is wide: a Williams board saves about 53 KB
+/// and an Atari System 1 board about 1.06 MB, because the latter maps a 1 MB
+/// cartridge-RAM window and the region is sized to it.
+///
+/// To read the table:
+///
+/// ```text
+/// cargo test -p phosphor-machines --test save_state_tests sizes -- --nocapture
+/// ```
+///
+/// A passing run prints nothing otherwise, which is the normal case.
+///
+/// **The property it pins** is that the length stays inside a narrow band:
+/// [`MAX_SIZE_JITTER`] across [`SIZE_SAMPLES`] samples. See
+/// [`drained_state_len`] for why there is a band at all. The survey reports the
+/// largest sample, which is the conservative figure for a budget, and the band
+/// width beside it.
+///
+/// The ring budgets by summing each checkpoint's own length, so jitter cannot
+/// corrupt the accounting; what it would spoil is predicting the depth of
+/// history from this survey, which is the one thing the survey exists to
+/// supply. A failure here means a machine's length is moving by more than the
+/// audio path can account for, which is a bug in whatever it serializes rather
+/// than a number to re-derive from.
+#[test]
+fn save_state_sizes_are_surveyed_and_stay_in_band() {
+    /// Denominator for the "checkpoints per budget" column. The ring's real
+    /// budget is `phosphor-script`'s to define; this is only the arithmetic a
+    /// reader of the table wants, against the figure `rewind.md` proposes.
+    const PER: usize = 64 << 20;
+
+    // (name, largest sample, band width)
+    let mut sizes: Vec<(&str, usize, usize)> = Vec::new();
+
+    for entry in registry::all() {
+        let name = entry.name;
+        let mut sys = (entry.create_bare)();
+        sys.reset();
+        run(&mut *sys, SIZE_WARMUP);
+        let mut lens = Vec::with_capacity(SIZE_SAMPLES);
+        for i in 0..SIZE_SAMPLES {
+            if i > 0 {
+                run(&mut *sys, SIZE_SAMPLE_EVERY);
+            }
+            lens.push(drained_state_len(&mut *sys, name));
+        }
+        let max = *lens.iter().max().expect("SIZE_SAMPLES > 0");
+        let min = *lens.iter().min().expect("SIZE_SAMPLES > 0");
+        sizes.push((name, max, max - min));
+    }
+
+    sizes.sort_by_key(|&(name, len, _)| (std::cmp::Reverse(len), name));
+    let widest = sizes.iter().map(|(n, _, _)| n.len()).max().unwrap_or(0);
+    eprintln!(
+        "save-state size per machine, largest first ({} machines, largest of {SIZE_SAMPLES} \
+         samples from frame {SIZE_WARMUP} to {}):",
+        sizes.len(),
+        SIZE_WARMUP + SIZE_SAMPLE_EVERY * (SIZE_SAMPLES - 1)
+    );
+    for (name, len, band) in &sizes {
+        eprintln!(
+            "  {name:<widest$}  {len:>9} bytes  {:>6} KB  {:>5} per 64 MB  band {band:>4}",
+            len.div_ceil(1024),
+            PER / len.max(&1)
+        );
+    }
+    let (worst, worst_len, _) = sizes[0];
+    let total: usize = sizes.iter().map(|(_, n, _)| n).sum();
+    eprintln!(
+        "largest: {worst} at {worst_len} bytes ({} KB), which is {} checkpoint(s) per 64 MB, \
+         so {:.1} s of history at one every 30 frames of 60 Hz play",
+        worst_len.div_ceil(1024),
+        PER / worst_len.max(1),
+        (PER / worst_len.max(1)) as f64 * 30.0 / 60.0
+    );
+    eprintln!(
+        "smallest: {} at {} bytes; mean {} bytes; widest band {} bytes",
+        sizes[sizes.len() - 1].0,
+        sizes[sizes.len() - 1].1,
+        total / sizes.len(),
+        sizes.iter().map(|(_, _, b)| *b).max().unwrap_or(0)
+    );
+
+    let wild: Vec<String> = sizes
+        .iter()
+        .filter(|(_, _, band)| *band > MAX_SIZE_JITTER)
+        .map(|(n, len, band)| format!("{n} varies by {band} around {len}"))
+        .collect();
+    assert!(
+        wild.is_empty(),
+        "save-state length varies by more than {MAX_SIZE_JITTER} bytes on {}: {}. The audio \
+         resamplers account for a band of tens of bytes (see drained_state_len); this is \
+         something else serializing a collection whose size follows the run, and the survey \
+         above cannot say what such a machine costs a rewind ring",
+        wild.len(),
+        wild.join(", ")
+    );
+}
+
 /// Guard against a vacuous suite: every test here iterates `registry::all()`.
 #[test]
 fn the_registry_is_not_empty() {
