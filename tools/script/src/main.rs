@@ -4,8 +4,12 @@
 //! builds the engine (see [`phosphor_script::rhai_api`]), optionally pre-binds a
 //! machine handle `m` when `--machine` + a rompath are given, evaluates the
 //! source, and returns an [`ExitCode`]. Output convention mirrors `disasm`: the
-//! script's own `print`/`debug` and any result go to stdout; errors go to stderr
-//! and exit non-zero.
+//! script's own `print`/`debug` go to stdout; errors go to stderr and exit
+//! non-zero.
+//!
+//! `--json` splits that stream the way the rest of the repo's CLIs do, because
+//! the result becomes the parseable product: the script's final expression goes
+//! to stdout as JSON and `print`/`debug` move to stderr.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -75,6 +79,14 @@ enum Command {
         /// invocation.
         #[arg(long = "script-path", short = 'I', value_name = "DIR")]
         script_paths: Vec<PathBuf>,
+        /// Write the script's final expression to stdout as JSON, and send
+        /// `print`/`debug` to stderr so stdout carries only the result.
+        ///
+        /// Without this a script's only channel is `print`, so a caller reads
+        /// a verdict by grepping prose. With it the verdict is a value:
+        /// end the script with a map and parse it.
+        #[arg(long)]
+        json: bool,
         /// Without `-e`: `<script.rhai|-> [rompath]`. With `-e`: `[rompath]`.
         #[arg(value_name = "ARGS")]
         args: Vec<String>,
@@ -125,6 +137,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
             elf,
             define,
             script_paths,
+            json,
             args,
         } => {
             let run = resolve_run(eval, rompath_flag, args)?;
@@ -136,6 +149,7 @@ fn run_command(cmd: Command) -> Result<String, String> {
                 elf,
                 params: parse_defines(&define)?,
                 script_paths: search_paths(script_paths),
+                json,
             };
             match run.source {
                 Source::File(path) => run_script_file(&path, &bind),
@@ -357,6 +371,110 @@ struct Prebind {
     params: Map,
     /// Extra directories `import` searches, after the importing script's own.
     script_paths: Vec<PathBuf>,
+    /// Emit the script's final expression as JSON, with `print` on stderr.
+    json: bool,
+}
+
+/// Send `print`/`debug` to stderr when the result owns stdout.
+///
+/// The crate's own rule for its CLIs: what a script might parse goes to
+/// stdout, everything about the run goes to stderr. With `--json` the result
+/// is the parseable thing, so prose has to move out of its way or the stream
+/// is not JSON.
+fn redirect_print_for_json(engine: &mut rhai::Engine, json: bool) {
+    if !json {
+        return;
+    }
+    engine.on_print(|text| eprintln!("{text}"));
+    engine.on_debug(|text, source, pos| match source {
+        Some(src) => eprintln!("{text}  [{src} @ {pos:?}]"),
+        None => eprintln!("{text}  [{pos:?}]"),
+    });
+}
+
+/// What the run writes to stdout: the script's value as JSON, or nothing.
+///
+/// Without `--json` the script's own `print` output is the whole product, and
+/// a trailing value is not written: scripts have always ended on whatever
+/// expression happened to be last, so printing it now would add noise to every
+/// existing script.
+fn result_output(value: &Dynamic, json: bool) -> Result<String, String> {
+    if !json {
+        return Ok(String::new());
+    }
+    let out = to_json(value)?;
+    serde_json::to_string_pretty(&out)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| format!("encoding the script's result: {e}"))
+}
+
+/// The script's value as JSON, for `--json`.
+///
+/// Hand-written rather than taken from rhai's `serde` feature, which would
+/// change the engine's compiled surface for one conversion. It covers what a
+/// script actually produces as a verdict: the scalars, arrays and maps the
+/// bindings already return (`hits()`, `regs()`, `exceptions()` are all maps or
+/// arrays of maps).
+///
+/// A custom type is an error rather than a stringified placeholder. A script
+/// ending in `m` or a `Snapshot` has not produced a result, and quietly
+/// emitting `"Machine"` would be a verdict that looks like data.
+fn to_json(value: &Dynamic) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+
+    if value.is_unit() {
+        return Ok(Value::Null);
+    }
+    if let Ok(b) = value.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    if let Ok(i) = value.as_int() {
+        return Ok(Value::Number(i.into()));
+    }
+    if let Ok(f) = value.as_float() {
+        return serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| format!("the script's result {f} is not representable in JSON"));
+    }
+    if value.is_string() {
+        return Ok(Value::String(value.clone().into_string()?));
+    }
+    if value.is_array() {
+        let items = value
+            .clone()
+            .into_array()
+            .map_err(|e| format!("reading the script's array result: {e}"))?;
+        return items
+            .iter()
+            .map(to_json)
+            .collect::<Result<_, _>>()
+            .map(Value::Array);
+    }
+    if value.is_map() {
+        let map = value
+            .clone()
+            .try_cast::<Map>()
+            .ok_or_else(|| "reading the script's map result".to_string())?;
+        let mut out = serde_json::Map::new();
+        for (k, v) in &map {
+            out.insert(k.to_string(), to_json(v)?);
+        }
+        return Ok(Value::Object(out));
+    }
+    if value.is_blob() {
+        let bytes = value
+            .clone()
+            .into_blob()
+            .map_err(|e| format!("reading the script's blob result: {e}"))?;
+        return Ok(Value::Array(
+            bytes.iter().map(|b| Value::Number((*b).into())).collect(),
+        ));
+    }
+    Err(format!(
+        "the script's result is a {}, which has no JSON form; end the script with a value \
+         (a map, an array, a number or a string)",
+        value.type_name()
+    ))
 }
 
 /// The `import` search path: `--script-path` first, then
@@ -451,15 +569,15 @@ fn bind_machine(scope: &mut Scope, bind: &Prebind) -> Result<Option<Machine>, St
 fn run_script(label: &str, source: &str, bind: &Prebind) -> Result<String, String> {
     let mut engine = build_engine();
     phosphor_script::set_script_search_paths(&mut engine, &bind.script_paths);
+    redirect_print_for_json(&mut engine, bind.json);
     let (mut scope, m) = scope_for(bind)?;
     if let Some(m) = m {
         phosphor_script::register_machine_handle(&mut engine, m);
     }
-
-    engine
-        .run_with_scope(&mut scope, source)
+    let value = engine
+        .eval_with_scope::<Dynamic>(&mut scope, source)
         .map_err(|e| format!("{label}: {e}"))?;
-    Ok(String::new())
+    result_output(&value, bind.json).map_err(|e| format!("{label}: {e}"))
 }
 
 /// Evaluate the script file at `path` in the same scope [`run_script`]
@@ -482,10 +600,10 @@ fn run_script_file(path: &Path, bind: &Prebind) -> Result<String, String> {
     let ast = engine
         .compile_file_with_scope(&scope, path.to_path_buf())
         .map_err(|e| format!("{label}: {e}"))?;
-    engine
-        .run_ast_with_scope(&mut scope, &ast)
+    let value = engine
+        .eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
         .map_err(|e| format!("{label}: {e}"))?;
-    Ok(String::new())
+    result_output(&value, bind.json).map_err(|e| format!("{label}: {e}"))
 }
 
 #[cfg(test)]
@@ -494,6 +612,54 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The shapes a verdict actually takes: a map of scalars, nested arrays,
+    /// and the unit a script that printed its way to an answer returns.
+    #[test]
+    fn a_script_result_becomes_the_json_a_caller_can_parse() {
+        let engine = build_engine();
+
+        let value: Dynamic = engine
+            .eval(r#"#{ verdict: "ok", hits: 3, clean: true, where: [1, 2] }"#)
+            .expect("evaluates");
+        let json = to_json(&value).expect("converts");
+        assert_eq!(json["verdict"], serde_json::json!("ok"));
+        assert_eq!(json["hits"], serde_json::json!(3));
+        assert_eq!(json["clean"], serde_json::json!(true));
+        assert_eq!(json["where"], serde_json::json!([1, 2]));
+
+        let unit: Dynamic = engine.eval("()").expect("evaluates");
+        assert_eq!(to_json(&unit).expect("converts"), serde_json::Value::Null);
+
+        let nested: Dynamic = engine.eval("[[1], [2, 3]]").expect("evaluates");
+        assert_eq!(
+            to_json(&nested).expect("converts"),
+            serde_json::json!([[1], [2, 3]])
+        );
+    }
+
+    /// A custom type is refused rather than stringified. A script ending on
+    /// `m` has not produced a result, and `"Machine"` in the output would be a
+    /// verdict that looks like data.
+    #[test]
+    fn a_custom_type_result_is_an_error_naming_the_type() {
+        // Any type the conversion does not know; a `Machine` or a `Snapshot`
+        // reaches the same branch and needs a booted machine to build.
+        let value = Dynamic::from(std::time::Duration::from_secs(1));
+        let err = to_json(&value).expect_err("no JSON form");
+        assert!(err.contains("no JSON form"), "{err}");
+        assert!(err.contains("end the script with a value"), "{err}");
+    }
+
+    /// Without `--json` nothing is written to stdout by the runner, so every
+    /// existing script keeps its `print` output as its whole product.
+    #[test]
+    fn the_default_run_writes_no_result() {
+        let engine = build_engine();
+        let value: Dynamic = engine.eval("42").expect("evaluates");
+        assert_eq!(result_output(&value, false).expect("ok"), "");
+        assert_eq!(result_output(&value, true).expect("ok"), "42\n");
     }
 
     #[test]

@@ -757,6 +757,30 @@ thresholds without recompiling or hand-editing NVRAM.
 ergonomic path — `m.set_dip("Difficulty", "Hard")` — resolving the option and
 choice from that metadata.
 
+### Results
+
+By default a script's only output channel is `print`, so a caller reads a
+verdict by grepping prose. `--json` makes the verdict a value: the script's
+final expression is written to stdout as JSON, and `print`/`debug` move to
+stderr so stdout carries only the result.
+
+```bash
+phosphor-script run probe.rhai --machine skyhook ~/roms --json | jq .verdict
+```
+
+```rhai
+let hits = machine().hits();
+print(`watched ${hits.len()} writes`);          // stderr
+#{ verdict: if hits.is_empty() { "clean" } else { "wrote" }, hits: hits.len() }
+```
+
+- Maps, arrays, strings, numbers, booleans, blobs (as byte arrays) and `()`
+  (as `null`) convert. A custom type is an error naming the type rather than a
+  stringified placeholder: a script ending on `m` has not produced a result,
+  and `"Machine"` in the output would be a verdict that looks like data.
+- Without `--json` nothing extra is written, so existing scripts are unchanged
+  whatever their last expression happens to be.
+
 ### Writing helpers
 
 A Rhai `fn` is **pure**: it cannot see the scope that calls it, so it cannot
