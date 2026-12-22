@@ -512,9 +512,19 @@ the shape of the rest of the spread is not.
   binding model needed no change. The repeat rate is the OS's, which is a
   consequence worth knowing: a player with key repeat turned off gets a step per
   press, which is MAME's behavior and is a reasonable floor.
-* **Gamepad.** Still unbound. `HostChord` is keyboard-only, so a pad binding is
-  a change to that model rather than a row in a table, and no other host action
-  needs one yet.
+* ~~**Gamepad.**~~ Bindable now. `HostChord` grew a `Pad` arm, so any host
+  action can sit on a controller button, set from the settings panel.
+
+  No action *defaults* to a pad, which is the part worth stating: an action
+  holds exactly one chord, so giving rewind a pad button by default would take
+  `Shift+F4` away from it. The arm exists so a player holding a controller can
+  choose, since reaching for the keyboard mid-game is the thing a rewind is
+  meant to save them from.
+
+  A pad chord has no modifier to hide behind, so unlike a shifted key it always
+  shadows a machine bound to the same button. `conflicts` reports that at launch
+  beside the keyboard shadowing it already reported, which matters most on a
+  cabinet whose pad is the player's only control.
 * **Audio across a jump.** The ring will hold or drop briefly on `load_state`.
   Whether that wants a short fade — the transport already has fade-in/fade-out
   ramps — is a question for the first person to hear it.

@@ -11,9 +11,15 @@
 //! per-machine (they are properties of the emulator, not the cabinet), each maps
 //! to exactly one chord, the only modifier is shift, and there is no analog
 //! anything.
+//!
+//! A chord is a key or a gamepad button. Keys are what every action defaults
+//! to; the pad arm is there so a player holding a controller can bind one
+//! rather than reaching for the keyboard, and "exactly one chord" is why no
+//! action defaults to a pad: it would cost that action its key.
 
 use std::collections::HashMap;
 
+use sdl3::gamepad::Button;
 use sdl3::keyboard::{Mod, Scancode};
 use serde::{Deserialize, Serialize};
 
@@ -92,26 +98,35 @@ impl HostAction {
     }
 }
 
-/// A key together with the modifier state it requires.
+/// What triggers a host action: a key with the modifier state it requires, or
+/// a gamepad button.
 ///
-/// Matched **exactly**, never as "at least these modifiers": bare `F5` fires
-/// only with shift up, `Shift+F5` only with shift down. Anything looser makes
-/// the two indistinguishable, so one of the pair could never be reached.
+/// A key is matched **exactly**, never as "at least these modifiers": bare `F5`
+/// fires only with shift up, `Shift+F5` only with shift down. Anything looser
+/// makes the two indistinguishable, so one of the pair could never be reached.
 ///
 /// Shift is the only modifier modelled. Ctrl and Alt were considered and left
 /// out: nothing in [`DEFAULTS`] needs them, and the one Ctrl chord the frontend
 /// has (Ctrl+`` ` `` for the console) is hardcoded in `emulator.rs` and is not a
 /// [`HostAction`] at all.
+///
+/// The [`Pad`](HostChord::Pad) arm exists for one reason: a player holding a
+/// gamepad has to put it down to reach a rewind, and reaching for the keyboard
+/// mid-game is the thing a rewind is supposed to save them from. No action
+/// *defaults* to a pad button, because an action gets one chord and giving
+/// rewind a pad by default would take `Shift+F4` away from it; the arm is here
+/// so the settings panel can bind one when a player wants it. Any connected pad
+/// fires it, like every other pad binding in the frontend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HostChord {
-    pub scancode: Scancode,
-    pub shift: bool,
+pub enum HostChord {
+    Key { scancode: Scancode, shift: bool },
+    Pad(Button),
 }
 
 impl HostChord {
     /// The key on its own, which will not fire while shift is held.
     pub const fn bare(scancode: Scancode) -> Self {
-        Self {
+        Self::Key {
             scancode,
             shift: false,
         }
@@ -119,7 +134,7 @@ impl HostChord {
 
     /// The key with shift held.
     pub const fn shift(scancode: Scancode) -> Self {
-        Self {
+        Self::Key {
             scancode,
             shift: true,
         }
@@ -131,9 +146,22 @@ impl HostChord {
     /// distinguishes them, so treating one as different from the other would
     /// only produce a hotkey that works on half a keyboard.
     pub fn from_event(scancode: Scancode, keymod: Mod) -> Self {
-        Self {
+        Self::Key {
             scancode,
             shift: keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+        }
+    }
+
+    /// The chord a gamepad button press represents.
+    pub const fn from_pad(button: Button) -> Self {
+        Self::Pad(button)
+    }
+
+    /// Whether this chord needs shift held. A pad button needs no modifier.
+    pub fn shift_held(self) -> bool {
+        match self {
+            Self::Key { shift, .. } => shift,
+            Self::Pad(_) => false,
         }
     }
 }
@@ -246,11 +274,21 @@ pub const DEFAULTS: &[(HostAction, HostChord)] = &[
 
 /// Human label for a chord in the legend and the rebinding panel.
 pub fn chord_label(chord: HostChord) -> String {
-    let key = key_label(chord.scancode);
-    if chord.shift {
-        format!("Shift+{key}")
-    } else {
-        key
+    match chord {
+        HostChord::Key { scancode, shift } => {
+            let key = key_label(scancode);
+            match shift {
+                true => format!("Shift+{key}"),
+                false => key,
+            }
+        }
+        // "Pad " rather than a bare button name, so a legend row reads as a
+        // controller binding instead of a key nobody can find. SDL's own
+        // lowercase name is kept verbatim ("back", "leftshoulder"), which is
+        // the spelling the machine-control panel and the `pad:` tokens already
+        // show; capitalizing only the first letter would help "Back" and do
+        // nothing for "leftshoulder".
+        HostChord::Pad(button) => format!("Pad {}", button.string()),
     }
 }
 
@@ -341,26 +379,42 @@ pub fn survives_text_entry(scancode: Scancode) -> bool {
 ///
 /// Keyed by scancode *number*, not name, for stability across SDL versions, the
 /// same reasoning `PhysicalInput`'s tokens use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A `Pad` override stores the button's *name* rather than a number, which is
+/// the opposite choice and for the same reason: `PhysicalInput::to_token`
+/// writes `pad:a`, and SDL's button names are the stable thing where its
+/// numbering is not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredChord {
     Bare(i32),
     Modified { code: i32, shift: bool },
+    Pad { pad: String },
 }
 
 impl StoredChord {
-    fn to_chord(self) -> Option<HostChord> {
+    fn to_chord(&self) -> Option<HostChord> {
         let (code, shift) = match self {
-            StoredChord::Bare(code) => (code, false),
-            StoredChord::Modified { code, shift } => (code, shift),
+            StoredChord::Bare(code) => (*code, false),
+            StoredChord::Modified { code, shift } => (*code, *shift),
+            // An unknown button name drops the override rather than failing
+            // the whole file, which is what a missing scancode does above.
+            StoredChord::Pad { pad } => {
+                return Button::from_string(pad).map(HostChord::Pad);
+            }
         };
-        Scancode::from_i32(code).map(|scancode| HostChord { scancode, shift })
+        Scancode::from_i32(code).map(|scancode| HostChord::Key { scancode, shift })
     }
 
     fn from_chord(chord: HostChord) -> Self {
-        StoredChord::Modified {
-            code: chord.scancode as i32,
-            shift: chord.shift,
+        match chord {
+            HostChord::Key { scancode, shift } => StoredChord::Modified {
+                code: scancode as i32,
+                shift,
+            },
+            HostChord::Pad(button) => StoredChord::Pad {
+                pad: button.string(),
+            },
         }
     }
 }
@@ -448,27 +502,38 @@ impl HostBindings {
     }
 }
 
-/// Host keys that a machine also binds, which the machine therefore cannot see.
+/// Host inputs that a machine also binds, which the machine therefore cannot
+/// see, with a label for the input each one takes.
 ///
 /// Reported at load so a shadowed control is visible rather than mysteriously
-/// dead. Debugger-modal actions are excluded: they only claim the key while the
-/// debugger is open, so the machine still gets it the rest of the time.
+/// dead. Debugger-modal actions are excluded: they only claim the input while
+/// the debugger is open, so the machine still gets it the rest of the time.
 ///
-/// Only *bare* chords can shadow anything. Game input is dispatched from the
+/// Only *bare* key chords can shadow a key. Game input is dispatched from the
 /// scancode alone with no regard for modifiers, so a machine bound to F6 still
 /// receives F6 when the frontend holds Shift+F6; the two never collide.
+///
+/// A pad chord has no modifier to hide behind, so it always shadows a machine
+/// bound to the same button. That is the cost of binding a host action to a
+/// pad, and it is the reason to report it: on a cabinet whose pad is the
+/// player's only control, taking a button for rewind silently removes it from
+/// the game.
 pub fn conflicts(
     bindings: &HostBindings,
     machine_keys: &[Scancode],
-) -> Vec<(HostAction, Scancode)> {
+    machine_pads: &[Button],
+) -> Vec<(HostAction, String)> {
     DEFAULTS
         .iter()
         .map(|(action, _)| *action)
         .filter(|a| !a.is_debugger_modal())
         .filter_map(|action| {
             let chord = bindings.key_for(action)?;
-            (!chord.shift && machine_keys.contains(&chord.scancode))
-                .then_some((action, chord.scancode))
+            let shadowed = match chord {
+                HostChord::Key { scancode, shift } => !shift && machine_keys.contains(&scancode),
+                HostChord::Pad(button) => machine_pads.contains(&button),
+            };
+            shadowed.then(|| (action, chord_label(chord)))
         })
         .collect()
 }
@@ -664,15 +729,11 @@ mod tests {
     #[test]
     fn every_default_chord_is_unique() {
         // Two actions on one chord would make the press ambiguous. Compared on
-        // the pair, not the scancode: F8 and Shift+F8 are legitimately distinct.
-        let mut keys: Vec<(i32, bool)> = DEFAULTS
-            .iter()
-            .map(|(_, chord)| (chord.scancode as i32, chord.shift))
-            .collect();
-        let before = keys.len();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(before, keys.len(), "duplicate default host chord");
+        // the whole chord, not the scancode: F8 and Shift+F8 are legitimately
+        // distinct.
+        let unique: std::collections::HashSet<HostChord> =
+            DEFAULTS.iter().map(|(_, chord)| *chord).collect();
+        assert_eq!(DEFAULTS.len(), unique.len(), "duplicate default host chord");
     }
 
     #[test]
@@ -764,7 +825,7 @@ mod tests {
     fn conflicts_report_machine_shadowing_but_not_debugger_keys() {
         let b = HostBindings::default();
         // A machine binding ` and / loses both to the frontend.
-        let found = conflicts(&b, &[Scancode::Grave, Scancode::Slash, Scancode::F8]);
+        let found = conflicts(&b, &[Scancode::Grave, Scancode::Slash, Scancode::F8], &[]);
         let actions: Vec<HostAction> = found.iter().map(|(a, _)| *a).collect();
         assert!(actions.contains(&HostAction::ToggleDipPanel));
         assert!(actions.contains(&HostAction::ToggleKeyLegend));
@@ -779,7 +840,7 @@ mod tests {
         // still receives F12 while the frontend holds Shift+F12.
         let mut b = HostBindings::default();
         b.rebind(HostAction::Screenshot, HostChord::shift(Scancode::F12));
-        let found = conflicts(&b, &[Scancode::F12]);
+        let found = conflicts(&b, &[Scancode::F12], &[]);
         assert!(
             found.is_empty(),
             "Shift+F12 cannot take F12 from a machine, got {found:?}"
@@ -788,8 +849,45 @@ mod tests {
         // the assertion above meaningful.
         b.rebind(HostAction::Screenshot, HostChord::bare(Scancode::F12));
         assert_eq!(
-            conflicts(&b, &[Scancode::F12]),
-            vec![(HostAction::Screenshot, Scancode::F12)]
+            conflicts(&b, &[Scancode::F12], &[]),
+            vec![(HostAction::Screenshot, "F12".to_string())]
+        );
+    }
+
+    /// A pad chord has no modifier to hide behind, so it always takes the
+    /// button from the machine, and the report has to say so: on a cabinet
+    /// whose pad is the only control, that button is simply gone from the game.
+    #[test]
+    fn a_pad_chord_shadows_a_machine_bound_to_the_same_button() {
+        let mut b = HostBindings::default();
+        b.rebind(HostAction::Rewind, HostChord::Pad(Button::Back));
+
+        assert_eq!(
+            conflicts(&b, &[], &[Button::Back]),
+            vec![(HostAction::Rewind, "Pad back".to_string())]
+        );
+        assert!(
+            conflicts(&b, &[], &[Button::Start]).is_empty(),
+            "a different button is not a conflict"
+        );
+        assert!(
+            conflicts(&b, &[Scancode::F4], &[]).is_empty(),
+            "a pad chord cannot shadow a key"
+        );
+    }
+
+    /// A pad binding survives a round trip through `state.toml`, by button
+    /// name rather than number, the way `PhysicalInput`'s tokens do.
+    #[test]
+    fn a_pad_binding_round_trips_through_the_stored_form() {
+        let mut b = HostBindings::default();
+        b.rebind(HostAction::Rewind, HostChord::Pad(Button::Back));
+        let toml = toml::to_string(&b).expect("serializes");
+        assert!(toml.contains("pad"), "stored by name: {toml}");
+        let back: HostBindings = toml::from_str(&toml).expect("deserializes");
+        assert_eq!(
+            back.key_for(HostAction::Rewind),
+            Some(HostChord::Pad(Button::Back))
         );
     }
 
@@ -823,9 +921,11 @@ mod tests {
             HostAction::StepFrame,
             HostAction::ToggleDebugPause,
         ] {
-            let chord = b.key_for(action).expect("bound");
+            let HostChord::Key { scancode, .. } = b.key_for(action).expect("bound") else {
+                panic!("{action:?} must stay on a key: a pad cannot type into a field");
+            };
             assert!(
-                survives_text_entry(chord.scancode),
+                survives_text_entry(scancode),
                 "{action:?} is back on a key that types"
             );
         }

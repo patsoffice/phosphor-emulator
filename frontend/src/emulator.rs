@@ -427,13 +427,24 @@ pub fn run(
                 _ => None,
             })
             .collect();
+        // Pad buttons too, since a host action bound to one shadows the
+        // machine's button exactly as a bare key shadows its key.
+        let machine_pads: Vec<sdl3::gamepad::Button> = bindings
+            .all_physical()
+            .filter_map(|p| match p {
+                PhysicalInput::PadButton(b) => Some(b),
+                _ => None,
+            })
+            .collect();
         let panel_key = host_bindings
             .key_for(HostAction::ToggleSettingsPanel)
             .map(crate::host_keys::chord_label)
             .unwrap_or_else(|| "unbound".to_string());
-        for (action, key) in crate::host_keys::conflicts(&host_bindings, &machine_keys) {
+        for (action, input) in
+            crate::host_keys::conflicts(&host_bindings, &machine_keys, &machine_pads)
+        {
             log::warn!(
-                "{key:?} is the '{}' hotkey, so {machine_name} cannot see it. \
+                "{input} is the '{}' hotkey, so {machine_name} cannot see it. \
                  Rebind either side in the settings panel ({panel_key}).",
                 action.label()
             );
@@ -932,6 +943,18 @@ pub fn run(
                     Event::KeyDown {
                         scancode: Some(sc), ..
                     } if crate::host_keys::is_modifier(*sc) => continue,
+                    // A pad button binds too, which is the whole point of the
+                    // pad arm: a player holding a controller can give rewind a
+                    // button and never reach for the keyboard. It costs the
+                    // machine that button, which the conflict report says at
+                    // the next launch.
+                    Event::GamepadButtonDown { button, .. } => {
+                        settings_state
+                            .pending_host_rebind
+                            .push((action, HostChord::from_pad(*button)));
+                        settings_state.capturing_host = None;
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -1056,24 +1079,37 @@ pub fn run(
                             sc,
                             *keymod,
                             live,
-                            chord.shift,
+                            chord.shift_held(),
                             host_bindings.action_for(chord)
                         );
                     }
                     host_bindings.action_for(chord)
                 }
+                // A pad button reaches the hotkeys too, so a player holding a
+                // controller can rebind one to an action and never put it
+                // down. No action defaults to a pad, so this resolves to
+                // `None` until somebody binds one in the settings panel.
+                Event::GamepadButtonDown { button, .. } => {
+                    host_bindings.action_for(HostChord::from_pad(*button))
+                }
                 _ => None,
             };
+
+            // Whether this press is a key autorepeat. The arms below that want
+            // one press per press test it rather than patterning on
+            // `Event::KeyDown { repeat: false, .. }`, because `hot` now also
+            // resolves from a pad button, and an arm that insisted on a
+            // `KeyDown` would quietly never fire for a pad binding. SDL sends
+            // no repeats for a pad button, so a pad press is never a repeat.
+            let hot_repeat = matches!(&event, Event::KeyDown { repeat: true, .. });
 
             match event {
                 Event::Quit { .. } => break 'main,
 
-                Event::KeyDown { .. } if hot == Some(HostAction::Quit) => break 'main,
+                _ if hot == Some(HostAction::Quit) => break 'main,
 
                 // Toggle the debug panel
-                Event::KeyDown { repeat: false, .. }
-                    if has_debug && hot == Some(HostAction::ToggleDebugPanel) =>
-                {
+                _ if !hot_repeat && has_debug && hot == Some(HostAction::ToggleDebugPanel) => {
                     debug_state.active = !debug_state.active;
                     if debug_state.active {
                         if let Some(bus) = machine.debug_bus() {
@@ -1101,10 +1137,10 @@ pub fn run(
                 // Step one instruction (debug + paused). The step keys are
                 // ordered by granularity and all of them are rebindable, so
                 // `host_keys::DEFAULTS` is the authority for which is which.
-                Event::KeyDown { repeat: false, .. }
-                    if debug_state.active
-                        && debug_state.run_mode == RunMode::Paused
-                        && hot == Some(HostAction::StepInstruction) =>
+                _ if !hot_repeat
+                    && debug_state.active
+                    && debug_state.run_mode == RunMode::Paused
+                    && hot == Some(HostAction::StepInstruction) =>
                 {
                     // Queued; the drain refuses it during a take and arms
                     // the mode for execute_frame otherwise.
@@ -1114,10 +1150,10 @@ pub fn run(
                 // Step one cycle (debug + paused). Queued; the drain
                 // refuses it during a take and arms the mode for
                 // execute_frame otherwise.
-                Event::KeyDown { repeat: false, .. }
-                    if debug_state.active
-                        && debug_state.run_mode == RunMode::Paused
-                        && hot == Some(HostAction::StepCycle) =>
+                _ if !hot_repeat
+                    && debug_state.active
+                    && debug_state.run_mode == RunMode::Paused
+                    && hot == Some(HostAction::StepCycle) =>
                 {
                     commands.submit(crate::session::SessionCommand::StepCycle);
                 }
@@ -1125,10 +1161,10 @@ pub fn run(
                 // Step frame — run one frame, pause at the next frame start
                 // (debug + paused). Queued; the drain arms the mode and the
                 // next `execute_frame` runs exactly one frame.
-                Event::KeyDown { repeat: false, .. }
-                    if debug_state.active
-                        && debug_state.run_mode == RunMode::Paused
-                        && hot == Some(HostAction::StepFrame) =>
+                _ if !hot_repeat
+                    && debug_state.active
+                    && debug_state.run_mode == RunMode::Paused
+                    && hot == Some(HostAction::StepFrame) =>
                 {
                     commands.submit(crate::session::SessionCommand::StepFrame);
                 }
@@ -1137,23 +1173,22 @@ pub fn run(
                 // debugger-modal key: with the debugger closed the game
                 // keeps the key, as `HostAction` documents. Queued like F5;
                 // the drain resolves it.
-                Event::KeyDown { repeat: false, .. }
-                    if debug_state.active && hot == Some(HostAction::ToggleDebugPause) =>
+                _ if !hot_repeat
+                    && debug_state.active
+                    && hot == Some(HostAction::ToggleDebugPause) =>
                 {
                     commands.submit(crate::session::SessionCommand::TogglePause);
                 }
 
                 // ?: Toggle the key legend (works with no other panel open)
-                Event::KeyDown { repeat: false, .. }
-                    if hot == Some(HostAction::ToggleKeyLegend) =>
-                {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleKeyLegend) => {
                     settings_state.legend_visible = !settings_state.legend_visible;
                 }
 
                 // Soft reset: the reset button on the cabinet. Queued; the
                 // drain after the poll executes it (and refuses it during a
                 // take) so the order against game input is defined.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::Reset) => {
+                _ if !hot_repeat && hot == Some(HostAction::Reset) => {
                     commands.submit(crate::session::SessionCommand::ResetSoft);
                 }
 
@@ -1161,15 +1196,13 @@ pub fn run(
                 // reset, like MAME's Service Mode DIP. Queued; the drain
                 // flips the latch and resets, and the resync below asserts
                 // it on the way back up.
-                Event::KeyDown { repeat: false, .. }
-                    if hot == Some(HostAction::ToggleServiceMode) =>
-                {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleServiceMode) => {
                     commands.submit(crate::session::SessionCommand::ToggleServiceMode);
                 }
 
                 // Hard reset: the power switch. Queued for the same reason;
                 // the drain returns a rebuild the loop top services.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::HardReset) => {
+                _ if !hot_repeat && hot == Some(HostAction::HardReset) => {
                     commands.submit(crate::session::SessionCommand::ResetHard);
                 }
 
@@ -1178,24 +1211,24 @@ pub fn run(
                 // there; stopping writes the file. Queued; the drain stops
                 // a live recording, refuses arming during a replay, and
                 // returns a rebuild for arming otherwise.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::MovieRecord) => {
+                _ if !hot_repeat && hot == Some(HostAction::MovieRecord) => {
                     commands.submit(crate::session::SessionCommand::MovieRecordToggle);
                 }
 
                 // Quick save. Queued; the drain executes it, so a save and
                 // game input in the same batch keep a defined order.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::QuickSave) => {
+                _ if !hot_repeat && hot == Some(HostAction::QuickSave) => {
                     commands.submit(crate::session::SessionCommand::SaveState);
                 }
 
                 // Quick load. Queued for the same reason; the drain refuses
                 // it during a take and resyncs after it.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::QuickLoad) => {
+                _ if !hot_repeat && hot == Some(HostAction::QuickLoad) => {
                     commands.submit(crate::session::SessionCommand::LoadState);
                 }
 
                 // Toggle the profiler
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::ToggleProfiler) => {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleProfiler) => {
                     if profile_state.active {
                         machine.set_profiling(false);
                         match profile_state.stop() {
@@ -1225,8 +1258,9 @@ pub fn run(
                 }
 
                 // Shift+F1: Toggle input settings panel (machines with typed controls)
-                Event::KeyDown { repeat: false, .. }
-                    if has_typed_controls && hot == Some(HostAction::ToggleSettingsPanel) =>
+                _ if !hot_repeat
+                    && has_typed_controls
+                    && hot == Some(HostAction::ToggleSettingsPanel) =>
                 {
                     settings_state.active = !settings_state.active;
                     settings_state.capturing = None;
@@ -1263,9 +1297,7 @@ pub fn run(
                 }
 
                 // Backtick (`): Toggle DIP switch panel (machines with DIP banks)
-                Event::KeyDown { repeat: false, .. }
-                    if has_dip && hot == Some(HostAction::ToggleDipPanel) =>
-                {
+                _ if !hot_repeat && has_dip && hot == Some(HostAction::ToggleDipPanel) => {
                     settings_state.dip_active = !settings_state.dip_active;
                     video.resize_window(
                         win_w * scale
@@ -1281,9 +1313,7 @@ pub fn run(
 
                 // Shift+backtick: the display knobs. Every machine has them,
                 // since they are about the tube rather than about the game.
-                Event::KeyDown { repeat: false, .. }
-                    if hot == Some(HostAction::ToggleDisplayPanel) =>
-                {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleDisplayPanel) => {
                     settings_state.display_active = !settings_state.display_active;
                     if settings_state.display_active {
                         // Open on whatever is actually in force, so the sliders
@@ -1303,23 +1333,21 @@ pub fn run(
                     );
                 }
 
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::ToggleThrottle) => {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleThrottle) => {
                     throttle = !throttle;
                     if throttle {
                         next_frame_time = Instant::now() + frame_duration;
                     }
                 }
 
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::ToggleFps) => {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleFps) => {
                     show_fps = !show_fps;
                     fps_smoothed = machine.frame_rate_hz();
                     fps_last_instant = Instant::now();
                 }
 
                 // Mouse grab toggle
-                Event::KeyDown { repeat: false, .. }
-                    if hot == Some(HostAction::ToggleMouseGrab) =>
-                {
+                _ if !hot_repeat && hot == Some(HostAction::ToggleMouseGrab) => {
                     mouse_grabbed = !mouse_grabbed;
                     video.set_relative_mouse_mode(&sdl_mouse, mouse_grabbed);
                     // Ungrabbing stops mouse events reaching the game, so a
@@ -1347,7 +1375,7 @@ pub fn run(
                 // the auto-pause (from Running the machine holds after the
                 // single frame) and runs through the unified pause state, so
                 // the key also works with the debugger open.
-                Event::KeyDown { .. } if hot == Some(HostAction::FrameAdvance) => {
+                _ if hot == Some(HostAction::FrameAdvance) => {
                     commands.submit(crate::session::SessionCommand::AdvanceFrame);
                 }
 
@@ -1362,14 +1390,14 @@ pub fn run(
                 // Queued, so several repeats inside one event batch become one
                 // restore of the checkpoint they land on rather than a restore
                 // each.
-                Event::KeyDown { .. } if hot == Some(HostAction::Rewind) => {
+                _ if hot == Some(HostAction::Rewind) => {
                     commands.submit(crate::session::SessionCommand::Rewind);
                 }
 
                 // Toggle pause (frontend-level control, not a game input).
                 // Queued and resolved at the drain, so two toggles in one
                 // batch toggle twice.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::TogglePause) => {
+                _ if !hot_repeat && hot == Some(HostAction::TogglePause) => {
                     commands.submit(crate::session::SessionCommand::TogglePause);
                 }
 
@@ -1377,7 +1405,7 @@ pub fn run(
                 // helper (the one definition of "the frame this cabinet
                 // displays", which the golden pins hash), applies the
                 // cabinet's gel, and writes the PNG.
-                Event::KeyDown { repeat: false, .. } if hot == Some(HostAction::Screenshot) => {
+                _ if !hot_repeat && hot == Some(HostAction::Screenshot) => {
                     commands.submit(crate::session::SessionCommand::CaptureFrame);
                 }
 
