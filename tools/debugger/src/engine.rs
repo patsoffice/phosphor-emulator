@@ -3118,6 +3118,23 @@ impl Engine {
         let was = self.pos();
         self.s().mutate()?.restore(&snapshot)?;
         self.stop_at = None;
+        // Put the cursor back where the machine now is: the first event not
+        // yet delivered at the restored position. The same expression `mark`
+        // uses, and for the same reason.
+        //
+        // Leaving it ahead is what this used to do, and it broke the log's
+        // one invariant. `log_inputs` computes its truncation point from the
+        // cursor, so the next input inserted itself there, behind entries with
+        // later positions; `marker_at`, `history` and `deliver_due` all read
+        // the log as sorted. The timeline being unreplayable after a restore
+        // hid it in process but not beyond it, since `history {json: true}`
+        // exports the damaged order for a later `replay` to take back.
+        //
+        // Rewound rather than truncated, which matters for a scheduled edge:
+        // `input {frames: N}` logs the release at a future frame, so a restore
+        // to before that release has to leave it due rather than drop it, or
+        // running forward again leaves the button stuck down.
+        self.cursor = self.log.partition_point(|(at, _)| *at <= self.pos());
         self.host_unreplayable("a snapshot was restored");
 
         text(format!(

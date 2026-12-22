@@ -41,6 +41,106 @@ fn err(r: phosphor_debugger::ToolResult) -> String {
     r.expect_err("tool failed")
 }
 
+/// Every logged event, in the order the log holds them, as
+/// `history {json: true}` exports it.
+fn logged_positions(e: &Engine) -> Vec<(u64, u64)> {
+    let json = text(e.history(true));
+    let doc: serde_json::Value = serde_json::from_str(&json).expect("a history document");
+    doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|ev| {
+            (
+                ev["frame"].as_u64().expect("frame"),
+                ev["cycle"].as_u64().expect("cycle"),
+            )
+        })
+        .collect()
+}
+
+/// The replay log is kept sorted by position, and a restore must not break
+/// that.
+///
+/// `restore` puts the machine back but used to leave the cursor, the index of
+/// the first undelivered event, where it was. With the cursor ahead of the
+/// machine, the next `input` computed its truncation point from there and
+/// inserted the new event at the cursor, behind entries with later positions.
+/// `marker_at`, `history` and `deliver_due` all read the log as sorted, and
+/// `history {json: true}` exports the damaged order for a later `replay` to
+/// take back, so the guard that hides it (a restore marks the timeline
+/// unreplayable) does not outlive the damage.
+#[test]
+fn a_restore_leaves_the_replay_log_sorted() {
+    let mut e = bare();
+
+    text(e.run_frames(2, false));
+    text(e.input("coin", true, None));
+    text(e.snapshot("here"));
+
+    // Run on and log more, so the cursor advances past the snapshot's place.
+    text(e.run_frames(3, false));
+    text(e.input("p1_start", true, None));
+
+    text(e.restore("here"));
+
+    // An input after the restore lands at the restored position, which is
+    // behind events the log still holds.
+    text(e.input("coin", false, None));
+
+    let positions = logged_positions(&e);
+    let mut sorted = positions.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        positions, sorted,
+        "the log must stay sorted by position; got {positions:?}"
+    );
+}
+
+/// A restore rewinds the cursor rather than truncating, so an edge scheduled
+/// for a frame the restore went behind is due again.
+///
+/// `input {frames: N}` logs the release at a future frame. Dropping those on a
+/// restore would strand the control: running forward from the restored point
+/// would press the button and never release it.
+#[test]
+fn a_restore_leaves_a_scheduled_release_still_due() {
+    let mut e = bare();
+
+    // Press now, release logged ten frames out.
+    text(e.input("coin", true, Some(10)));
+    let before = text(e.history(false));
+    assert!(
+        before.contains("2 event(s), 1 delivered"),
+        "the press is delivered and the release is not: {before}"
+    );
+
+    text(e.snapshot("pressed"));
+    // Run past the release, which delivers it.
+    text(e.run_frames(12, false));
+    let after = text(e.history(false));
+    assert!(
+        after.contains("2 event(s), 2 delivered"),
+        "the release has fired: {after}"
+    );
+
+    // Back to before it fired: it has to be waiting again.
+    text(e.restore("pressed"));
+    let restored = text(e.history(false));
+    assert!(
+        restored.contains("2 event(s), 1 delivered"),
+        "the release is due again rather than lost: {restored}"
+    );
+
+    // And running forward delivers it a second time.
+    text(e.run_frames(12, false));
+    let replayed = text(e.history(false));
+    assert!(
+        replayed.contains("2 event(s), 2 delivered"),
+        "the release fires again on the way forward: {replayed}"
+    );
+}
+
 #[test]
 fn a_snapshot_restores_the_machine_and_the_clock() {
     let mut e = bare();
