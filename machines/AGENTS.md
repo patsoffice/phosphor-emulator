@@ -349,7 +349,16 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
 - `atari/vector/color_conversions.rs` - Atari's color vector conversion class
 - `atari/regulator_audio.rs` - Atari Regulator/Audio II PCB 035435, 8 machines,
   vector and raster both
-- `atari/system1/board.rs` - Atari System 1 cartridge motherboard (MC68010 + M6502)
+- `atari/system1/board.rs` - Atari System 1 cartridge motherboard (MC68010 + M6502).
+  Carries the one mapped window in this crate that is **not hardware**:
+  `DEBUG_SCRATCH_BASE`, 2 KB at `500000`, so a tool that calls a ROM routine
+  directly has a stack that cannot land on game data. It is marked as
+  not-hardware in the module header, in the `Region` variant and in its own doc
+  block, because a region table a tool reads has to say which rows are the board.
+  `phosphor-emulator-p4ng` tracks removing it. Do not take it as license for a
+  second one: the bar it cleared is that the alternative (a stack in the game's
+  own work RAM) was measured, had no placement that worked, and produced wrong
+  answers rather than missing ones
 - `gottlieb/board.rs` - Gottlieb System 80 (I8088 + M6502 sound)
 - `btime/board.rs` - Data East btime (M6502 + M6502 sound + two AY-3-8910s),
   with a `BtimeConfig` per game for the family's variation points

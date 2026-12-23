@@ -791,7 +791,8 @@ inventory::submit! {
 mod tests {
     use super::*;
     use crate::atari::system1::board::{
-        self, GfxBank, Region, VBLANK_SCANLINE, build_tile_gfx, irgb4444_to_rgb,
+        self, DEBUG_SCRATCH_BASE, DEBUG_SCRATCH_END, DEBUG_SCRATCH_LEN, GfxBank, Region,
+        VBLANK_SCANLINE, build_tile_gfx, irgb4444_to_rgb,
     };
     use phosphor_core::core::machine::{
         InputConfigurable, MachineCore, Nvram, Renderable, SaveState,
@@ -932,6 +933,82 @@ mod tests {
         assert_eq!(sys.bus_read(BusMaster::Cpu(0), 0xB0_0000), 0x0ABC);
         sys.bus_write(BusMaster::Cpu(0), 0xA0_3000, 0x1234);
         assert_eq!(sys.bus_read(BusMaster::Cpu(0), 0xA0_3000), 0x1234);
+    }
+
+    /// The scratch block answers like RAM at both ends and at every width the
+    /// bus offers. A stack is pushed with word writes and read back with byte
+    /// reads often enough that "it round-trips a word" is not the whole claim.
+    #[test]
+    fn debug_scratch_ram_round_trips_at_every_width() {
+        let mut sys = MarbleSystem::new();
+        let top = DEBUG_SCRATCH_END & !1;
+
+        // Words at the first and last addressable positions.
+        sys.bus_write(BusMaster::Cpu(0), DEBUG_SCRATCH_BASE, 0xDEAD);
+        sys.bus_write(BusMaster::Cpu(0), top, 0xBEEF);
+        assert_eq!(sys.bus_read(BusMaster::Cpu(0), DEBUG_SCRATCH_BASE), 0xDEAD);
+        assert_eq!(sys.bus_read(BusMaster::Cpu(0), top), 0xBEEF);
+
+        // Bytes: each strobe writes its own half and leaves the other alone,
+        // which is what a byte push onto this stack depends on.
+        let (even, odd) = (DEBUG_SCRATCH_BASE + 0x10, DEBUG_SCRATCH_BASE + 0x11);
+        sys.bus_write(BusMaster::Cpu(0), even, 0x0000);
+        sys.board.bus_write_byte(BusMaster::Cpu(0), odd, 0x5A);
+        assert_eq!(sys.bus_read(BusMaster::Cpu(0), even), 0x005A);
+        sys.board.bus_write_byte(BusMaster::Cpu(0), even, 0xA5);
+        assert_eq!(sys.bus_read(BusMaster::Cpu(0), even), 0xA55A);
+        assert_eq!(sys.board.bus_read_byte(BusMaster::Cpu(0), even), 0xA5);
+        assert_eq!(sys.board.bus_read_byte(BusMaster::Cpu(0), odd), 0x5A);
+    }
+
+    /// The block is 2 KB and it stops. Its neighbors have to stay open bus, or
+    /// a tool that walks off the end of its stack gets a plausible zero back
+    /// instead of the nothing the board would have given it.
+    #[test]
+    fn debug_scratch_ram_stops_where_it_says_it_does() {
+        let mut sys = MarbleSystem::new();
+        assert_eq!(DEBUG_SCRATCH_LEN, 0x800);
+        assert_eq!(
+            DEBUG_SCRATCH_END,
+            DEBUG_SCRATCH_BASE + DEBUG_SCRATCH_LEN - 1
+        );
+
+        for addr in [DEBUG_SCRATCH_BASE - 2, DEBUG_SCRATCH_END + 1] {
+            sys.bus_write(BusMaster::Cpu(0), addr, 0x1234);
+            assert_eq!(
+                sys.bus_read(BusMaster::Cpu(0), addr),
+                0xFFFF,
+                "${addr:06X} is outside the scratch block and must read open bus"
+            );
+        }
+
+        // And work RAM did not grow. The gap above it is why the block is at
+        // 500000 rather than 402000: a tool reading this board's region table
+        // must not be able to mistake scratch for more work RAM.
+        sys.bus_write(BusMaster::Cpu(0), 0x40_2000, 0x1234);
+        assert_eq!(sys.bus_read(BusMaster::Cpu(0), 0x40_2000), 0xFFFF);
+    }
+
+    /// Scratch is machine state, so a snapshot round-trips it. Each probe sets
+    /// its own stack pointer, but a byte surviving a restore that should not
+    /// have is a channel between probes, and a silent one.
+    #[test]
+    fn debug_scratch_ram_survives_a_save_state_round_trip() {
+        let mut sys = MarbleSystem::new();
+        sys.bus_write(BusMaster::Cpu(0), DEBUG_SCRATCH_BASE + 0x40, 0xC0DE);
+        let data = SaveState::save_state(&sys).expect("save");
+
+        let mut restored = MarbleSystem::new();
+        assert_eq!(
+            restored.bus_read(BusMaster::Cpu(0), DEBUG_SCRATCH_BASE + 0x40),
+            0x0000,
+            "a fresh machine starts with scratch clear"
+        );
+        SaveState::load_state(&mut restored, &data).unwrap();
+        assert_eq!(
+            restored.bus_read(BusMaster::Cpu(0), DEBUG_SCRATCH_BASE + 0x40),
+            0xC0DE
+        );
     }
 
     #[test]

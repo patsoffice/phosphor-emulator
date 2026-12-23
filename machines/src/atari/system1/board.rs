@@ -75,6 +75,11 @@
 //!   FC0001         R  Sound response read       FE0001  W  Sound command write
 //! ```
 //!
+//! One window in this board's map is **not on the board**: `500000-5007FF` is
+//! [`DEBUG_SCRATCH_BASE`], scratch RAM for a tool that calls a ROM routine
+//! directly and needs a stack that cannot land on game data. Everything else
+//! above is hardware. See that constant for why it is here and what it costs.
+//!
 //! ## Byte registers on a word bus
 //! The single-byte control registers sit at odd addresses (`860001`, `880001`,
 //! `8A0001`, …). A 68000 byte write becomes a word read-modify-write at the even
@@ -119,7 +124,52 @@ pub enum Region {
     Mob = 6,
     Alpha = 7,
     Palette = 8,
+    /// Debug scratch RAM (500000-5007FF). **Not on the board.** See
+    /// [`DEBUG_SCRATCH_BASE`].
+    Scratch = 9,
 }
+
+// ---------------------------------------------------------------------------
+// Debug scratch RAM
+// ---------------------------------------------------------------------------
+
+/// Base of a block of RAM that **no System 1 board has**, placed where no
+/// System 1 program addresses anything.
+///
+/// It exists for one job: give a tool that calls a ROM routine directly a stack
+/// to call it on. The alternative is the game's own work RAM, and there is
+/// nowhere in it that works. A planted stack has to clear the game's live
+/// frames, which grow *down* from around `401DE2`, so it must start below them;
+/// but the room below them is record data the called routine reads and the
+/// caller is trying to compare. Project Sisyphus measured the gap at 256 bytes,
+/// between the height grid at `401C28` and the lowest address its comparison
+/// can ignore, against a deepest measured call chain of 260. A chain that nests
+/// deeper than Atari's own therefore spills onto data and is reported as the
+/// routine having changed it, which is a wrong answer rather than a missing one.
+///
+/// Scratch RAM removes the class instead of widening the budget: a stack here
+/// cannot touch game data at any depth, so no arithmetic has to be right.
+///
+/// ## Why it is always mapped, and what that costs
+/// A board whose region table is honest is worth more than one that hides this,
+/// so it is named for what it is and listed with everything else rather than
+/// switched on by a flag nothing records. The cost is stated plainly: a read of
+/// `500000` returns zero here and open bus on the real board, and no game notices
+/// only because no game looks.
+///
+/// ## Why 500000 and not 402000
+/// Immediately above work RAM reads as a bigger work RAM, in a region table and
+/// in a memory dump both, and the tools that consume that table are the ones
+/// this is for. `500000` can only be what it says it is.
+pub const DEBUG_SCRATCH_BASE: u32 = 0x50_0000;
+
+/// Size of [`DEBUG_SCRATCH_BASE`]'s block: 2 KB, against a deepest measured
+/// chain of 260 bytes. The headroom is the point. A budget that has to be
+/// checked is the thing being removed.
+pub const DEBUG_SCRATCH_LEN: u32 = 0x800;
+
+/// Last address of the scratch block.
+pub const DEBUG_SCRATCH_END: u32 = DEBUG_SCRATCH_BASE + DEBUG_SCRATCH_LEN - 1;
 
 // ---------------------------------------------------------------------------
 // Motherboard alpha font (shared across all System 1 games)
@@ -914,6 +964,13 @@ impl AtariSystem1Board {
             "Palette RAM",
             0xB0_0000,
             0x800,
+            AccessKind::ReadWrite,
+        )
+        .region(
+            Region::Scratch,
+            "Debug scratch RAM",
+            DEBUG_SCRATCH_BASE,
+            DEBUG_SCRATCH_LEN,
             AccessKind::ReadWrite,
         );
         map
@@ -1786,7 +1843,8 @@ impl AtariSystem1Board {
             | 0x40_0000..=0x40_1FFF
             | 0x90_0000..=0x9F_FFFF
             | 0xA0_0000..=0xA0_3FFF
-            | 0xB0_0000..=0xB0_07FF => self.map.read_bus_word_be(addr),
+            | 0xB0_0000..=0xB0_07FF
+            | DEBUG_SCRATCH_BASE..=DEBUG_SCRATCH_END => self.map.read_bus_word_be(addr),
             0x08_0000..=0x08_7FFF => self.slapstic_read(addr),
             0x2E_0000..=0x2E_0001 => self.int3_state(),
             0xF0_0000..=0xF0_03FF => self.eeprom[((addr >> 1) & 0x1FF) as usize] as u16,
@@ -1814,7 +1872,8 @@ impl AtariSystem1Board {
             0x40_0000..=0x40_1FFF
             | 0x90_0000..=0x9F_FFFF
             | 0xA0_0000..=0xA0_3FFF
-            | 0xB0_0000..=0xB0_07FF => self.map.write_bus_word_be(addr, data),
+            | 0xB0_0000..=0xB0_07FF
+            | DEBUG_SCRATCH_BASE..=DEBUG_SCRATCH_END => self.map.write_bus_word_be(addr, data),
             0x80_0000..=0x80_0001 => self.xscroll = data,
             0x82_0000..=0x82_0001 => self.yscroll = data,
             0x84_0000..=0x84_0001 => self.priority_pens = data,
@@ -1858,7 +1917,8 @@ impl AtariSystem1Board {
             | 0x90_0000..=0x9F_FFFF
             | 0xA0_0000..=0xA0_3FFF
             | 0xB0_0000..=0xB0_07FF
-            | 0xF6_0000..=0xF6_0003 => {
+            | 0xF6_0000..=0xF6_0003
+            | DEBUG_SCRATCH_BASE..=DEBUG_SCRATCH_END => {
                 let word = self.bus_read(master, addr & !1);
                 select_byte(word, addr)
             }
@@ -1886,7 +1946,8 @@ impl AtariSystem1Board {
             0x40_0000..=0x40_1FFF
             | 0x90_0000..=0x9F_FFFF
             | 0xA0_0000..=0xA0_3FFF
-            | 0xB0_0000..=0xB0_07FF => {
+            | 0xB0_0000..=0xB0_07FF
+            | DEBUG_SCRATCH_BASE..=DEBUG_SCRATCH_END => {
                 let word_addr = addr & !1;
                 let word = self.map.read_bus_word_be(word_addr);
                 let merged = if addr & 1 != 0 {
