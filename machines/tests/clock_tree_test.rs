@@ -279,7 +279,7 @@ fn the_migrated_dividers_kept_their_ratios() {
         // sound 6502 at 500 kHz from the 1.5 MHz main tick, was (1, 3)
         (
             "btime",
-            phosphor_machines::btime::clock_tree(),
+            phosphor_machines::btime::board::clock_tree(),
             Clk::SoundCpu,
             (1, 3),
         ),

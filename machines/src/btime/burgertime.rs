@@ -1,6 +1,6 @@
 //! Burgertime (Data East, 1982) — the first game on the btime board.
 //!
-//! Thin wrapper around the shared [`BtimeBoard`] (see `btime.rs`) following the
+//! Thin wrapper around the shared [`BtimeBoard`] (see `board.rs`) following the
 //! Board Wrapper Pattern (`joust.rs` / `gridlee.rs`): it constructs the board,
 //! registers the machine, defines the ROM regions, and wires the game-specific
 //! inputs and DIP banks. The board provides video and sound; the CPUs live
@@ -16,7 +16,7 @@ use phosphor_core::cpu::Cpu;
 use phosphor_core::cpu::m6502::M6502;
 use phosphor_macros::{BusDebug, Saveable};
 
-use crate::btime::{self, BtimeBoard, BtimeConfig};
+use crate::btime::board::{self, BtimeBoard, BtimeConfig};
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
 use crate::{set_bit_active_high, set_bit_active_low};
 
@@ -368,7 +368,7 @@ impl BurgertimeSystem {
 
     /// Advance one CPU cycle, returning the instruction-boundary mask.
     pub fn step_cycle(&mut self) -> u32 {
-        btime::tick(&mut self.cpu, &mut self.sound_cpu, &mut self.board);
+        board::tick(&mut self.cpu, &mut self.sound_cpu, &mut self.board);
         BtimeBoard::instruction_boundaries(&self.cpu, &self.sound_cpu)
     }
 
@@ -390,8 +390,8 @@ impl Default for BurgertimeSystem {
     }
 }
 
-// The board is the bus -- see `impl Bus for BtimeBoard` in btime.rs.
-crate::impl_board_delegation!(BurgertimeSystem, board, btime::TIMING, orientation);
+// The board is the bus -- see `impl Bus for BtimeBoard` in board.rs.
+crate::impl_board_delegation!(BurgertimeSystem, board, board::TIMING, orientation);
 
 impl MachineCore for BurgertimeSystem {
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
@@ -402,7 +402,7 @@ impl MachineCore for BurgertimeSystem {
         // Run one frame's worth of main-CPU cycles. The live VBLANK bit (read at
         // 0x4003) is derived from the clock each cycle, so the game's frame sync
         // works without a periodic interrupt; the coin IRQ is edge-driven.
-        btime::run_frame(&mut self.cpu, &mut self.sound_cpu, &mut self.board);
+        board::run_frame(&mut self.cpu, &mut self.sound_cpu, &mut self.board);
         // The board renders on the frame's last cycle inside `tick`, so the
         // single render site is shared with the debugger's `debug_tick` path.
     }
@@ -414,14 +414,14 @@ impl MachineCore for BurgertimeSystem {
     }
 
     fn frame_rate_hz(&self) -> f64 {
-        btime::TIMING.frame_rate_hz()
+        board::TIMING.frame_rate_hz()
     }
 
     fn machine_id(&self) -> &str {
         self.board.machine_id()
     }
 
-    crate::machine_clock_declaration!(btime::TIMING, btime::clock_tree);
+    crate::machine_clock_declaration!(board::TIMING, board::clock_tree);
 }
 
 impl SaveState for BurgertimeSystem {

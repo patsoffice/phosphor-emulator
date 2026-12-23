@@ -776,7 +776,6 @@ pub(crate) use support::{input_defaults, scanline};
 pub mod atari;
 
 pub mod btime;
-pub mod burgertime;
 
 pub mod docastle;
 
@@ -814,7 +813,7 @@ pub use atari::vector::dvg::AtariDvgBoard;
 pub use atari::vector::lunarlander::LunarLanderSystem;
 pub use atari::vector::quantum::QuantumSystem;
 pub use atari::vector::tempest::TempestSystem;
-pub use burgertime::BurgertimeSystem;
+pub use btime::burgertime::BurgertimeSystem;
 pub use galaxian::board::GalaxianSystem;
 pub use gottlieb::qbert::QbertSystem;
 pub use gridlee::GridleeSystem;

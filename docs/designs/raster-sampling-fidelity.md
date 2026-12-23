@@ -1469,7 +1469,7 @@ distinction.
   whole-frame-render compensation rather than a hardware latch; see W3.
 * Identical index→RGB passes: `machines/src/gottlieb/board.rs:873`,
   `machines/src/mcr/mcr2.rs:539`.
-* Burgertime background: `machines/src/btime.rs:274` (`bnj_scroll0`), `:576`
+* Burgertime background: `machines/src/btime/board.rs:274` (`bnj_scroll0`), `:576`
   (enable gate), `:701` (`draw_background`).
 * Scanline helpers: `core/src/gfx/tilemap.rs:55,107,162,216`,
   `core/src/gfx/sprite.rs:20,108`; see

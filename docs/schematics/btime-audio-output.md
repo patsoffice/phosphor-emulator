@@ -2,7 +2,7 @@
 
 What BurgerTime's Sound I/O board does between its two AY-3-8910s and the
 cabinet. Read for `phosphor-emulator-discrete-sound-fidelity-l5r3.10`, the
-project-wide audit. The model is `machines/src/btime.rs`.
+project-wide audit. The model is `machines/src/btime/board.rs`.
 
 The finding is structural rather than a filter value: **the board does not sum
 the two chips.** Five of the six channels go to one bus and the sixth is taken

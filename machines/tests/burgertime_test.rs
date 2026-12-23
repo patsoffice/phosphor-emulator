@@ -7,7 +7,7 @@ use phosphor_core::core::machine::{
     DipSwitches, InputConfigurable, InputEvent, InputId, MachineCore, MachineDebug, Renderable,
 };
 use phosphor_core::core::{Bus, BusMaster};
-use phosphor_machines::burgertime::{
+use phosphor_machines::btime::burgertime::{
     BURGERTIME_MAIN_ROM, BurgertimeSystem, INPUT_COIN1, INPUT_COIN2, INPUT_P1_LEFT, INPUT_START1,
     INPUT_TILT,
 };
@@ -172,7 +172,7 @@ fn render(sys: &BurgertimeSystem) -> Vec<u8> {
 /// it. `begin_scanline` ignores the vblank lines itself, so sweeping the whole
 /// frame draws exactly the visible rows.
 fn scan(sys: &mut BurgertimeSystem) {
-    for s in 0..phosphor_machines::btime::TIMING.total_scanlines {
+    for s in 0..phosphor_machines::btime::board::TIMING.total_scanlines {
         sys.board.begin_scanline(s);
     }
 }

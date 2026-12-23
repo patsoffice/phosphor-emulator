@@ -351,6 +351,8 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
   vector and raster both
 - `atari/system1/board.rs` - Atari System 1 cartridge motherboard (MC68010 + M6502)
 - `gottlieb/board.rs` - Gottlieb System 80 (I8088 + M6502 sound)
+- `btime/board.rs` - Data East btime (M6502 + M6502 sound + two AY-3-8910s),
+  with a `BtimeConfig` per game for the family's variation points
 - `sega/zaxxon_video.rs` - Sega Zaxxon family video (Zaxxon, Congo Bongo). A video
   engine rather than a board: it owns the GFX caches, the PROM palette, the
   ROM-resident background pixmap and sprite RAM, and each game's board keeps its

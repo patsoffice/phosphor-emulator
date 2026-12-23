@@ -751,7 +751,7 @@ sheet. phosphor-emulator-tesw."""
 [[target]]
 id = "btime-output"
 machines = ["burgertime"]
-device = "machines/src/btime.rs"
+device = "machines/src/btime/board.rs"
 status = "implemented-unvalidated"
 notes = """
 EXAMINED and MODELED (phosphor-emulator-jenz, 2026-09-27): every stage on the
