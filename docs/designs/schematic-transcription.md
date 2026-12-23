@@ -32,7 +32,7 @@ authoritative.**
    an SVG. Values live inside display strings (`"type": "R143 3k3 / R144 560"`),
    cells are block-level lumps rather than parts, and nets are bare integers.
    Nothing can compute from it.
-3. `machines/src/zaxxon_sound.rs` has the values as `const R156: f64 = 33_000.0`
+3. `machines/src/sega/zaxxon_sound.rs` has the values as `const R156: f64 = 33_000.0`
    and the *junctions* only implicitly, in how each node happens to be wired in
    code.
 
@@ -579,7 +579,7 @@ the shot, where three constants and two of the voice's known-wrong readings
 live.
 
 `netlist derive docs/schematics/netlists/zaxxon-sound.derive.toml` solves the
-shot's network and writes `machines/src/zaxxon_sound_derived.rs`, which the
+shot's network and writes `machines/src/sega/zaxxon_sound_derived.rs`, which the
 device takes as a module. `zaxxon_derive_test.rs` fails while that file differs
 from what the spec writes, which is decision 4's guard made a test rather than a
 habit: a generated file nobody regenerates is a fourth copy with a header
@@ -778,7 +778,7 @@ answers, and neither takes more than an afternoon to settle.
 
 ### Settled, and the two answers disagree
 
-**One: yes.** `netlist lint --device machines/src/zaxxon_sound.rs` over the shot
+**One: yes.** `netlist lint --device machines/src/sega/zaxxon_sound.rs` over the shot
 voice returns `C94` in a list of ten, knowing nothing about `RO` pins. Nine of
 the other rows are real gaps too. This is the answer the criterion wanted.
 

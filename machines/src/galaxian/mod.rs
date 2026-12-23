@@ -18,7 +18,7 @@
 //! primary board is therefore `board.rs`, as in every other family, and Scramble
 //! keeps its own name beside it.
 //!
-//! `crate::sega_zaxxon` refers to [`video`] in prose, because the two engines
+//! `crate::sega::zaxxon_video` refers to [`video`] in prose, because the two engines
 //! solve the same problem the same way. No code crosses.
 
 pub mod board;

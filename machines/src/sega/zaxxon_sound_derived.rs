@@ -1,4 +1,4 @@
-//! Constants for `machines/src/zaxxon_sound.rs`, solved from `zaxxon-sound.toml`
+//! Constants for `machines/src/sega/zaxxon_sound.rs`, solved from `zaxxon-sound.toml`
 //! by `netlist derive` from `zaxxon-sound.derive.toml` beside it.
 //!
 //! **Generated. Do not edit.** Change the transcription or the spec and run

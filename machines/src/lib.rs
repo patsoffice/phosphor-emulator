@@ -777,8 +777,6 @@ pub mod atari;
 
 pub mod btime;
 pub mod burgertime;
-pub mod congo_bongo;
-pub mod congo_sound;
 
 pub mod docastle;
 
@@ -795,17 +793,12 @@ pub mod mcr;
 
 pub mod mrdo;
 pub mod namco;
-
-pub mod sega_zaxxon;
-
+pub mod sega;
 pub mod timepilot;
 pub mod timepilot_sound;
 pub mod tkg04;
 
 pub mod williams;
-
-pub mod zaxxon;
-pub mod zaxxon_sound;
 
 pub use atari::crystalcastles::CrystalCastlesSystem;
 pub use atari::foodfight::FoodFightSystem;

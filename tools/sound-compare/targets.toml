@@ -278,7 +278,7 @@ the doc, under "Built as drawn". Closes phosphor-emulator-b72s."""
 [[target]]
 id = "congo-percussion"
 machines = ["congobongo"]
-device = "machines/src/congo_sound.rs"
+device = "machines/src/sega/congo_sound.rs"
 status = "blocked"
 reason = """
 There is no reference capture to compare against, and there cannot be one from
@@ -334,7 +334,7 @@ weeks."""
 [[target]]
 id = "zaxxon-discrete"
 machines = ["zaxxon"]
-device = "machines/src/zaxxon_sound.rs"
+device = "machines/src/sega/zaxxon_sound.rs"
 adapter = "zaxxon-discrete"
 status = "implemented-unvalidated"
 scenarios = [

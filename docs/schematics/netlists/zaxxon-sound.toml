@@ -72,7 +72,7 @@
 #
 #     cargo run -p phosphor-netlist -- lint \
 #         docs/schematics/netlists/zaxxon-sound.toml \
-#         --device machines/src/zaxxon_sound.rs
+#         --device machines/src/sega/zaxxon_sound.rs
 #
 # And what a voice's passive network actually does, as an operating point and
 # as the network's own time constants rather than one RC at a time. `--drive`

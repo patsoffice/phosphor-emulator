@@ -4,7 +4,7 @@ What actually generates Congo Bongo's five percussion voices. Written because
 the project had recorded the opposite, and the mistake had reached a plan.
 
 Read for `phosphor-emulator-7z54`. The device that will be rebuilt from it is
-`machines/src/congo_sound.rs`.
+`machines/src/sega/congo_sound.rs`.
 
 ## Provenance
 

@@ -1,7 +1,7 @@
 //! Sega Congo Bongo (1983), on Zaxxon-family hardware.
 //!
-//! The video pipeline this board shares with [`crate::zaxxon`] lives in
-//! [`crate::sega_zaxxon`]. What stays here is the part that is Congo
+//! The video pipeline this board shares with [`crate::sega::zaxxon`] lives in
+//! [`crate::sega::zaxxon_video`]. What stays here is the part that is Congo
 //! Bongo's own: a second Z80 with two PSGs and a percussion board, a custom
 //! sprite DMA engine, a color RAM the foreground layer reads, and this board's
 //! own memory map and control-latch bit assignments.
@@ -51,11 +51,13 @@ use phosphor_core::device::sn76489::Sn76489a;
 use phosphor_core::gfx::decode::GfxLayout;
 use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 
-use crate::congo_sound::CongoSound;
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::gfx_registry::GfxRegion;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::sega_zaxxon::{self as family, CoinLatch, TIMING, VISIBLE_LINES, Variant, ZaxxonVideo};
+use crate::sega::congo_sound::CongoSound;
+use crate::sega::zaxxon_video::{
+    self as family, CoinLatch, TIMING, VISIBLE_LINES, Variant, ZaxxonVideo,
+};
 use crate::set_bit_active_high;
 
 // ---------------------------------------------------------------------------
@@ -1034,15 +1036,15 @@ impl Bus for CongoBongoBoard {
 crate::impl_board_delegation!(
     CongoBongoSystem,
     board,
-    crate::congo_bongo::TIMING,
+    crate::sega::congo_bongo::TIMING,
     orientation
 );
 
 impl MachineCore for CongoBongoSystem {
     crate::machine_core_metadata!(
         "congobongo",
-        crate::congo_bongo::TIMING,
-        crate::congo_bongo::clock_tree
+        crate::sega::congo_bongo::TIMING,
+        crate::sega::congo_bongo::clock_tree
     );
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
@@ -1089,7 +1091,7 @@ impl SaveState for CongoBongoSystem {
 // joystick + button, SW01 = P2 (cocktail), SW100 = start + coin status. Coins go
 // through the latch/acknowledge path in `coin_inserted`. What is Congo Bongo's
 // own is which port bit each direction lands on, below.
-use crate::sega_zaxxon::{
+use crate::sega::zaxxon_video::{
     INPUT_COIN1, INPUT_COIN2, INPUT_P1_BUTTON, INPUT_P1_DOWN, INPUT_P1_LEFT, INPUT_P1_RIGHT,
     INPUT_P1_START, INPUT_P1_UP, INPUT_P2_BUTTON, INPUT_P2_DOWN, INPUT_P2_LEFT, INPUT_P2_RIGHT,
     INPUT_P2_START, INPUT_P2_UP, INPUT_SERVICE, ZAXXON_FAMILY_CONTROLS as CONGO_CONTROLS,
@@ -1136,7 +1138,7 @@ const DSW3_DEFAULT: u8 = 0x33; // 1C/1C both slots
 
 // DSW03 is the family's coinage nibbles verbatim, so its two choice tables come
 // from [`family::COIN_A_CHOICES`] and [`family::COIN_B_CHOICES`].
-use crate::sega_zaxxon::{COIN_A_CHOICES, COIN_B_CHOICES};
+use crate::sega::zaxxon_video::{COIN_A_CHOICES, COIN_B_CHOICES};
 
 const CONGO_DIP_BANKS: &[DipSwitchBank] = &[
     DipSwitchBank {
@@ -1320,7 +1322,7 @@ mod tests {
     use phosphor_core::gfx;
     use phosphor_core::gfx::decode::decode_gfx;
     // What a PROM byte of 0xFF resolves to on this DAC, which is not white.
-    use crate::sega_zaxxon::BRIGHTEST;
+    use crate::sega::zaxxon_video::BRIGHTEST;
 
     /// The tree fires the sound Z80 on exactly the cycles the hand-rolled
     /// accumulator did.

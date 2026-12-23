@@ -286,20 +286,20 @@ fn the_migrated_dividers_kept_their_ratios() {
         // SN76489A tone rates: chip/16 against the 3.04125 MHz main CPU
         (
             "congo_bongo",
-            phosphor_machines::congo_bongo::clock_tree(),
+            phosphor_machines::sega::congo_bongo::clock_tree(),
             Clk::Psg,
             (4_000_000 / 16, 3_041_250),
         ),
         (
             "congo_bongo",
-            phosphor_machines::congo_bongo::clock_tree(),
+            phosphor_machines::sega::congo_bongo::clock_tree(),
             Clk::Psg2,
             (1_000_000 / 16, 3_041_250),
         ),
         // sound Z80 at 4 MHz against the same, the accumulator case
         (
             "congo_bongo",
-            phosphor_machines::congo_bongo::clock_tree(),
+            phosphor_machines::sega::congo_bongo::clock_tree(),
             Clk::SoundCpu,
             (4_000_000, 3_041_250),
         ),

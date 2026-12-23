@@ -6,7 +6,7 @@ an i8255 PPI, and all of them meet at a single passive summing node the drawing
 calls `SJ`.
 
 Read for `phosphor-emulator-uy54`. The device built from it is
-`machines/src/zaxxon_sound.rs`.
+`machines/src/sega/zaxxon_sound.rs`.
 
 ## Provenance
 
@@ -18,7 +18,7 @@ Read for `phosphor-emulator-uy54`. The device built from it is
 
 Each sheet is spread across two PDF pages, left half then right half: sheet 11
 is pp132-133, sheet 12 is pp134-135. **This corrects the page range the issue
-and `machines/src/zaxxon.rs` both carried**, which was pp131-135. Page 131 is
+and `machines/src/sega/zaxxon.rs` both carried**, which was pp131-135. Page 131 is
 the cabinet wiring diagram and has nothing on it.
 
 150 dpi is enough to follow signal names and chip designators, and is not enough
@@ -2584,7 +2584,7 @@ passes rather than by following the wire, and that is marked above.
 This is a hand transcription and can be wrong. Most of it is not checked by a
 test, and the sections above are what keep that honest. The parts that *are*
 checked are the arithmetic the device shares with this file, in
-`machines/src/zaxxon_sound.rs`'s test module: the one-shot widths, both
+`machines/src/sega/zaxxon_sound.rs`'s test module: the one-shot widths, both
 battleship stages, the shot's and laser's oscillators, the homing missile's
 warble and its 555, the alarm comparator, the engine's two corners and its front
 end's fixed bandwidth, the base missile end to end, and the mix table's shape. A

@@ -88,7 +88,7 @@ discards a meaningful part of that fidelity in the last step.
 3. **Hardcoded output rate.** Devices construct their resampler against a literal
    or per-file `44_100` (`ay8910.rs:106`, `namco_wsg.rs:64`, `konami_sound.rs:64`,
    `ssio.rs:49`, `tms5220.rs:46`, `votrax_sc01.rs:59`,
-   `machines/src/congo_bongo.rs:98`), and the frontend discards the spec SDL
+   `machines/src/sega/congo_bongo.rs:98`), and the frontend discards the spec SDL
    actually grants (`audio.rs:94`). On a device that opens at 48 kHz, the machine
    plays about 8% sharp.
 

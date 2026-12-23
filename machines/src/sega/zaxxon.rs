@@ -42,7 +42,7 @@
 //! - Sound: **entirely discrete.** An i8255 PPI's three output ports gate eleven
 //!   analog voices on the sound board; see [Sound](#sound).
 //!
-//! Everything this board shares with Congo Bongo is in [`crate::sega_zaxxon`].
+//! Everything this board shares with Congo Bongo is in [`crate::sega::zaxxon_video`].
 //!
 //! # Sound
 //!
@@ -53,7 +53,7 @@
 //! gating anything. All eleven meet at one passive summing node, `SJ`, and leave
 //! through an LA4460 in bridge configuration.
 //!
-//! [`crate::zaxxon_sound`] models it, built on the `DiscreteCircuit` framework
+//! [`crate::sega::zaxxon_sound`] models it, built on the `DiscreteCircuit` framework
 //! from the transcription in
 //! [`docs/schematics/zaxxon-discrete-sound.md`](../../docs/schematics/zaxxon-discrete-sound.md).
 //! The drawing is the only reference: the reference driver plays recorded WAV
@@ -67,7 +67,7 @@
 //! produces; and the board's entire mix balance is the attenuator ahead of each
 //! leg, because all eleven summing resistors are the same 51 kOhm.
 
-use crate::zaxxon_sound::ZaxxonSound;
+use crate::sega::zaxxon_sound::ZaxxonSound;
 use phosphor_core::core::bus::InterruptState;
 use phosphor_core::core::debug_trace::DebugTraceBuffer;
 use phosphor_core::core::machine::{
@@ -85,7 +85,7 @@ use phosphor_macros::{BusDebug, DebugTrace, MemoryRegion, Saveable};
 use crate::disasm_registry::{DisasmCpu, DisasmRegion};
 use crate::gfx_registry::GfxRegion;
 use crate::rom_loader::{RomEntry, RomLoadError, RomRegion, RomSet};
-use crate::sega_zaxxon::{
+use crate::sega::zaxxon_video::{
     self as family, COIN_A_CHOICES, COIN_B_CHOICES, CoinLatch, INPUT_COIN1, INPUT_COIN2,
     INPUT_P1_BUTTON, INPUT_P1_DOWN, INPUT_P1_LEFT, INPUT_P1_RIGHT, INPUT_P1_START, INPUT_P1_UP,
     INPUT_P2_BUTTON, INPUT_P2_DOWN, INPUT_P2_LEFT, INPUT_P2_RIGHT, INPUT_P2_START, INPUT_P2_UP,
@@ -852,13 +852,18 @@ impl Bus for ZaxxonBoard {
     }
 }
 
-crate::impl_board_delegation!(ZaxxonSystem, board, crate::sega_zaxxon::TIMING, orientation);
+crate::impl_board_delegation!(
+    ZaxxonSystem,
+    board,
+    crate::sega::zaxxon_video::TIMING,
+    orientation
+);
 
 impl MachineCore for ZaxxonSystem {
     crate::machine_core_metadata!(
         "zaxxon",
-        crate::sega_zaxxon::TIMING,
-        crate::zaxxon::clock_tree
+        crate::sega::zaxxon_video::TIMING,
+        crate::sega::zaxxon::clock_tree
     );
 
     fn gfx_sheets(&self) -> Vec<phosphor_core::core::machine::GfxSheet<'_>> {
@@ -1086,7 +1091,7 @@ mod tests {
     use super::*;
     use phosphor_core::core::machine::InputId;
     // What a PROM byte of 0xFF resolves to on this DAC, which is not white.
-    use crate::sega_zaxxon::BRIGHTEST;
+    use crate::sega::zaxxon_video::BRIGHTEST;
 
     #[test]
     fn registered_in_machine_and_disasm_registries() {

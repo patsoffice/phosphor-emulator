@@ -96,7 +96,7 @@ fn the_generated_file_is_current() {
 #[test]
 fn the_lint_sees_the_parts_the_device_models_through_generated_constants() {
     let device =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../machines/src/zaxxon_sound.rs");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../machines/src/sega/zaxxon_sound.rs");
     let parts = phosphor_netlist::lint::DeviceParts::from_path(&device).expect("readable");
     assert!(parts.named.contains("C88"), "C88 should count as modeled");
     assert!(

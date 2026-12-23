@@ -31,8 +31,8 @@
 //! know that the board runs the pair backwards.
 
 use phosphor_core::device::DiscreteCircuit;
-use phosphor_machines::sega_zaxxon::TIMING;
-use phosphor_machines::zaxxon_sound::{self, ZaxxonSound};
+use phosphor_machines::sega::zaxxon_sound::{self, ZaxxonSound};
+use phosphor_machines::sega::zaxxon_video::TIMING;
 
 use crate::scenario::Value;
 use crate::target::{ControlSpec, ProbeSpec, SoundTarget, TargetSpec};

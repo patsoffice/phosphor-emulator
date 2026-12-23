@@ -2095,7 +2095,7 @@ tooling:
 - `core/src/device/discrete/` — circuit runtime and primitives
 - `machines/src/tkg04/donkeykong_sound.rs`, `machines/src/tkg04/board.rs` — first target
 - `machines/src/atari/vector/asteroids_sound.rs`, `machines/src/atari/vector/lunarlander_sound.rs`,
-  `machines/src/congo_sound.rs`, `core/src/device/galaxian_sound.rs` — later
+  `machines/src/sega/congo_sound.rs`, `core/src/device/galaxian_sound.rs` — later
   targets
 - `phosphor-emulator-audiodiff-76wx` — absorbed here (Phases 1, 2, 4)
 - `phosphor-emulator-audio-dc-offset-g7p4` — the bug Phase 2 would have caught

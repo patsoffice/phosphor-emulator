@@ -74,8 +74,8 @@ mcr/
   `pub use` block in `lib.rs` is the public name for a machine type, and moving
   the module should not move the type: `pub use mcr::satans_hollow::SatansHollowSystem;`.
 
-**Check every referrer, not just the obvious ones.** Six places, and a move is
-not done until all six are swept:
+**Check every referrer, not just the obvious ones.** Eight places, and a move is
+not done until all eight are swept:
 
 1. `machines/src/` itself, including the moved files' own test modules.
 2. `machines/tests/` and `machines/examples/`.
@@ -105,6 +105,16 @@ not done until all six are swept:
 
    Expect the diff to be the header line alone. If a constant moves too,
    something other than the path changed and that is a finding, not a rename.
+8. **A source path written as a string inside Rust code.**
+   `tools/netlist/tests/zaxxon_derive_test.rs` opens
+   `machines/src/sega/zaxxon_sound.rs` by path to lint the parts the device
+   models. This compiles whatever the path says and fails only when the test
+   runs, so neither the build nor a `phosphor_machines::` grep finds it. Sweep
+   it with a pattern for the string rather than for the module path:
+
+   ```bash
+   sak fs grep -n '"[^"]*machines/src/[a-z_0-9/]*\.rs"' tools harness frontend machines core
+   ```
 
 The MCR pilot shipped a broken build once because the sweep stopped at `harness`,
 `tools` and `frontend` and forgot the crate's own test directory, where
@@ -117,7 +127,8 @@ so williams, gottlieb, tkg04 and namco each shipped pointing at a file that no
 longer existed.
 
 Category 6, and the `targets.toml` half of category 7, are what nothing checks
-for you. Sweep them by existence rather than by eye, because a path that merely
+for you at all; category 8 is checked, but only by a test that has to actually
+run. Sweep them by existence rather than by eye, because a path that merely
 *looks* plausible still fails:
 
 ```bash
@@ -333,9 +344,14 @@ Games sharing hardware use a shared board struct. When adding a new game on exis
 - `mcr/mcr_91490.rs` - Bally Midway 91490 5 MHz CPU board with the 91464 Super
   Video Gen (Z80 + SSIO + CTC); reuses `mcr/mcr2.rs`'s graphics decoders and palette
   word
-- `atari_dvg.rs` - Atari DVG vector (M6502 + DVG)
+- `atari/vector/dvg.rs` - Atari DVG vector (M6502 + DVG)
+- `atari/vector/avg.rs` - Atari AVG vector (M6502 + AVG); takes the DVG's rasterizer
+- `atari/vector/color_conversions.rs` - Atari's color vector conversion class
+- `atari/regulator_audio.rs` - Atari Regulator/Audio II PCB 035435, 8 machines,
+  vector and raster both
+- `atari/system1/board.rs` - Atari System 1 cartridge motherboard (MC68010 + M6502)
 - `gottlieb/board.rs` - Gottlieb System 80 (I8088 + M6502 sound)
-- `sega_zaxxon.rs` - Sega Zaxxon family video (Zaxxon, Congo Bongo). A video
+- `sega/zaxxon_video.rs` - Sega Zaxxon family video (Zaxxon, Congo Bongo). A video
   engine rather than a board: it owns the GFX caches, the PROM palette, the
   ROM-resident background pixmap and sprite RAM, and each game's board keeps its
   own CPUs, memory map, control-latch bit assignments and sound path

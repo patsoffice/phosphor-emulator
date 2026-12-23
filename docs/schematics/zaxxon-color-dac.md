@@ -4,7 +4,7 @@ Why the Zaxxon family's brightest color is `(255, 255, 247)` rather than
 `(255, 255, 255)`, read off the drawing rather than inferred from a reference
 emulator.
 
-Read for the palette in `machines/src/sega_zaxxon.rs`, which two machines share:
+Read for the palette in `machines/src/sega/zaxxon_video.rs`, which two machines share:
 `zaxxon` and `congobongo`.
 
 ## Provenance
