@@ -119,38 +119,48 @@ pub static MARBLE_PROGRAM_ROM: RomRegion = RomRegion {
 };
 
 /// Optional homebrew program extension (sockets 17D/17E/18D/18E): two
-/// even/odd 16 KB pairs, de-interleaved into the image at 0x30000 and
-/// 0x38000 by [`load_maincpu_image`], inside the already-mapped program
+/// even/odd 32 KB pairs, de-interleaved into the image at 0x30000 and
+/// 0x40000 by [`load_maincpu_image`], inside the already-mapped program
 /// window. No reference dump exists, so the entries carry no checksums and
 /// match by name; sizes are still enforced. Absent files read back as 0xFF
 /// (see [`load_ext_chips`]), so a stock "marble" set boots unchanged.
+///
+/// 32 KB parts, which is OP3 at 256: pin 27 is /PGM-or-NC on a 16 KB part
+/// and A14 on a 32 KB one, so the jumper that straps MA15 there either
+/// splits one 64 KB window between the two pairs or feeds a part address
+/// line and lets one pair span a window on its own. Four 32 KB parts are
+/// 128 KB, 0x030000-0x04FFFF. A real Atari System 1 motherboard decodes
+/// ROM3 at 0x030000-0x03FFFF only and 0x040000 aliases ROM0, so this
+/// layout exists because the program ROM is modeled as one flat
+/// 0x000000-0x07FFFF region here; it is a homebrew window and no Atari
+/// set uses it.
 pub static MARBLE_EXT_PROGRAM_ROM: RomRegion = RomRegion {
-    size: 0x10000,
+    size: 0x20000,
     entries: &[
         // Extension bank 0 (socket 17D even / 17E odd) → image 0x30000.
         RomEntry {
             name: "136033.631",
-            size: 0x4000,
+            size: 0x8000,
             offset: 0x00000,
             crc32: &[],
         },
         RomEntry {
             name: "136033.632",
-            size: 0x4000,
-            offset: 0x04000,
+            size: 0x8000,
+            offset: 0x08000,
             crc32: &[],
         },
-        // Extension bank 1 (socket 18D even / 18E odd) → image 0x38000.
+        // Extension bank 1 (socket 18D even / 18E odd) → image 0x40000.
         RomEntry {
             name: "136033.633",
-            size: 0x4000,
-            offset: 0x08000,
+            size: 0x8000,
+            offset: 0x10000,
             crc32: &[],
         },
         RomEntry {
             name: "136033.634",
-            size: 0x4000,
-            offset: 0x0C000,
+            size: 0x8000,
+            offset: 0x18000,
             crc32: &[],
         },
     ],
@@ -302,7 +312,7 @@ pub static MARBLE_SOUND_ROM: RomRegion = RomRegion {
 
 /// Build the 0x88000-byte `maincpu` image from the concatenated chips: the
 /// 68010 program at 000000-07FFFF (with the optional extension banks at
-/// 0x30000 and 0x38000 reading as 0xFF when their sockets are empty) and the
+/// 0x30000 and 0x40000 reading as 0xFF when their sockets are empty) and the
 /// slapstic ROM at 080000-087FFF, with each even/odd chip pair
 /// de-interleaved into big-endian words.
 fn load_maincpu_image(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
@@ -334,19 +344,21 @@ fn load_ext_chips(rom_set: &RomSet) -> Result<Vec<u8>, RomLoadError> {
 /// interleave). Takes the base chips with the extension chips appended.
 fn assemble_maincpu_image(chips: &[u8]) -> Vec<u8> {
     let mut image = vec![0u8; 0x88000];
-    // (dst_base, even_chip_offset, odd_chip_offset) for each 0x4000-byte pair.
-    const PAIRS: [(usize, usize, usize); 8] = [
-        (0x00000, 0x00000, 0x04000), // BIOS
-        (0x10000, 0x08000, 0x0C000), // cartridge bank 0
-        (0x18000, 0x10000, 0x14000), // cartridge bank 1
-        (0x20000, 0x18000, 0x1C000), // cartridge bank 2
-        (0x28000, 0x20000, 0x24000), // cartridge bank 3
-        (0x30000, 0x30000, 0x34000), // extension bank 0 (optional)
-        (0x38000, 0x38000, 0x3C000), // extension bank 1 (optional)
-        (0x80000, 0x28000, 0x2C000), // slapstic
+    // (dst_base, even_chip_offset, odd_chip_offset, bytes_per_chip). The
+    // size is per pair because Atari's own sockets hold 16 KB parts and the
+    // homebrew extension holds 32 KB ones, so the two spans differ.
+    const PAIRS: [(usize, usize, usize, usize); 8] = [
+        (0x00000, 0x00000, 0x04000, 0x4000), // BIOS
+        (0x10000, 0x08000, 0x0C000, 0x4000), // cartridge bank 0
+        (0x18000, 0x10000, 0x14000, 0x4000), // cartridge bank 1
+        (0x20000, 0x18000, 0x1C000, 0x4000), // cartridge bank 2
+        (0x28000, 0x20000, 0x24000, 0x4000), // cartridge bank 3
+        (0x80000, 0x28000, 0x2C000, 0x4000), // slapstic
+        (0x30000, 0x30000, 0x38000, 0x8000), // extension bank 0 (optional)
+        (0x40000, 0x40000, 0x48000, 0x8000), // extension bank 1 (optional)
     ];
-    for (dst, even, odd) in PAIRS {
-        for i in 0..0x4000 {
+    for (dst, even, odd, len) in PAIRS {
+        for i in 0..len {
             image[dst + 2 * i] = chips[even + i]; // even address = high byte
             image[dst + 2 * i + 1] = chips[odd + i]; // odd address = low byte
         }
@@ -1295,12 +1307,12 @@ mod tests {
         assert_eq!(
             chips,
             [
-                ("136033.631", 0x4000, 0x00000),
-                ("136033.632", 0x4000, 0x04000),
-                ("136033.633", 0x4000, 0x08000),
-                ("136033.634", 0x4000, 0x0C000),
+                ("136033.631", 0x8000, 0x00000),
+                ("136033.632", 0x8000, 0x08000),
+                ("136033.633", 0x8000, 0x10000),
+                ("136033.634", 0x8000, 0x18000),
             ],
-            "extension chips stay 16 KB even/odd pairs in load order"
+            "extension chips stay 32 KB even/odd pairs in load order"
         );
         assert!(
             MARBLE_EXT_PROGRAM_ROM
@@ -1316,25 +1328,25 @@ mod tests {
         let chips = load_ext_chips(&RomSet::from_slices(&[])).unwrap();
         assert_eq!(
             chips,
-            vec![0xFF; 0x10000],
+            vec![0xFF; 0x20000],
             "empty sockets read 0xFF, so a stock set boots unchanged"
         );
     }
 
     #[test]
     fn ext_chips_load_per_chip_when_partly_present() {
-        let even = vec![0x12u8; 0x4000];
-        let odd = vec![0x34u8; 0x4000];
+        let even = vec![0x12u8; 0x8000];
+        let odd = vec![0x34u8; 0x8000];
         let set = RomSet::from_slices(&[
             ("136033.631", even.as_slice()),
             ("136033.632", odd.as_slice()),
         ]);
         let chips = load_ext_chips(&set).unwrap();
-        assert_eq!(&chips[0x00000..0x04000], &even[..]);
-        assert_eq!(&chips[0x04000..0x08000], &odd[..]);
+        assert_eq!(&chips[0x00000..0x08000], &even[..]);
+        assert_eq!(&chips[0x08000..0x10000], &odd[..]);
         assert_eq!(
-            &chips[0x08000..0x10000],
-            &vec![0xFF; 0x8000][..],
+            &chips[0x10000..0x20000],
+            &vec![0xFF; 0x10000][..],
             "the missing bank still reads unpopulated"
         );
     }
@@ -1343,20 +1355,43 @@ mod tests {
     fn assembled_image_deinterleaves_the_extension_pairs() {
         let mut all = vec![0u8; 0x30000];
         all[0] = 0xAA; // base still maps: BIOS even first byte
-        let mut ext = vec![0xFFu8; 0x10000];
+        let mut ext = vec![0xFFu8; 0x20000];
         ext[0] = 0x12;
-        ext[0x4000] = 0x34;
-        ext[0x8000] = 0x56;
-        ext[0xC000] = 0x78;
+        ext[0x8000] = 0x34;
+        ext[0x10000] = 0x56;
+        ext[0x18000] = 0x78;
+        // The LAST byte of each of the four chips as well, because a base
+        // that is right and a length that is half a chip put the first
+        // bytes in exactly the same place: without these a bank copied as
+        // 16 KB passes every assertion below.
+        ext[0x07FFF] = 0x9A;
+        ext[0x0FFFF] = 0xBC;
+        ext[0x17FFF] = 0xDE;
+        ext[0x1FFFF] = 0xF0;
         all.extend_from_slice(&ext);
         let image = assemble_maincpu_image(&all);
         assert_eq!(image[0x00000], 0xAA);
         assert_eq!(&image[0x30000..0x30002], &[0x12, 0x34]);
-        assert_eq!(&image[0x38000..0x38002], &[0x56, 0x78]);
+        assert_eq!(&image[0x40000..0x40002], &[0x56, 0x78]);
         assert_eq!(
-            &image[0x30002..0x38000],
-            &vec![0xFF; 0x7FFE][..],
+            &image[0x3FFFE..0x40000],
+            &[0x9A, 0xBC],
+            "bank 0 spans a whole 32 KB pair, up to 0x3FFFF"
+        );
+        assert_eq!(
+            &image[0x4FFFE..0x50000],
+            &[0xDE, 0xF0],
+            "bank 1 spans a whole 32 KB pair, up to 0x4FFFF"
+        );
+        assert_eq!(
+            &image[0x30002..0x3FFFE],
+            &vec![0xFF; 0xFFFC][..],
             "the rest of bank 0 is untouched fill"
+        );
+        assert_eq!(
+            &image[0x40002..0x4FFFE],
+            &vec![0xFF; 0xFFFC][..],
+            "and the rest of bank 1, which nothing checked before"
         );
     }
 
