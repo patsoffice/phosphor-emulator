@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use phosphor_slapstic::{BankImage, Chip, SwitchMode, SwitchRequest, encode, source};
+use phosphor_slapstic::{BankImage, Chip, Commit, Span, SwitchMode, SwitchRequest, encode, source};
 
 /// Everything `disasm slapstic-encode` needs: one field per flag.
 pub struct SlapsticEncodeOptions<'a> {
@@ -86,12 +86,19 @@ pub fn run_slapstic_encode(opts: SlapsticEncodeOptions<'_>) -> Result<String, St
         opts.out_code.display()
     );
     for t in &img.block.trampolines {
+        // A fragment leaves the window where it found it, so saying only
+        // "bank 1" would read as a switch that it is not.
+        let holds = match (t.span, t.commit) {
+            (Span::Select, _) => format!("bank {} pending", t.to_bank),
+            (Span::Full, Commit::Word) => format!("bank {}, word in d0", t.to_bank),
+            (Span::Full, Commit::Drop) => format!("bank {}", t.to_bank),
+        };
         let _ = writeln!(
             out,
-            "  0x{:06X}  {:<24} bank {}  {:>3} bytes{}",
+            "  0x{:06X}  {:<24} {:<20} {:>3} bytes{}",
             t.entry,
             t.name,
-            t.to_bank,
+            holds,
             t.code.len(),
             if t.pad > 0 {
                 format!(", {} NOP(s) to keep prefetches off the matchers", t.pad)
@@ -133,11 +140,20 @@ fn read_banks(files: &[PathBuf]) -> Result<BankImage, String> {
     Ok(BankImage { banks })
 }
 
-/// Parse `NAME=BANK[:MODE]`.
+/// Parse `NAME=BANK[:MODE][:OPTION]...`.
+///
+/// Mode and options are all colon-separated and order does not matter, so an
+/// existing `name=1:alt` keeps working and `name=1:alt:word` adds to it.
 fn parse_switch(spec: &str) -> Result<SwitchRequest, String> {
-    let usage = || format!("--switch '{spec}': expected NAME=BANK[:MODE], e.g. level2=1:bit");
+    let usage = || {
+        format!(
+            "--switch '{spec}': expected NAME=BANK[:MODE][:OPTION]..., e.g. \
+             level2=1:bit or probe=2:alt:word"
+        )
+    };
     let (name, rest) = spec.split_once('=').ok_or_else(usage)?;
-    let (bank, mode) = rest.split_once(':').unwrap_or((rest, "direct"));
+    let mut parts = rest.split(':').map(str::trim);
+    let bank = parts.next().ok_or_else(usage)?;
     let label_ok = name
         .chars()
         .next()
@@ -149,25 +165,45 @@ fn parse_switch(spec: &str) -> Result<SwitchRequest, String> {
              starting with a digit)"
         ));
     }
-    let to_bank = match bank.trim() {
+    let to_bank = match bank {
         b @ ("0" | "1" | "2" | "3") => b.parse().unwrap(),
         other => return Err(format!("--switch '{spec}': bank '{other}' is not 0-3")),
     };
-    let mode = match mode.trim() {
-        "direct" => SwitchMode::Direct,
-        "auto" => SwitchMode::Auto,
-        "alt" | "alternate" => SwitchMode::Alternate,
-        "bit" | "bitwise" => SwitchMode::Bitwise,
-        other => {
-            return Err(format!(
-                "--switch '{spec}': mode '{other}' is not direct, alt or bit"
-            ));
+    let mut mode = None;
+    let mut commit = Commit::Drop;
+    let mut span = Span::Full;
+    for part in parts {
+        let named_mode = match part {
+            "direct" => Some(SwitchMode::Direct),
+            "auto" => Some(SwitchMode::Auto),
+            "alt" | "alternate" => Some(SwitchMode::Alternate),
+            "bit" | "bitwise" => Some(SwitchMode::Bitwise),
+            _ => None,
+        };
+        match (named_mode, part) {
+            (Some(m), _) if mode.is_none() => mode = Some(m),
+            (Some(_), other) => {
+                return Err(format!(
+                    "--switch '{spec}': mode given twice ('{other}' after one already \
+                     named)"
+                ));
+            }
+            (None, "word") => commit = Commit::Word,
+            (None, "select") => span = Span::Select,
+            (None, other) => {
+                return Err(format!(
+                    "--switch '{spec}': '{other}' is not a mode (direct, alt, bit) or \
+                     an option (word, select)"
+                ));
+            }
         }
-    };
+    }
     Ok(SwitchRequest {
         name: name.to_string(),
         to_bank,
-        mode,
+        mode: mode.unwrap_or(SwitchMode::Direct),
+        commit,
+        span,
     })
 }
 
@@ -179,12 +215,31 @@ mod tests {
     fn switch_specs_parse_and_default_to_direct() {
         let s = parse_switch("boss=2").unwrap();
         assert_eq!(
-            (s.name.as_str(), s.to_bank, s.mode),
-            ("boss", 2, SwitchMode::Direct)
+            (s.name.as_str(), s.to_bank, s.mode, s.commit, s.span),
+            ("boss", 2, SwitchMode::Direct, Commit::Drop, Span::Full)
         );
         let s = parse_switch("_l3=3:bit").unwrap();
         assert_eq!((s.to_bank, s.mode), (3, SwitchMode::Bitwise));
         assert_eq!(parse_switch("a=0:alt").unwrap().mode, SwitchMode::Alternate);
+    }
+
+    /// The options are order-independent and compose with the mode, so a
+    /// spec that worked before keeps working and a new one reads either way
+    /// round.
+    #[test]
+    fn switch_options_parse_in_any_order() {
+        for spec in ["p=2:alt:word", "p=2:word:alt"] {
+            let s = parse_switch(spec).unwrap();
+            assert_eq!(
+                (s.mode, s.commit, s.span),
+                (SwitchMode::Alternate, Commit::Word, Span::Full),
+                "{spec}"
+            );
+        }
+        let s = parse_switch("f=1:alt:select").unwrap();
+        assert_eq!((s.mode, s.span), (SwitchMode::Alternate, Span::Select));
+        // No mode named still means direct, options or not.
+        assert_eq!(parse_switch("w=0:word").unwrap().mode, SwitchMode::Direct);
     }
 
     #[test]
@@ -192,7 +247,8 @@ mod tests {
         for (spec, says) in [
             ("boss", "expected NAME=BANK"),
             ("boss=4", "not 0-3"),
-            ("boss=1:fast", "not direct, alt or bit"),
+            ("boss=1:fast", "is not a mode"),
+            ("boss=1:alt:bit", "mode given twice"),
             ("9lives=1", "not a label"),
             ("=1", "not a label"),
         ] {
@@ -264,6 +320,10 @@ mod tests {
         assert!(run(103, &one, 0x8_0000).contains("banked window"));
         assert!(run(101, &["a=1:alt".to_string()], 0xC000).contains("no alternate"));
         assert!(run(103, &["a=1".to_string(), "a=2".to_string()], 0x1_0000).contains("twice"));
+        assert!(
+            run(103, &["a=1:select".to_string()], 0x1_0000).contains("only the alternate sequence")
+        );
+        assert!(run(101, &["a=1:word".to_string()], 0xC000).contains("register pair"));
         assert!(!code.exists(), "nothing is written on a refusal");
     }
 }

@@ -429,18 +429,19 @@ disasm slapstic-encode --chip 103 \
 
 ```text
 137412-103 (MC68010): 3 trampoline(s), 148 bytes at 0x10000-0x10093 -> tramp.bin
-  0x010000  intro_direct             bank 0   14 bytes
-  0x01000E  level_alt                bank 1   84 bytes, 28 NOP(s) to keep prefetches off the matchers
-  0x010062  boss_bit                 bank 3   50 bytes
+  0x010000  intro_direct             bank 0                14 bytes
+  0x01000E  level_alt                bank 1                84 bytes, 28 NOP(s) to keep prefetches off the matchers
+  0x010062  boss_bit                 bank 3                50 bytes
 flat image: 32768 bytes -> slap.bin
 source: tramp.s
 ```
 
 - **--chip** is the part number: 101 (Empire Strikes Back's MC6809 board),
   103 (Marble Madness) or 108 (Road Runner), both on System 1's MC68010.
-- **--switch NAME=BANK[:MODE]** names the subroutine and the bank it leaves
-  the window on, from any state the game left the chip in. The mode is
-  `direct` (the default and the cheapest), `bit` or `alt`.
+- **--switch NAME=BANK[:MODE][:OPTION]...** names the subroutine and the bank
+  it leaves the window on, from any state the game left the chip in. The mode
+  is `direct` (the default and the cheapest), `bit` or `alt`. The options are
+  `word` and `select`, below.
 - **--org** is where the trampoline block goes: program ROM outside the
   slapstic window, which stays mapped while a trampoline runs.
 - **--banks** is optional; without it only the trampolines are generated.
@@ -480,6 +481,74 @@ Chip 101 has no alternate trampoline. Its alt-valid step has to be a cycle
 outside the window between two reads, and the only 6809 forms found that
 do that read their pointer from the window itself. The command refuses and
 says why. Direct and bitwise work on all three chips.
+
+### Standing in for a ROM routine: `word` and `select`
+
+The options above exist for replacing a bank routine a game already has
+rather than writing a new one, where matching the routine matters more than
+switching cheaply. Both are MC68010 only, and both are refused where they
+have no meaning (`select` without `alt`, `word` with `select`, either on the
+101) by name, before any placement search.
+
+```sh
+disasm slapstic-encode --chip 103 --org 0x10000 --out-code tramp.bin \
+    --switch intro=0 --switch answer=1:word --switch splice=2:alt:select
+```
+
+```text
+137412-103 (MC68010): 3 trampoline(s), 92 bytes at 0x10000-0x1005B -> tramp.bin
+  0x010000  intro_direct             bank 0                14 bytes
+  0x01000E  answer_direct_word       bank 1, word in d0    16 bytes
+  0x01001E  splice_alt_select        bank 2 pending        62 bytes, 23 NOP(s) to keep prefetches off the matchers
+```
+
+The name carries the options and the summary says what each entry leaves
+behind, because `bank 2` alone would read as a switch that a fragment is not.
+
+**`word`** makes the commit a word read whose value reaches the caller in
+`d0`, zero-extended to 32 bits, instead of a byte read that is dropped.
+Routines exist whose answer *is* that word: Marble's is `move.w (0,a0,d0.w),d0`
+on the window, and its caller gets the bank-switch and the word together.
+The zero extension is the part that is easy to miss. A caller comparing a
+32-bit return against the routine's own sees the whole register, and the ROM
+reaches its commit with the high half already clear, so a trampoline that
+left an earlier read's leftovers up there would differ in the only place the
+comparison looks. The chip cannot tell the two reads apart: A0 is in none of
+the matchers, so a byte read and a word read of the same even address present
+the same lines, and the two encodings are the same length, so nothing moves.
+
+**`select`** emits the alternate sequence's select step alone, with no arm
+before it and no commit after it:
+
+```text
+| bank 2 SELECTED but NOT COMMITTED: an alternate-select fragment, entry 0x1001E
+| NOT a switch and NOT callable on its own. The chip must already be
+| armed when this runs, and the window still shows the old bank when it
+| returns: bank 2 is only pending, and the caller's own next access
+| to the window commits it.
+```
+
+That is for a routine which is a *fragment of its caller's transaction*
+rather than a transaction of its own, which is a shape a game's own code
+takes: one entry point used both as a whole switch and as the middle of a
+longer sequence. Dropping a complete trampoline into the second place arms
+and commits twice and lands on the wrong bank. A fragment is proven
+differently too, because it changes nothing the window shows: the run has to
+start from an armed chip and end with the chip in `alt-commit` holding the
+requested bank *pending*, with the window still on the bank it came in on.
+Checking it against the window would pass whatever it emitted.
+
+What the encoder still has no mode for is a sequence that **starts** the
+bitwise mode and then runs the alternate one without re-arming between.
+There is no mode because the modes here are switches and that is not one: from
+`bit-load` the alt start, valid and select accesses are all inert, and the alt
+commit address doubles as bit-load's on these chips, so the sequence loads the
+bank already showing and parks the chip in a bit phase with the window
+unmoved. The outcome is a no-op, not an alternate switch. A port driving a
+routine with per-flag-bit arms must therefore drive them in the ROM's order
+rather than treating the alternate bit as dominant;
+`an_uncanceled_bit_start_swallows_the_alt_sequence_after_it` in
+`core/src/device/slapstic.rs` pins it.
 
 ## Slapstic round trip: `slapstic-roundtrip`
 

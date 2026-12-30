@@ -27,6 +27,10 @@ use phosphor_core::device::slapstic::Slapstic;
 pub struct Outcome {
     /// Bank the window presents after the trampoline returned.
     pub bank: u8,
+    /// Bank an unfinished sequence has assembled, which its commit will
+    /// present. The only thing a fragment that performs no commit changes,
+    /// so the only thing one can be checked against.
+    pub pending: u8,
     /// FSM state after the trampoline returned.
     pub state: &'static str,
     /// Whether the code returned to its caller within the cycle budget. A
@@ -66,6 +70,7 @@ impl Chip {
     fn outcome(&self, returned: bool) -> Outcome {
         Outcome {
             bank: self.slapstic.current_bank(),
+            pending: self.slapstic.pending_bank(),
             state: self.slapstic.state_label(),
             returned,
             committed_from: self.committed_from,
@@ -183,6 +188,11 @@ impl Bus for Bus6809 {
 /// Run 68010 code at `entry` (inside the block `code` loaded at `org`) as a
 /// subroutine, on a chip already in whatever state `slapstic` holds. The
 /// return address is `ret`, pushed on a stack at `stack`.
+///
+/// The chip comes back along with the outcome, so a caller can keep driving
+/// it: a fragment that performs part of a sequence is only finished by
+/// accesses the trampoline does not make, and there is no other way to check
+/// what those accesses then do.
 pub fn run_68k(
     slapstic: Slapstic,
     org: u32,
@@ -190,7 +200,7 @@ pub fn run_68k(
     entry: u32,
     ret: u32,
     stack: u32,
-) -> Outcome {
+) -> (Outcome, Slapstic) {
     let mut bus = Bus68k {
         mem: Memory::new(org, code),
         chip: Chip::new(slapstic),
@@ -212,7 +222,7 @@ pub fn run_68k(
             break;
         }
     }
-    bus.chip.outcome(returned)
+    (bus.chip.outcome(returned), bus.chip.slapstic)
 }
 
 /// [`run_68k`] for the 6809.
@@ -223,7 +233,7 @@ pub fn run_6809(
     entry: u16,
     ret: u16,
     stack: u16,
-) -> Outcome {
+) -> (Outcome, Slapstic) {
     let mut bus = Bus6809 {
         mem: Memory::new(u32::from(org), code),
         chip: Chip::new(slapstic),
@@ -244,5 +254,5 @@ pub fn run_6809(
             break;
         }
     }
-    bus.chip.outcome(returned)
+    (bus.chip.outcome(returned), bus.chip.slapstic)
 }

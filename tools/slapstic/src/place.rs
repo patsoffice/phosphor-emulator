@@ -14,7 +14,9 @@ use std::fmt::Write as _;
 use phosphor_core::device::slapstic::Slapstic;
 
 use crate::sim::{self, Outcome};
-use crate::{Chip, Cpu, PlanError, SwitchMode, SwitchRequest, plan_switch};
+use crate::{
+    Chip, Commit, Cpu, PlanError, Span, SwitchMode, SwitchRequest, Trampoline, plan_switch,
+};
 
 /// Most NOPs tried before giving up on a trampoline. The matchers that a stray
 /// prefetch can hit decode at most the low eight address lines above the
@@ -28,6 +30,19 @@ enum Op {
     /// Read the byte at `addr` (68k `move.b (addr).l,d0`, 6809 `lda >addr`),
     /// performing the named sequence step.
     Read(u32, &'static str),
+    /// Read the word at `addr` into `d0` (68k `move.w (addr).l,d0`),
+    /// performing the named sequence step and keeping its value.
+    ///
+    /// The chip sees the same address lines either way: the matchers are
+    /// built from the window's word offsets, so A0 is not in any mask and a
+    /// byte read of an even address and a word read of it are the same
+    /// access as far as the PAL is concerned. The encoding is the same
+    /// length too, so swapping one for the other moves no prefetch.
+    ReadWord(u32, &'static str),
+    /// 68k `moveq #0,d0`: clear the register the word commit will land in,
+    /// so the caller gets a zero-extended 32-bit value rather than one with
+    /// an earlier read's leftovers in the high half.
+    ClearD0,
     /// 68k `lea (addr).l,aN`.
     Lea(u8, u32, &'static str),
     /// 68k `cmpm.b (a0)+,(a1)+`: two operand reads back to back, the source
@@ -45,6 +60,18 @@ impl Op {
                 b.extend_from_slice(&a.to_be_bytes());
                 (b, format!("move.b (0x{a:08X}).l,d0  {step}"))
             }
+            (Cpu::M68010, Op::ReadWord(a, step)) => {
+                let mut b = vec![0x30, 0x39];
+                b.extend_from_slice(&a.to_be_bytes());
+                (
+                    b,
+                    format!("move.w (0x{a:08X}).l,d0  {step}, returned in d0"),
+                )
+            }
+            (Cpu::M68010, Op::ClearD0) => (
+                vec![0x70, 0x00],
+                "moveq #0,d0  so the commit's word returns zero-extended".to_string(),
+            ),
             (Cpu::M68010, Op::Lea(reg, a, step)) => {
                 let mut b = vec![0x41 | (reg << 1), 0xF9];
                 b.extend_from_slice(&a.to_be_bytes());
@@ -70,15 +97,32 @@ impl Op {
 /// The instructions before and after the padding. The padding goes where a
 /// stray cycle would do harm: after the re-arm, before the first access that
 /// has to follow a specific predecessor.
-fn shape(
-    chip: Chip,
-    mode: SwitchMode,
-    steps: &[(u32, &'static str)],
-) -> Result<(Vec<Op>, Vec<Op>), PlanError> {
+///
+/// Everything that depends on the requested commit and span is decided here:
+/// which op performs the last access, whether `d0` is cleared first, and
+/// whether the arm and the commit are emitted at all.
+fn shape(chip: Chip, plan: &Trampoline) -> Result<(Vec<Op>, Vec<Op>), PlanError> {
+    let steps = &plan.addrs;
     let read = |i: usize| Op::Read(steps[i].0, steps[i].1);
-    match (chip.cpu(), mode) {
-        (_, SwitchMode::Auto | SwitchMode::Direct | SwitchMode::Bitwise) => {
-            let rest = (1..steps.len()).map(read).chain([Op::Rts]).collect();
+    // The sequence's last access, which is its commit in every mode.
+    let commit = |i: usize| match plan.commit {
+        Commit::Drop => Op::Read(steps[i].0, steps[i].1),
+        Commit::Word => Op::ReadWord(steps[i].0, steps[i].1),
+    };
+    // Clearing d0 goes after the padding, so the search can still move every
+    // cycle that follows it.
+    let zero: Vec<Op> = match plan.commit {
+        Commit::Drop => vec![],
+        Commit::Word => vec![Op::ClearD0],
+    };
+    let last = steps.len() - 1;
+    match (chip.cpu(), plan.mode, plan.span) {
+        (_, SwitchMode::Auto | SwitchMode::Direct | SwitchMode::Bitwise, _) => {
+            let rest = zero
+                .into_iter()
+                .chain((1..last).map(read))
+                .chain([commit(last), Op::Rts])
+                .collect();
             Ok((vec![read(0)], rest))
         }
         // Start, valid and select must be three consecutive bus cycles, and
@@ -88,20 +132,33 @@ fn shape(
         // chip's anywhere-matcher for alt start can match. So the start step
         // is that prefetch: the padding moves it until it lands on a matching
         // address. The planned in-window start read is therefore not emitted.
-        (Cpu::M68010, SwitchMode::Alternate) => {
-            let [arm, _start, valid, select, commit] = steps else {
+        (Cpu::M68010, SwitchMode::Alternate, span) => {
+            let [arm, _start, valid, select, _commit] = &steps[..] else {
                 unreachable!("an alternate plan is five steps");
             };
+            // A fragment is the same shape with both ends cut off: the caller
+            // has already armed the chip, and the caller's own windowed access
+            // commits. What is left is the two LEAs and the CMPM, which is the
+            // part that has to be three consecutive cycles and is therefore
+            // the part a caller cannot splice together itself.
+            let arm_op = match span {
+                Span::Full => vec![Op::Read(arm.0, arm.1)],
+                Span::Select => vec![],
+            };
+            let end = match span {
+                Span::Full => vec![commit(last), Op::Rts],
+                Span::Select => vec![Op::Rts],
+            };
             Ok((
-                vec![
-                    Op::Read(arm.0, arm.1),
-                    Op::Lea(0, valid.0, valid.1),
-                    Op::Lea(1, select.0, select.1),
-                ],
-                vec![Op::Cmpm, Op::Read(commit.0, commit.1), Op::Rts],
+                [
+                    arm_op,
+                    vec![Op::Lea(0, valid.0, valid.1), Op::Lea(1, select.0, select.1)],
+                ]
+                .concat(),
+                [zero, vec![Op::Cmpm], end].concat(),
             ))
         }
-        (Cpu::M6809, SwitchMode::Alternate) => Err(PlanError::Unsupported {
+        (Cpu::M6809, SwitchMode::Alternate, _) => Err(PlanError::Unsupported {
             chip: chip.number(),
             mode: "alternate",
             why: "the 101 needs alt start in the window, then a cycle outside it \
@@ -122,7 +179,12 @@ pub struct Placed {
     pub name: String,
     /// Mechanism used.
     pub mode: SwitchMode,
-    /// Bank the window presents on return.
+    /// What the commit left in `d0`.
+    pub commit: Commit,
+    /// How much of the sequence this one performs.
+    pub span: Span,
+    /// Bank the window presents on return, or for a [`Span::Select`] fragment
+    /// the bank it leaves pending for the caller to commit.
     pub to_bank: u8,
     /// Address to `jsr` to.
     pub entry: u32,
@@ -155,7 +217,7 @@ pub fn place(chip: Chip, org: u32, switches: &[SwitchRequest]) -> Result<Block, 
     let mut trampolines = Vec::new();
     for req in switches {
         let plan = plan_switch(chip, req)?;
-        let (head, tail) = shape(chip, plan.mode, &plan.addrs)?;
+        let (head, tail) = shape(chip, &plan)?;
         let entry = org + bytes.len() as u32;
         let nop_len = Op::Nop.assemble(chip.cpu()).0.len() as u32;
         let placed = (0..=MAX_PAD_BYTES / nop_len)
@@ -171,9 +233,11 @@ pub fn place(chip: Chip, org: u32, switches: &[SwitchRequest]) -> Result<Block, 
             .find_map(|(pad, ops)| {
                 let (code, listing) = assemble(chip.cpu(), entry, &ops);
                 check_block_clear_of_window(chip, entry, code.len() as u32).ok()?;
-                proves(chip, plan.mode, plan.to_bank, entry, &code).then(|| Placed {
+                proves(chip, &plan, entry, &code).then(|| Placed {
                     name: plan.name.clone(),
                     mode: plan.mode,
+                    commit: plan.commit,
+                    span: plan.span,
                     to_bank: plan.to_bank,
                     entry,
                     code,
@@ -235,25 +299,30 @@ fn check_block_clear_of_window(chip: Chip, start: u32, len: u32) -> Result<(), P
     Ok(())
 }
 
+/// One state a game can leave the chip in: the accesses that drive a fresh
+/// chip there, and what it holds once they have run.
+#[derive(Clone, Debug)]
+pub(crate) struct EntryState {
+    /// Accesses that put a fresh chip into this state.
+    pub addrs: Vec<u32>,
+    /// FSM state they leave it in.
+    pub state: &'static str,
+    /// Bank the window presents there.
+    pub bank: u8,
+}
+
 /// Entry states a trampoline must work from: every state a game can leave the
 /// chip in, in each of the four banks. Each is an address sequence that drives
 /// a fresh chip there, taken from the chip's own address plans and checked to
 /// land where its label says.
-pub(crate) fn entry_states(chip: Chip) -> Vec<(String, Vec<u32>)> {
+pub(crate) fn entry_states(chip: Chip) -> Vec<EntryState> {
     let plan = |bank, mode| -> Vec<u32> {
-        plan_switch(
-            chip,
-            &SwitchRequest {
-                name: String::new(),
-                to_bank: bank,
-                mode,
-            },
-        )
-        .expect("the chip's own plans validate")
-        .addrs
-        .iter()
-        .map(|(a, _)| *a)
-        .collect()
+        plan_switch(chip, &SwitchRequest::new("", bank, mode))
+            .expect("the chip's own plans validate")
+            .addrs
+            .iter()
+            .map(|(a, _)| *a)
+            .collect()
     };
     let mut out = Vec::new();
     for bank in 0..4u8 {
@@ -280,7 +349,7 @@ pub(crate) fn entry_states(chip: Chip) -> Vec<(String, Vec<u32>)> {
                 "chip {} entry state {state} in bank {bank}",
                 chip.number()
             );
-            out.push((format!("{state} in bank {bank}"), addrs));
+            out.push(EntryState { addrs, state, bank });
         }
     }
     out
@@ -295,17 +364,34 @@ fn drive(chip: Chip, addrs: &[u32]) -> Slapstic {
     sl
 }
 
-/// Run the code from every entry state; true if each one returns on the
-/// requested bank with the chip idle, having switched by the mode it claims.
-fn proves(chip: Chip, mode: SwitchMode, to_bank: u8, entry: u32, code: &[u8]) -> bool {
+/// Run the code from every entry state the plan claims to work from; true if
+/// each one ends where the plan promises.
+///
+/// For a switch that is "on the requested bank, chip idle, switched by the
+/// mode it claims, from any state a game can leave the chip in". A fragment
+/// promises something weaker and has to be judged by it: it is only valid
+/// from an armed chip, and what it changes is the *pending* bank, not the
+/// window. Checking it against the window would pass whatever it emitted,
+/// because the window is what a fragment is defined not to move.
+fn proves(chip: Chip, plan: &Trampoline, entry: u32, code: &[u8]) -> bool {
     let ret = entry + code.len() as u32;
-    entry_states(chip).into_iter().all(|(_, addrs)| {
-        let out = run(chip, drive(chip, &addrs), entry, code, ret);
-        out.bank == to_bank
-            && out.state == "idle"
-            && out.returned
-            && out.committed_from.is_some_and(|s| commits(mode, s))
-    })
+    let fragment = plan.span == Span::Select;
+    entry_states(chip)
+        .into_iter()
+        .filter(|e| !fragment || e.state == "active")
+        .all(|e| {
+            let out = run(chip, drive(chip, &e.addrs), entry, code, ret);
+            if !out.returned {
+                return false;
+            }
+            if fragment {
+                out.state == "alt-commit" && out.pending == plan.to_bank && out.bank == e.bank
+            } else {
+                out.bank == plan.to_bank
+                    && out.state == "idle"
+                    && out.committed_from.is_some_and(|s| commits(plan.mode, s))
+            }
+        })
 }
 
 /// Whether a return to idle from `state` is a switch by `mode`.
@@ -319,15 +405,18 @@ fn commits(mode: SwitchMode, state: &str) -> bool {
 
 fn run(chip: Chip, sl: Slapstic, entry: u32, code: &[u8], ret: u32) -> Outcome {
     match chip.cpu() {
-        Cpu::M68010 => sim::run_68k(sl, entry, code, entry, ret, chip.cpu().stack()),
-        Cpu::M6809 => sim::run_6809(
-            sl,
-            entry as u16,
-            code,
-            entry as u16,
-            ret as u16,
-            chip.cpu().stack() as u16,
-        ),
+        Cpu::M68010 => sim::run_68k(sl, entry, code, entry, ret, chip.cpu().stack()).0,
+        Cpu::M6809 => {
+            sim::run_6809(
+                sl,
+                entry as u16,
+                code,
+                entry as u16,
+                ret as u16,
+                chip.cpu().stack() as u16,
+            )
+            .0
+        }
     }
 }
 
@@ -358,8 +447,9 @@ pub fn source(chip: Chip, block: &Block) -> String {
          {c} window that stays mapped while it runs. The chip sees every bus\n\
          {c} cycle, instruction fetches included, so each switch only works at\n\
          {c} the address it was proven at: do not move, realign or re-assemble\n\
-         {c} it with different instructions. Each entry is a subroutine: call\n\
-         {c} it with jsr and jump into the new bank after it returns.\n\
+         {c} it with different instructions. Every entry below states what it\n\
+         {c} needs and what it leaves; read that before calling one, because a\n\
+         {c} fragment called like a switch leaves the window on the old bank.\n\
          {c} {}",
         chip.number(),
         cpu.name(),
@@ -370,14 +460,11 @@ pub fn source(chip: Chip, block: &Block) -> String {
         },
     );
     for t in &block.trampolines {
-        let _ = writeln!(
-            out,
-            "\n{c} bank {} via {} switch, entry 0x{:X}\n{}:",
-            t.to_bank,
-            mode_noun(t.mode),
-            t.entry,
-            t.name
-        );
+        let _ = writeln!(out, "\n{c} {}, entry 0x{:X}", headline(t), t.entry);
+        for line in contract(t) {
+            let _ = writeln!(out, "{c} {line}");
+        }
+        let _ = writeln!(out, "{}:", t.name);
         for (addr, bytes, text) in &t.listing {
             let data: Vec<String> = bytes.iter().map(hex).collect();
             let _ = writeln!(
@@ -398,6 +485,41 @@ fn mode_noun(mode: SwitchMode) -> &'static str {
     }
 }
 
+/// What one entry is, in one line.
+fn headline(t: &Placed) -> String {
+    match t.span {
+        Span::Full => format!("bank {} via {} switch", t.to_bank, mode_noun(t.mode)),
+        Span::Select => format!(
+            "bank {} SELECTED but NOT COMMITTED: an alternate-select fragment",
+            t.to_bank
+        ),
+    }
+}
+
+/// What the caller has to know to use one entry correctly, which for a
+/// fragment is the difference between a bank switch and a wrong bank.
+fn contract(t: &Placed) -> Vec<String> {
+    let mut lines = Vec::new();
+    match t.span {
+        Span::Full => lines
+            .push("Call with jsr from any state; the window holds the bank on return.".to_string()),
+        Span::Select => lines.extend([
+            "NOT a switch and NOT callable on its own. The chip must already be".to_string(),
+            "armed when this runs, and the window still shows the old bank when it".to_string(),
+            format!(
+                "returns: bank {} is only pending, and the caller's own next access",
+                t.to_bank
+            ),
+            "to the window commits it. Arming it here or committing it here would".to_string(),
+            "do both twice in a transaction that already has them.".to_string(),
+        ]),
+    }
+    if t.commit == Commit::Word {
+        lines.push("Returns the commit access's word in d0, zero-extended.".to_string());
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,15 +532,8 @@ mod tests {
     #[test]
     fn reads_alone_cannot_drive_the_alternate_sequence_on_the_bus() {
         for chip in [Chip::C103, Chip::C108] {
-            let plan = plan_switch(
-                chip,
-                &SwitchRequest {
-                    name: "t".into(),
-                    to_bank: 2,
-                    mode: SwitchMode::Alternate,
-                },
-            )
-            .expect("the address plan itself passes");
+            let plan = plan_switch(chip, &SwitchRequest::new("t", 2, SwitchMode::Alternate))
+                .expect("the address plan itself passes");
             for pad in 0..=MAX_PAD_BYTES / 2 {
                 let ops: Vec<Op> = std::iter::once(Op::Read(plan.addrs[0].0, "arm"))
                     .chain(std::iter::repeat_n(Op::Nop, pad as usize))
@@ -427,7 +542,7 @@ mod tests {
                     .collect();
                 let (code, _) = assemble(Cpu::M68010, 0x1_0000, &ops);
                 assert!(
-                    !proves(chip, SwitchMode::Alternate, 2, 0x1_0000, &code),
+                    !proves(chip, &plan, 0x1_0000, &code),
                     "{chip:?}: plain reads drove the alternate sequence with {pad} NOPs"
                 );
             }
@@ -442,11 +557,7 @@ mod tests {
             let switches: Vec<SwitchRequest> = [SwitchMode::Direct, SwitchMode::Bitwise]
                 .into_iter()
                 .enumerate()
-                .map(|(i, mode)| SwitchRequest {
-                    name: format!("s{i}"),
-                    to_bank: 1,
-                    mode,
-                })
+                .map(|(i, mode)| SwitchRequest::new(format!("s{i}"), 1, mode))
                 .collect();
             let block = place(chip, org, &switches).unwrap();
             let text = source(chip, &block);

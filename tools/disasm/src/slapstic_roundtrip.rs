@@ -78,11 +78,7 @@ pub(crate) fn build() -> Result<(Vec<u8>, Vec<Step>), String> {
     let requests: Vec<SwitchRequest> = STEPS
         .iter()
         .enumerate()
-        .map(|(k, &(mode, to_bank))| SwitchRequest {
-            name: format!("s{:02}", k + 1),
-            to_bank,
-            mode,
-        })
+        .map(|(k, &(mode, to_bank))| SwitchRequest::new(format!("s{:02}", k + 1), to_bank, mode))
         .collect();
     let img = encode(Chip::C103, &banks, &requests, ORG).map_err(|e| e.to_string())?;
 

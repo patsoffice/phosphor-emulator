@@ -391,6 +391,18 @@ impl Slapstic {
         self.current_bank
     }
 
+    /// Diagnostic: the bank an in-progress alt or bitwise sequence has
+    /// assembled so far, which its commit access will present.
+    ///
+    /// Meaningless outside a sequence (it holds whatever the last one left),
+    /// and never what the window presents: that is [`Self::current_bank`].
+    /// It exists because a *fragment* of a sequence has no observable effect
+    /// on the window at all, so a tool that emits one (the homebrew encoder's
+    /// alt-select fragment) has nothing else to check its work against.
+    pub fn pending_bank(&self) -> u8 {
+        self.loaded_bank
+    }
+
     /// Diagnostic: the sequence detector's current state.
     ///
     /// Whether an access switches banks depends entirely on this — a
@@ -769,6 +781,41 @@ mod tests {
             &[ARM, 0x0008_6980, 0x0008_0080, 0x0008_6982, 0x0008_69A0],
         );
         assert_eq!(final_bank, 3);
+    }
+
+    /// A bitwise sequence that is started and not re-armed away **eats** the
+    /// alternate sequence that follows it, and the bank does not move.
+    ///
+    /// This is not a curiosity. Marble Madness's bank routine arms the chip,
+    /// starts the bitwise sequence if one flag bit is set, re-arms if the next
+    /// bit is set, and runs the alternate sequence if a third is. When the
+    /// middle bit is clear the chip is still in `bit-load` when the alternate
+    /// accesses arrive, and from there nothing but a re-arm or a bit-load
+    /// access means anything: the alt start, valid and select are all inert,
+    /// and the alt commit address is bit-load's address on this chip, so it
+    /// *loads* the bank that is already showing and parks the chip in a bit
+    /// phase. A port that treats the alternate bit as dominant and skips the
+    /// bitwise start would switch the bank where the ROM leaves it alone.
+    #[test]
+    fn an_uncanceled_bit_start_swallows_the_alt_sequence_after_it() {
+        const BIT_START_AT: u32 = 0x0008_6980;
+        let alt = [ALT_START_IN, ALT_VALID_AT, alt_select_at(1), ALT_COMMIT_AT];
+
+        let mut sl = Slapstic::for_chip(103);
+        run(&mut sl, &[&[ARM, BIT_START_AT][..], &alt[..]].concat());
+        assert_eq!(sl.current_bank(), 3, "the bank never moved");
+        assert_eq!(
+            sl.state_label(),
+            "bit-set-odd",
+            "the alt commit performed a bit load instead"
+        );
+
+        // The same accesses with the re-arm the game's middle flag bit drives
+        // are a plain alternate switch, which is why a trace of the three can
+        // look like proof that the alternate outcome always wins.
+        let mut sl = Slapstic::for_chip(103);
+        run(&mut sl, &[&[ARM, BIT_START_AT, ARM][..], &alt[..]].concat());
+        assert_eq!((sl.current_bank(), sl.state_label()), (1, "idle"));
     }
 
     #[test]

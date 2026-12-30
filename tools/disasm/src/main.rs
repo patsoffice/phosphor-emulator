@@ -403,9 +403,16 @@ enum Command {
         /// 0xFF). Omit to generate trampolines only.
         #[arg(long, num_args = 4, value_name = "FILE", requires = "out_image")]
         banks: Vec<PathBuf>,
-        /// A switch to generate: `NAME=BANK[:MODE]`, MODE one of direct
-        /// (default), alt or bit. Repeat for each switch.
-        #[arg(long = "switch", value_name = "NAME=BANK[:MODE]", required = true)]
+        /// A switch to generate: `NAME=BANK[:MODE][:OPTION]...`, MODE one of
+        /// direct (default), alt or bit. OPTION is `word` (return the commit
+        /// access's word in d0, zero-extended) or `select` (emit the
+        /// alternate select step alone, with no arm and no commit, for
+        /// splicing into a sequence the caller owns). Repeat per switch.
+        #[arg(
+            long = "switch",
+            value_name = "NAME=BANK[:MODE][:OPTION]...",
+            required = true
+        )]
         switches: Vec<String>,
         /// Address of the trampoline block: program ROM outside the slapstic
         /// window that stays mapped while it runs. The trampolines only work

@@ -26,6 +26,26 @@
 //! direct. The others exist because a game may already drive those sequences,
 //! and because the round-trip test exercises every mode.
 //!
+//! Two options exist for standing in for a ROM routine rather than writing a
+//! new one. [`Commit::Word`] returns the commit access's word in `d0`,
+//! zero-extended, because some routines' answer *is* that word. [`Span::Select`]
+//! emits the alternate sequence's select step alone, with no arm and no commit,
+//! because some routines are a fragment of their caller's transaction rather
+//! than a transaction of their own: a whole trampoline dropped in that place
+//! arms and commits twice and lands on the wrong bank. A fragment is proven
+//! against the pending bank, since it changes nothing the window shows.
+//!
+//! What this crate still cannot express is a sequence that *starts* the bitwise
+//! mode and then runs the alternate one without re-arming between, which is a
+//! shape Marble's own bank routine takes when one flag bit is clear. There is
+//! no mode for it because the modes here are switches and that is not one: from
+//! `bit-load` the alt accesses are inert and the alt commit address doubles as
+//! bit-load's, so the chip loads the bank already showing and parks in a bit
+//! phase with the window unmoved. The outcome is a no-op, not an alternate
+//! switch, so a port must drive the arms in the ROM's order rather than
+//! treating the alternate bit as the dominant one (`phosphor-core`'s
+//! `an_uncanceled_bit_start_swallows_the_alt_sequence_after_it` pins it).
+//!
 //! A trampoline runs its accesses and returns; the caller jumps into the new
 //! bank. Trampolines must execute from program ROM outside the window that
 //! stays mapped while they run (on System 1 the fixed program ROM; on Empire
@@ -149,8 +169,56 @@ pub enum SwitchMode {
     Bitwise,
 }
 
+/// What the commit access leaves behind for the caller.
+///
+/// Every sequence ends in an access to the window, and that access reads a
+/// word of the bank it just selected. A trampoline that only has to switch
+/// can throw it away; one that is standing in for a ROM routine whose answer
+/// *is* that word cannot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Commit {
+    /// Read a byte and drop it: the switch is the whole point.
+    #[default]
+    Drop,
+    /// Read a word and return it in `d0`, zero-extended to the full register.
+    ///
+    /// The zero extension is not decoration. A caller comparing a 32-bit
+    /// return against a ROM routine's sees the whole register, and the ROM
+    /// routines that end this way reach their commit with the high half
+    /// already clear, so a trampoline that left it holding the last read's
+    /// leftovers would differ from the routine it replaces in the only place
+    /// the comparison looks. MC68010 only.
+    Word,
+}
+
+/// How much of the sequence a trampoline performs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Span {
+    /// Arm through commit: a switch that stands alone and lands on `to_bank`
+    /// from any state the chip was left in.
+    #[default]
+    Full,
+    /// The alternate sequence's select step and nothing else: no arm before
+    /// it, no commit after it.
+    ///
+    /// This is not a switch and cannot be called like one. It requires the
+    /// chip to be **armed** already and leaves `to_bank` *pending*, for a
+    /// commit the caller owns: the window looks exactly the same before and
+    /// after. It exists because a ROM routine can be a fragment of its
+    /// caller's transaction rather than a transaction of its own, and a port
+    /// that drops a whole trampoline in its place arms and commits twice.
+    /// MC68010 alternate mode only.
+    Select,
+}
+
 /// One requested bank switch: the trampoline this request produces ends on
 /// `to_bank` no matter which state the FSM is in when it runs.
+///
+/// Unless [`Span::Select`] makes it a fragment, in which case it requires an
+/// armed chip and leaves `to_bank` pending instead. Both facts are proven on
+/// the bus before anything is emitted, and both are written into the
+/// generated source, because a fragment called like a subroutine is a bug
+/// that the window cannot show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchRequest {
     /// Trampoline label stem, e.g. `"boss_intro"`.
@@ -159,6 +227,23 @@ pub struct SwitchRequest {
     pub to_bank: u8,
     /// Mechanism to synthesize.
     pub mode: SwitchMode,
+    /// What the commit leaves in `d0`.
+    pub commit: Commit,
+    /// How much of the sequence to perform.
+    pub span: Span,
+}
+
+impl SwitchRequest {
+    /// A plain switch: the whole sequence, commit value dropped.
+    pub fn new(name: impl Into<String>, to_bank: u8, mode: SwitchMode) -> Self {
+        Self {
+            name: name.into(),
+            to_bank,
+            mode,
+            commit: Commit::default(),
+            span: Span::default(),
+        }
+    }
 }
 
 /// A switch whose addresses pass the state machine: the plan [`encode`] turns
@@ -169,7 +254,12 @@ pub struct Trampoline {
     pub name: String,
     /// Mechanism synthesized.
     pub mode: SwitchMode,
-    /// Bank the window presents after the last access.
+    /// What the commit leaves in `d0`.
+    pub commit: Commit,
+    /// How much of the sequence this trampoline performs.
+    pub span: Span,
+    /// Bank the window presents after the last access, or for a
+    /// [`Span::Select`] fragment the bank it leaves pending.
     pub to_bank: u8,
     /// Bus addresses to access in order, starting from any FSM state, each
     /// paired with the sequence step it performs.
@@ -315,19 +405,87 @@ pub fn plan_switch(chip: Chip, req: &SwitchRequest) -> Result<Trampoline, PlanEr
         SwitchMode::Alternate => SwitchMode::Alternate,
         SwitchMode::Bitwise => SwitchMode::Bitwise,
     };
+    check_options(chip, mode, req.commit, req.span)?;
     let addrs = match mode {
         SwitchMode::Auto | SwitchMode::Direct => direct_addrs(chip, req.to_bank)?,
         SwitchMode::Alternate => alt_addrs(chip, req.to_bank)?,
         SwitchMode::Bitwise => bit_addrs(chip, req.to_bank)?,
     };
+    // Even a fragment's addresses are checked as a whole sequence: that is
+    // what proves the select address carries the bank it says it does, and
+    // the fragment is the same access either way.
     let raw: Vec<u32> = addrs.iter().map(|(a, _)| *a).collect();
     validate(chip, req.to_bank, &raw)?;
     Ok(Trampoline {
-        name: format!("{}_{}", req.name, mode_label(mode)),
+        name: format!("{}_{}", req.name, name_suffix(mode, req.commit, req.span)),
         mode,
+        commit: req.commit,
+        span: req.span,
         to_bank: req.to_bank,
         addrs,
     })
+}
+
+/// Refuse the option combinations that have no meaning, before placement, so
+/// the message names the option rather than a failed search.
+fn check_options(
+    chip: Chip,
+    mode: SwitchMode,
+    commit: Commit,
+    span: Span,
+) -> Result<(), PlanError> {
+    let unsupported = |why| {
+        Err(PlanError::Unsupported {
+            chip: chip.number(),
+            mode: match (commit, span) {
+                (_, Span::Select) => "alt-select fragment",
+                (Commit::Word, _) => "word commit",
+                _ => unreachable!("every refusal below names one of these"),
+            },
+            why,
+        })
+    };
+    if span == Span::Select {
+        if mode != SwitchMode::Alternate {
+            return unsupported(
+                "only the alternate sequence has a select step to emit on its own; \
+                 a direct switch is one access and a bitwise one has no select",
+            );
+        }
+        if chip.cpu() == Cpu::M6809 {
+            return unsupported(
+                "this chip has no alternate trampoline at all on its CPU, so it has \
+                 no select step to cut one out of",
+            );
+        }
+        if commit == Commit::Word {
+            return unsupported(
+                "a fragment performs no commit, so there is no commit value to \
+                 return; the caller's own commit access reads that word",
+            );
+        }
+    }
+    if commit == Commit::Word && chip.cpu() == Cpu::M6809 {
+        return unsupported(
+            "the value would have to come back in a register pair over two bus \
+             cycles, and the second cycle lands on the matchers; this encoder has \
+             no 6809 shape for it",
+        );
+    }
+    Ok(())
+}
+
+/// The label suffix that says what a trampoline is, so a fragment cannot be
+/// mistaken for a switch in a listing or a link map.
+fn name_suffix(mode: SwitchMode, commit: Commit, span: Span) -> String {
+    let mut s = mode_label(mode).to_string();
+    if span == Span::Select {
+        s.push_str("_select");
+    }
+    if commit == Commit::Word {
+        s.push_str("_word");
+    }
+    s
 }
 
 /// Where an access for a sequence step may land.
@@ -600,11 +758,7 @@ mod tests {
     ];
 
     fn req(to_bank: u8, mode: SwitchMode) -> SwitchRequest {
-        SwitchRequest {
-            name: "test".to_string(),
-            to_bank,
-            mode,
-        }
+        SwitchRequest::new("test", to_bank, mode)
     }
 
     /// Every chip, every mode, every bank: the plan validates, which is the
@@ -760,16 +914,8 @@ mod tests {
             bank.fill(i as u8);
         }
         let switches = [
-            SwitchRequest {
-                name: "to_zero".to_string(),
-                to_bank: 0,
-                mode: SwitchMode::Direct,
-            },
-            SwitchRequest {
-                name: "to_three".to_string(),
-                to_bank: 3,
-                mode: SwitchMode::Bitwise,
-            },
+            SwitchRequest::new("to_zero", 0, SwitchMode::Direct),
+            SwitchRequest::new("to_three", 3, SwitchMode::Bitwise),
         ];
         let img = encode(Chip::C103, &banks, &switches, 0x1_0000).unwrap();
         assert_eq!(img.flat.len(), 0x8000);
@@ -816,6 +962,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A word commit still switches, from every state and in every mode, and
+    /// the emitted code says what it is doing: the register is cleared before
+    /// the sequence runs and the last access is a word read into it.
+    #[test]
+    fn a_word_commit_switches_and_returns_its_value_in_d0() {
+        for chip in [Chip::C103, Chip::C108] {
+            for mode in MODES {
+                for bank in 0..4u8 {
+                    let mut r = req(bank, mode);
+                    r.commit = Commit::Word;
+                    let block = place::place(chip, 0x1_0000, &[r])
+                        .unwrap_or_else(|e| panic!("{chip:?} {mode:?} bank {bank}: {e}"));
+                    let t = &block.trampolines[0];
+                    assert!(t.name.ends_with("_word"), "{}", t.name);
+                    let text: Vec<&str> = t.listing.iter().map(|(_, _, s)| s.as_str()).collect();
+                    assert!(
+                        text.iter().any(|l| l.starts_with("moveq #0,d0")),
+                        "nothing cleared the high half: {text:?}"
+                    );
+                    let last_read = text
+                        .iter()
+                        .rev()
+                        .find(|l| l.starts_with("move."))
+                        .expect("the sequence ends in a read");
+                    assert!(
+                        last_read.starts_with("move.w") && last_read.contains("returned in d0"),
+                        "the commit is not the word read: {last_read}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A fragment is not a switch, and both halves of that are checked here.
+    /// From an unarmed chip it does nothing at all, which is why it cannot be
+    /// called like a subroutine. From an armed one it moves only the pending
+    /// bank, leaving the window exactly where it found it, and the caller's
+    /// own commit access is what finally presents the bank.
+    #[test]
+    fn an_alt_select_fragment_leaves_the_commit_to_its_caller() {
+        for chip in [Chip::C103, Chip::C108] {
+            for bank in 0..4u8 {
+                let steps = alt_addrs(chip, bank).unwrap();
+                let (arm, commit) = (steps[0].0, steps[4].0);
+                let mut r = req(bank, SwitchMode::Alternate);
+                r.span = Span::Select;
+                let block = place::place(chip, 0x1_0000, &[r])
+                    .unwrap_or_else(|e| panic!("{chip:?} bank {bank}: {e}"));
+                let t = &block.trampolines[0];
+                assert_eq!(t.name, "test_alt_select");
+                let ret = t.entry + t.code.len() as u32;
+                let go = |sl| sim::run_68k(sl, t.entry, &t.code, t.entry, ret, 0x40_2000);
+
+                // Unarmed: the chip never leaves idle, so nothing is pending
+                // and the window is untouched.
+                let (out, _) = go(Slapstic::for_chip(chip.number()));
+                assert_eq!(
+                    (out.state, out.bank),
+                    ("idle", chip.config().bankstart),
+                    "{chip:?} bank {bank}: a fragment did something from an unarmed chip"
+                );
+
+                // Armed: the bank is pending and the window has not moved.
+                let mut sl = Slapstic::for_chip(chip.number());
+                sl.test(arm);
+                let before = sl.current_bank();
+                let (out, mut sl) = go(sl);
+                assert!(out.returned, "{chip:?} bank {bank}: never returned");
+                assert_eq!(
+                    (out.state, out.pending, out.bank),
+                    ("alt-commit", bank, before),
+                    "{chip:?} bank {bank}: the fragment did not leave the bank pending"
+                );
+
+                // And the caller's own windowed access commits it.
+                sl.test(commit);
+                assert_eq!(
+                    (sl.current_bank(), sl.state_label()),
+                    (bank, "idle"),
+                    "{chip:?} bank {bank}: the caller's commit did not present it"
+                );
+            }
+        }
+    }
+
+    /// The option combinations that have no meaning are refused by name,
+    /// before any placement search, so the message says which option is the
+    /// problem rather than reporting that nothing could be placed.
+    #[test]
+    fn meaningless_option_combinations_are_refused_by_name() {
+        let with = |chip, mode, commit, span| {
+            let mut r = req(1, mode);
+            r.commit = commit;
+            r.span = span;
+            plan_switch(chip, &r).unwrap_err()
+        };
+        let select = |chip, mode| with(chip, mode, Commit::Drop, Span::Select);
+        for mode in [SwitchMode::Direct, SwitchMode::Bitwise, SwitchMode::Auto] {
+            assert!(
+                matches!(select(Chip::C103, mode), PlanError::Unsupported { why, .. }
+                    if why.contains("only the alternate sequence")),
+                "{mode:?}"
+            );
+        }
+        assert!(matches!(
+            select(Chip::C101, SwitchMode::Alternate),
+            PlanError::Unsupported { why, .. } if why.contains("no alternate trampoline")
+        ));
+        assert!(matches!(
+            with(Chip::C103, SwitchMode::Alternate, Commit::Word, Span::Select),
+            PlanError::Unsupported { why, .. } if why.contains("performs no commit")
+        ));
+        assert!(matches!(
+            with(Chip::C101, SwitchMode::Direct, Commit::Word, Span::Full),
+            PlanError::Unsupported { why, .. } if why.contains("register pair")
+        ));
     }
 
     /// The block has to sit outside the window it switches.
