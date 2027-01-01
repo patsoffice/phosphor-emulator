@@ -277,9 +277,16 @@ pub struct TraceArgs {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct WatchArgs {
-    /// CPU whose address space to watch. Default 0.
+    /// CPU whose address space to watch. Default 0. With all_cpus it only
+    /// says whose symbols name addr.
     #[serde(default)]
     pub cpu: usize,
+    /// Watch the same bytes in every CPU's address space. Watchpoints are
+    /// per CPU, and on a multi-CPU board a video, scroll or sound register
+    /// is often written by a sub-CPU, so a watch on cpu 0 alone can catch
+    /// nothing and read as silence. Each hit names the CPU that made it.
+    #[serde(default)]
+    pub all_cpus: bool,
     /// First address.
     pub addr: Num,
     /// Bytes covered from addr. Default 1. A word register at an even
@@ -530,7 +537,7 @@ pub fn dispatch(e: &mut Engine, name: &str, value: Value) -> ToolResult {
             let addr = e.addr_arg(a.cpu, &a.addr, "addr")?;
             let kind = WatchKind::parse(a.kind.as_deref().unwrap_or("write"))?;
             let cond = engine::condition(a.equals.as_ref(), a.mask.as_ref(), a.changed)?;
-            e.watch(a.cpu, addr, a.len.unwrap_or(1), kind, cond)
+            e.watch(a.cpu, a.all_cpus, addr, a.len.unwrap_or(1), kind, cond)
         }
         "unwatch" => {
             let a: UnwatchArgs = args(name, value)?;

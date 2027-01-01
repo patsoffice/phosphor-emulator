@@ -41,12 +41,8 @@ m.load_movie("/home/pjl/.config/phosphor/movies/dkongjr-1787707396.phmi");
 // Watching only the bits of interest could not tell "the game holds this line"
 // from "the game rewrites the whole latch every frame", and this board does the
 // latter: every frame it rewrites 0x7d00-0x7d06 whether anything changed or not.
-for a in 0..8 {
-    m.watch(0x7d00 + a, "write");
-}
-for a in 0..8 {
-    m.watch(0x7d80 + a, "write");
-}
+m.watch(0x7d00, 8, "write");
+m.watch(0x7d80, 8, "write");
 
 // Per-bit run-length accounting. A count of assertions says how often a voice
 // fires; the run lengths say whether the game pulses or holds, which is the

@@ -21,9 +21,7 @@
 // separate lines, and the game may well drive others in the same frame; watching
 // one address cannot tell "the game holds this line" from "the game rewrites the
 // latch every frame for its own reasons".
-for a in 0..8 {
-    m.watch(0x3c00 + a, "write");
-}
+m.watch(0x3c00, 8, "write");
 
 m.run_frames(10);
 m.input("coin", true);

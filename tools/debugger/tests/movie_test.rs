@@ -97,6 +97,7 @@ fn load_movie_replays_a_recorded_game_and_the_watch_fires() {
     let mut e = open_marble(&dir);
     text(e.watch(
         0,
+        false,
         0x4009BC,
         1,
         WatchKind::Write,

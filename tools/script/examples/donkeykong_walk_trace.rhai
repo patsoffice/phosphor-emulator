@@ -20,9 +20,7 @@
 // a second line is involved; watching one address cannot tell those apart.
 // `watch_changed` would miss a rewrite of the same value, and whether the game
 // rewrites every frame is part of what we want to see.
-for a in 0..8 {
-    m.watch(0x7d00 + a, "write");
-}
+m.watch(0x7d00, 8, "write");
 
 m.run_frames(10);
 m.input("coin", true);

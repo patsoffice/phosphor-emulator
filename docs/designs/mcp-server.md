@@ -180,14 +180,28 @@ whether the machine supports watchdog stops in `status`.
 | `read_memory` | `cpu`, `addr`, `len` | hexdump | `read` |
 | `write_memory` | `cpu`, `addr`, `bytes` | bytes written | `poke` |
 | `trace` | `cpu`, `count`, `skip` | instruction lines from the current frame boundary | per-cycle loop, then restore (below) |
-| `watch` / `unwatch` | `cpu`, `addr`, `len`, `kind`, `condition` | the active set | `watch`, `clear_watchpoints` |
+| `watch` / `unwatch` | `cpu`, `all_cpus`, `addr`, `len`, `kind`, `condition` | the active set | `watch`, `watch_cpu`, `clear_watchpoints` |
 | `input` | `name`, `pressed`, optional `frames` to hold | the logged event | `input`, logged for replay |
 | `trackball` | `axis`, `delta`, `frames` | the logged events | `input_relative`, logged for replay |
 | `screenshot` | | PNG image content | `screenshot` path, encoded in memory |
 
 **`watch` takes a range.** `len` defaults to 1. A watch on `$880000` with
 `len 2` covers both kick addresses, which is finding 5 made impossible to
-repeat.
+repeat. The bound is 1 to 4096 bytes, shared with `phosphor-script`, which
+arms the same range through the same session call; a range is one watchpoint
+per byte, per CPU, so the cost grows with the length times the CPU count.
+
+**`all_cpus` watches every CPU's address space**, and is off by default.
+Watchpoints are scoped per CPU, so a watch on cpu 0 alone is an answer about
+cpu 0 and nothing else: on galaga, `watch {addr: $9100, len: 4, kind:
+"write"}` reports not one hit in 30 frames of attract, and the same call with
+`all_cpus` reports 105, every one of them from cpu 1. The silence is the
+danger, because nothing in the report distinguishes "this address is quiet"
+from "the CPU that writes it was not being watched". `cpu` still says whose
+ELF names `addr`, each hit names the CPU that made it, and the active-set line
+reads `all cpus` rather than `cpu0`. `phosphor-script`'s `watch*` default to
+every CPU for the same reason; here the default stays one CPU, so an agent's
+existing calls keep reporting what they reported.
 
 **The watchdog report.** With `stop_on_watchdog`, `run_frames` samples
 `count`, `fires` and every running CPU's PC once per frame. A frame in which

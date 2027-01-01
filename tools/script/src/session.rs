@@ -209,6 +209,35 @@ pub const LOCKED_REASON: &str = "session is locked while recording or replaying"
 /// `fires` registers. The debugger engine reads the same device.
 const WATCHDOG_DEVICE: &str = "Watchdog";
 
+/// Widest range [`SessionMut::watch`] and [`SessionMut::watch_cpu`] will arm,
+/// in bytes. The debugger engine's `watch` tool uses the same bound, so the
+/// two instruments refuse the same requests.
+///
+/// The bound exists because an address space matches addresses rather than
+/// spans: a range is one watchpoint per byte, per CPU, and every access to a
+/// flagged page is checked against all of them in a linear scan. So the work a
+/// watch adds to the hot path grows with its length times the CPU count, and
+/// 4096 on a four-CPU board is already 16384 entries. That is wide enough for
+/// a tilemap page or a whole sprite list, which is what a range watch is for;
+/// past it, a region-tagged [event trace](SessionMut::set_trace) is the
+/// cheaper instrument, and a condition narrows the traffic without widening
+/// the scan.
+pub const MAX_WATCH_LEN: u32 = 4096;
+
+/// Refuse an empty or oversized watch range, naming the bound.
+///
+/// Zero is an error rather than a no-op: a script that computed a length
+/// wrongly would otherwise arm nothing and report a successful watch, which is
+/// the failure that looks exactly like "the game never touched it".
+fn check_watch_len(len: u32) -> Result<(), String> {
+    if len == 0 || len > MAX_WATCH_LEN {
+        return Err(format!(
+            "watch length {len} is outside 1 to {MAX_WATCH_LEN}"
+        ));
+    }
+    Ok(())
+}
+
 /// How [`SessionMut::run_until_with`] runs a planted call. The default is
 /// what [`SessionMut::run_until`] does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1472,8 +1501,8 @@ impl SessionMut<'_> {
         }
     }
 
-    /// Set a watchpoint at `addr` on **every** CPU, returning the number of CPUs
-    /// watched.
+    /// Watch `len` bytes from `addr` on **every** CPU, returning the number of
+    /// CPUs watched.
     ///
     /// Watching all CPUs is the deliberate default: watchpoints are scoped per
     /// CPU, and on multi-CPU boards a video/scroll register is often written by
@@ -1481,34 +1510,50 @@ impl SessionMut<'_> {
     /// nothing. Each [`WatchpointHit`] carries its `cpu_index` so a script can
     /// still tell which CPU fired. Use [`watch_cpu`](Self::watch_cpu) to target
     /// one CPU deliberately.
+    ///
+    /// A range is one watch per byte, not a span: see [`MAX_WATCH_LEN`] for
+    /// what that costs. One access that covers several watched bytes is still
+    /// one hit, because the hit describes the access.
     pub fn watch(
         &mut self,
         addr: u32,
+        len: u32,
         kind: WatchpointKind,
         cond: WatchpointCondition,
     ) -> Result<usize, String> {
+        check_watch_len(len)?;
         let n = self.session.cpu_count();
         for cpu in 0..n {
-            self.session
-                .harness
-                .machine_mut()
-                .set_watchpoint_cond(cpu, addr, kind, cond);
+            for i in 0..len {
+                self.session.harness.machine_mut().set_watchpoint_cond(
+                    cpu,
+                    addr.wrapping_add(i),
+                    kind,
+                    cond,
+                );
+            }
         }
         Ok(n)
     }
 
-    /// Set a watchpoint at `addr` on a single CPU's address space.
+    /// Watch `len` bytes from `addr` in a single CPU's address space.
     pub fn watch_cpu(
         &mut self,
         cpu: usize,
         addr: u32,
+        len: u32,
         kind: WatchpointKind,
         cond: WatchpointCondition,
     ) -> Result<(), String> {
-        self.session
-            .harness
-            .machine_mut()
-            .set_watchpoint_cond(cpu, addr, kind, cond);
+        check_watch_len(len)?;
+        for i in 0..len {
+            self.session.harness.machine_mut().set_watchpoint_cond(
+                cpu,
+                addr.wrapping_add(i),
+                kind,
+                cond,
+            );
+        }
         Ok(())
     }
 
@@ -2248,7 +2293,7 @@ mod tests {
         let n = s
             .mutate()
             .unwrap()
-            .watch(0x40, WatchpointKind::Write, WatchpointCondition::Always)
+            .watch(0x40, 1, WatchpointKind::Write, WatchpointCondition::Always)
             .unwrap();
         assert_eq!(n, 1); // the stub exposes one CPU
         s.mutate().unwrap().poke(0, 0x40, 0x99).unwrap(); // write to the watched address queues a hit
@@ -2262,12 +2307,95 @@ mod tests {
         assert!(s.mutate().unwrap().take_hits().unwrap().is_empty());
     }
 
+    /// A range watch arms every byte it names and nothing past the last one.
+    /// The off-by-one at the far end is the failure worth pinning: a range
+    /// that covers one byte too few says the game never touched the field it
+    /// was pointed at.
+    #[test]
+    fn a_range_watch_covers_exactly_its_bytes() {
+        let (mut s, _) = session(true);
+        s.mutate()
+            .unwrap()
+            .watch(0x40, 4, WatchpointKind::Write, WatchpointCondition::Always)
+            .unwrap();
+        for addr in [0x40, 0x43, 0x44] {
+            s.mutate().unwrap().poke(0, addr, 0x99).unwrap();
+        }
+        let hits = s.mutate().unwrap().take_hits().unwrap();
+        let addrs: Vec<u32> = hits.iter().map(|h| h.addr).collect();
+        assert_eq!(addrs, vec![0x40, 0x43], "0x44 is one past the range");
+    }
+
+    /// A single-CPU range covers the same bytes, on that CPU only.
+    #[test]
+    fn a_single_cpu_range_watch_covers_exactly_its_bytes() {
+        let (mut s, _) = session(true);
+        s.mutate()
+            .unwrap()
+            .watch_cpu(
+                0,
+                0x40,
+                4,
+                WatchpointKind::Write,
+                WatchpointCondition::Always,
+            )
+            .unwrap();
+        for addr in [0x41, 0x44] {
+            s.mutate().unwrap().poke(0, addr, 0x99).unwrap();
+        }
+        let addrs: Vec<u32> = s
+            .mutate()
+            .unwrap()
+            .take_hits()
+            .unwrap()
+            .iter()
+            .map(|h| h.addr)
+            .collect();
+        assert_eq!(addrs, vec![0x41]);
+    }
+
+    /// An empty or oversized range is refused, by both entry points, naming
+    /// the bound. Zero must not pass as a quiet no-op: see
+    /// [`check_watch_len`].
+    #[test]
+    fn a_watch_range_outside_the_bound_is_refused() {
+        let (mut s, _) = session(true);
+        for len in [0, MAX_WATCH_LEN + 1] {
+            let err = s
+                .mutate()
+                .unwrap()
+                .watch(
+                    0x40,
+                    len,
+                    WatchpointKind::Write,
+                    WatchpointCondition::Always,
+                )
+                .unwrap_err();
+            assert!(err.contains(&format!("1 to {MAX_WATCH_LEN}")), "{err}");
+            let err = s
+                .mutate()
+                .unwrap()
+                .watch_cpu(
+                    0,
+                    0x40,
+                    len,
+                    WatchpointKind::Write,
+                    WatchpointCondition::Always,
+                )
+                .unwrap_err();
+            assert!(err.contains(&format!("1 to {MAX_WATCH_LEN}")), "{err}");
+        }
+        // Nothing was armed by a refused call.
+        s.mutate().unwrap().poke(0, 0x40, 0x99).unwrap();
+        assert!(s.mutate().unwrap().take_hits().unwrap().is_empty());
+    }
+
     #[test]
     fn clear_watchpoints_stops_hits() {
         let (mut s, _) = session(true);
         s.mutate()
             .unwrap()
-            .watch(0x40, WatchpointKind::Write, WatchpointCondition::Always)
+            .watch(0x40, 1, WatchpointKind::Write, WatchpointCondition::Always)
             .unwrap();
         s.mutate().unwrap().clear_watchpoints().unwrap();
         s.mutate().unwrap().poke(0, 0x40, 0x99).unwrap();
@@ -2573,13 +2701,17 @@ mod tests {
         assert_locked(s.mutate().map(|mut m| m.poke(0, 0x20, 0xEE)));
         assert_locked(
             s.mutate()
-                .map(|mut m| m.watch(0x20, WatchpointKind::Write, WatchpointCondition::Always)),
+                .map(|mut m| m.watch(0x20, 1, WatchpointKind::Write, WatchpointCondition::Always)),
         );
-        assert_locked(
-            s.mutate().map(|mut m| {
-                m.watch_cpu(0, 0x20, WatchpointKind::Write, WatchpointCondition::Always)
-            }),
-        );
+        assert_locked(s.mutate().map(|mut m| {
+            m.watch_cpu(
+                0,
+                0x20,
+                1,
+                WatchpointKind::Write,
+                WatchpointCondition::Always,
+            )
+        }));
         assert_locked(s.mutate().map(|mut m| m.clear_watchpoints()));
         assert_locked(s.mutate().map(|mut m| m.take_hits()));
         assert_locked(s.mutate().map(|mut m| m.set_trace(true)));

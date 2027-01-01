@@ -565,11 +565,11 @@ Set a watchpoint on an address, run frames or step, then drain the hits. The
 
 | Rhai | Fires when | Returns |
 |---|---|---|
-| `m.watch(addr, kind)` | any matching access | `int` — CPUs watched |
-| `m.watch_value(addr, kind, v)` | accessed value `== v` | `int` |
-| `m.watch_changed(addr, kind)` | value differs from last | `int` |
-| `m.watch_bits(addr, kind, mask, expected)` | `(value & mask) == expected` | `int` |
-| `m.watch_cpu(cpu, addr, kind)` | any matching access, one CPU | `()` |
+| `m.watch(addr, [len,] kind)` | any matching access | `int`: CPUs watched |
+| `m.watch_value(addr, [len,] kind, v)` | accessed value `== v` | `int` |
+| `m.watch_changed(addr, [len,] kind)` | value differs from last | `int` |
+| `m.watch_bits(addr, [len,] kind, mask, expected)` | `(value & mask) == expected` | `int` |
+| `m.watch_cpu(cpu, addr, [len,] kind)` | any matching access, one CPU | `()` |
 | `m.clear_watchpoints()` | — | `()` |
 | `m.hits()` | — | `[Map]` — drains the collected hits |
 
@@ -588,6 +588,26 @@ seen from the watched byte: all of it when the access starts there, the bytes
 from the watched address on when it starts below. So `watch_value("counter+3",
 "write", 42)` matches a word write whose low byte is 42, and a watch on the
 word's own address still compares the whole word.
+
+**`len` covers a range**: `len` bytes from `addr`, which is what a struct, a
+tilemap row or a whole latch needs. `m.watch(0x3c00, 8, "write")` is all eight
+lines of Asteroids' 74LS259, where watching the fire line alone cannot tell
+"the game holds this line" from "the game rewrites the latch every frame for
+its own reasons". Every family takes it in the second position, and omitting it
+means one byte, so a call written before ranges existed means what it did. The
+`len` and the 1-to-4096 bound are the same as the MCP `watch` tool's, so the
+two instruments refuse the same requests.
+
+A range is one watchpoint **per byte, per CPU**, because an address space
+matches addresses rather than spans, and every access to a flagged page is
+checked against all of them in a linear scan: the work a watch adds to the hot
+path grows with its length times the CPU count, and 4096 bytes on a four-CPU
+board is 16384 entries. One access that covers several watched bytes is still
+one hit, since the hit describes the access. A length of zero, a negative one
+(a computed `end - start` with the ends the wrong way round), or one past 4096
+throws rather than quietly arming one byte and reporting success, which would
+read downstream as "the game never touched the rest of it". Past the bound, the
+[event trace](#event-trace) is the cheaper instrument.
 
 **Watch all CPUs by default.** `watch*` set on *every* CPU, because watchpoints
 are scoped per CPU and on multi-CPU boards a video/scroll register is often

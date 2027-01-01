@@ -488,7 +488,7 @@ impl PhosphorServer {
     }
 
     #[tool(
-        description = "Arm a watchpoint over len bytes from addr on one CPU. Hits are reported by run_frames and trace. Returns the active set."
+        description = "Arm a watchpoint over len bytes from addr, on one CPU or (with all_cpus) on every CPU. Hits are reported by run_frames and trace, each naming the CPU that made it. Returns the active set."
     )]
     async fn watch(
         &self,

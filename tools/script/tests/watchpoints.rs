@@ -32,13 +32,23 @@ fn all_cpu_watch_catches_sub_cpu_writes() {
     let n = session
         .mutate()
         .unwrap()
-        .watch(0x9100, WatchpointKind::Write, WatchpointCondition::Always)
+        .watch(
+            0x9100,
+            1,
+            WatchpointKind::Write,
+            WatchpointCondition::Always,
+        )
         .unwrap();
     assert_eq!(n, 3, "watch set on every CPU");
     session
         .mutate()
         .unwrap()
-        .watch(0x9800, WatchpointKind::Write, WatchpointCondition::Always)
+        .watch(
+            0x9800,
+            1,
+            WatchpointKind::Write,
+            WatchpointCondition::Always,
+        )
         .unwrap();
     session.mutate().unwrap().run_frames(600).unwrap();
 

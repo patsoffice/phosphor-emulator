@@ -44,10 +44,8 @@ m.load_movie("/Users/pjl/ws/phosphor-emulator/harness/tests/golden/movies/toobin
 // so each answers across a 64-byte span and every one of them has to be watched.
 const VSCROLL = 0xFF8700;
 const STATUS = 0xFF9000;
-for i in 0..0x40 {
-    m.watch(VSCROLL + i, "write");
-    m.watch(STATUS + i, "read");
-}
+m.watch(VSCROLL, 0x40, "write");
+m.watch(STATUS, 0x40, "read");
 
 let frames = 1200;
 let writes = 0;

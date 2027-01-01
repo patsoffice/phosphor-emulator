@@ -26,7 +26,9 @@ use phosphor_core::core::watchpoint::{
     DebugAccessSource, WatchpointCondition, WatchpointHit, WatchpointKind,
 };
 
-use crate::session::{DebugSession, RunUntilOptions, SeenException, Snapshot, exception_line};
+use crate::session::{
+    DebugSession, MAX_WATCH_LEN, RunUntilOptions, SeenException, Snapshot, exception_line,
+};
 
 /// A script-visible machine handle.
 ///
@@ -597,19 +599,42 @@ fn register_machine(engine: &mut Engine) {
     engine.register_fn("cpu_count", |m: &mut Machine| -> i64 {
         m.borrow_mut().cpu_count() as i64
     });
-    // The string forms of the every-CPU watches resolve a symbol on the
-    // first CPU it names something on: see `DebugSession::address_any_cpu`.
+    // Every family takes an optional `len` in the second position, covering
+    // `len` bytes from the address: a struct, a tilemap row or a whole latch
+    // rather than one byte. Omitted, it is 1, so every call written before the
+    // ranges existed means what it did. The string forms of the every-CPU
+    // watches resolve a symbol on the first CPU it names something on: see
+    // `DebugSession::address_any_cpu`.
     engine.register_fn(
         "watch",
         |m: &mut Machine, addr: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
-            watch_all(m, addr as u32, kind, WatchpointCondition::Always)
+            watch_all(m, addr as u32, 1, kind, WatchpointCondition::Always)
         },
     );
     engine.register_fn(
         "watch",
         |m: &mut Machine, addr: &str, kind: &str| -> Result<i64, Box<EvalAltResult>> {
             let addr = address_any_cpu(m, addr)?;
-            watch_all(m, addr, kind, WatchpointCondition::Always)
+            watch_all(m, addr, 1, kind, WatchpointCondition::Always)
+        },
+    );
+    engine.register_fn(
+        "watch",
+        |m: &mut Machine, addr: i64, len: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            watch_all(
+                m,
+                addr as u32,
+                watch_len(len)?,
+                kind,
+                WatchpointCondition::Always,
+            )
+        },
+    );
+    engine.register_fn(
+        "watch",
+        |m: &mut Machine, addr: &str, len: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
+            watch_all(m, addr, watch_len(len)?, kind, WatchpointCondition::Always)
         },
     );
     engine.register_fn(
@@ -618,6 +643,7 @@ fn register_machine(engine: &mut Engine) {
             watch_all(
                 m,
                 addr as u32,
+                1,
                 kind,
                 WatchpointCondition::Equals(value as u32),
             )
@@ -627,20 +653,74 @@ fn register_machine(engine: &mut Engine) {
         "watch_value",
         |m: &mut Machine, addr: &str, kind: &str, value: i64| -> Result<i64, Box<EvalAltResult>> {
             let addr = address_any_cpu(m, addr)?;
-            watch_all(m, addr, kind, WatchpointCondition::Equals(value as u32))
+            watch_all(m, addr, 1, kind, WatchpointCondition::Equals(value as u32))
+        },
+    );
+    engine.register_fn(
+        "watch_value",
+        |m: &mut Machine,
+         addr: i64,
+         len: i64,
+         kind: &str,
+         value: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            watch_all(
+                m,
+                addr as u32,
+                watch_len(len)?,
+                kind,
+                WatchpointCondition::Equals(value as u32),
+            )
+        },
+    );
+    engine.register_fn(
+        "watch_value",
+        |m: &mut Machine,
+         addr: &str,
+         len: i64,
+         kind: &str,
+         value: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
+            watch_all(
+                m,
+                addr,
+                watch_len(len)?,
+                kind,
+                WatchpointCondition::Equals(value as u32),
+            )
         },
     );
     engine.register_fn(
         "watch_changed",
         |m: &mut Machine, addr: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
-            watch_all(m, addr as u32, kind, WatchpointCondition::Changed)
+            watch_all(m, addr as u32, 1, kind, WatchpointCondition::Changed)
         },
     );
     engine.register_fn(
         "watch_changed",
         |m: &mut Machine, addr: &str, kind: &str| -> Result<i64, Box<EvalAltResult>> {
             let addr = address_any_cpu(m, addr)?;
-            watch_all(m, addr, kind, WatchpointCondition::Changed)
+            watch_all(m, addr, 1, kind, WatchpointCondition::Changed)
+        },
+    );
+    engine.register_fn(
+        "watch_changed",
+        |m: &mut Machine, addr: i64, len: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            watch_all(
+                m,
+                addr as u32,
+                watch_len(len)?,
+                kind,
+                WatchpointCondition::Changed,
+            )
+        },
+    );
+    engine.register_fn(
+        "watch_changed",
+        |m: &mut Machine, addr: &str, len: i64, kind: &str| -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
+            watch_all(m, addr, watch_len(len)?, kind, WatchpointCondition::Changed)
         },
     );
     engine.register_fn(
@@ -651,7 +731,7 @@ fn register_machine(engine: &mut Engine) {
          mask: i64,
          expected: i64|
          -> Result<i64, Box<EvalAltResult>> {
-            watch_all(m, addr as u32, kind, bits(mask, expected))
+            watch_all(m, addr as u32, 1, kind, bits(mask, expected))
         },
     );
     engine.register_fn(
@@ -663,20 +743,68 @@ fn register_machine(engine: &mut Engine) {
          expected: i64|
          -> Result<i64, Box<EvalAltResult>> {
             let addr = address_any_cpu(m, addr)?;
-            watch_all(m, addr, kind, bits(mask, expected))
+            watch_all(m, addr, 1, kind, bits(mask, expected))
+        },
+    );
+    engine.register_fn(
+        "watch_bits",
+        |m: &mut Machine,
+         addr: i64,
+         len: i64,
+         kind: &str,
+         mask: i64,
+         expected: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            watch_all(m, addr as u32, watch_len(len)?, kind, bits(mask, expected))
+        },
+    );
+    engine.register_fn(
+        "watch_bits",
+        |m: &mut Machine,
+         addr: &str,
+         len: i64,
+         kind: &str,
+         mask: i64,
+         expected: i64|
+         -> Result<i64, Box<EvalAltResult>> {
+            let addr = address_any_cpu(m, addr)?;
+            watch_all(m, addr, watch_len(len)?, kind, bits(mask, expected))
         },
     );
     engine.register_fn(
         "watch_cpu",
         |m: &mut Machine, cpu: i64, addr: i64, kind: &str| -> Result<(), Box<EvalAltResult>> {
-            watch_cpu(m, cpu, addr as u32, kind)
+            watch_cpu(m, cpu, addr as u32, 1, kind)
         },
     );
     engine.register_fn(
         "watch_cpu",
         |m: &mut Machine, cpu: i64, addr: &str, kind: &str| -> Result<(), Box<EvalAltResult>> {
             let addr = address(m, cpu, addr)?;
-            watch_cpu(m, cpu, addr, kind)
+            watch_cpu(m, cpu, addr, 1, kind)
+        },
+    );
+    engine.register_fn(
+        "watch_cpu",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: i64,
+         len: i64,
+         kind: &str|
+         -> Result<(), Box<EvalAltResult>> {
+            watch_cpu(m, cpu, addr as u32, watch_len(len)?, kind)
+        },
+    );
+    engine.register_fn(
+        "watch_cpu",
+        |m: &mut Machine,
+         cpu: i64,
+         addr: &str,
+         len: i64,
+         kind: &str|
+         -> Result<(), Box<EvalAltResult>> {
+            let addr = address(m, cpu, addr)?;
+            watch_cpu(m, cpu, addr, watch_len(len)?, kind)
         },
     );
     engine.register_fn(
@@ -1049,11 +1177,12 @@ fn lock_err(e: String) -> Box<EvalAltResult> {
     e.into()
 }
 
-/// Shared body for the `watch*` bindings: set the condition on every CPU for
-/// each requested kind, returning the CPU count.
+/// Shared body for the `watch*` bindings: set the condition over `len` bytes
+/// from `addr` on every CPU, for each requested kind, returning the CPU count.
 fn watch_all(
     m: &mut Machine,
     addr: u32,
+    len: u32,
     kind: &str,
     cond: WatchpointCondition,
 ) -> Result<i64, Box<EvalAltResult>> {
@@ -1061,10 +1190,23 @@ fn watch_all(
     m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
         let mut count = 0;
         for k in kinds {
-            count = s.watch(addr, k, cond).map_err(lock_err)?;
+            count = s.watch(addr, len, k, cond).map_err(lock_err)?;
         }
         Ok(count as i64)
     })
+}
+
+/// The byte count of a range watch, which the bindings take as an `int`.
+///
+/// A negative or absurd count is an error rather than a clamp: the length is
+/// usually computed (`end - start`, a struct size from a symbol table), and a
+/// clamp to 1 would arm the first byte and report success, which reads
+/// downstream as "the game never touched the rest of it".
+fn watch_len(len: i64) -> Result<u32, Box<EvalAltResult>> {
+    u32::try_from(len)
+        .ok()
+        .filter(|n| (1..=MAX_WATCH_LEN).contains(n))
+        .ok_or_else(|| format!("watch length {len} is outside 1 to {MAX_WATCH_LEN}").into())
 }
 
 /// The condition of the `watch_bits` overloads.
@@ -1076,11 +1218,17 @@ fn bits(mask: i64, expected: i64) -> WatchpointCondition {
 }
 
 /// Shared body for the `watch_cpu` overloads.
-fn watch_cpu(m: &mut Machine, cpu: i64, addr: u32, kind: &str) -> Result<(), Box<EvalAltResult>> {
+fn watch_cpu(
+    m: &mut Machine,
+    cpu: i64,
+    addr: u32,
+    len: u32,
+    kind: &str,
+) -> Result<(), Box<EvalAltResult>> {
     let k = parse_kind(kind)?;
     m.borrow_mut().mutate().map_err(lock_err).and_then(|mut s| {
         for kind in k {
-            s.watch_cpu(cpu as usize, addr, kind, WatchpointCondition::Always)
+            s.watch_cpu(cpu as usize, addr, len, kind, WatchpointCondition::Always)
                 .map_err(lock_err)?;
         }
         Ok(())
@@ -1626,6 +1774,58 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Every `watch*` family takes a byte count in the second position, and it
+    /// reaches the address space: arming two bytes catches a write to the
+    /// second and not to the third. The risk is a wrong argument order in one
+    /// of the eight range overloads, which a test of `watch` alone would miss;
+    /// the stub ignores conditions, so what each line pins is the plumbing of
+    /// `len`, not what the condition means.
+    #[test]
+    fn every_watch_family_takes_a_range() {
+        for arm in [
+            r#"m.watch(0x40, 2, "write");"#,
+            r#"m.watch_value(0x40, 2, "write", 0x99);"#,
+            r#"m.watch_changed(0x40, 2, "write");"#,
+            r#"m.watch_bits(0x40, 2, "write", 0xFF, 0x99);"#,
+            r#"m.watch_cpu(0, 0x40, 2, "write");"#,
+        ] {
+            let (engine, mut scope, _m) = engine_with_m(true);
+            engine.run_with_scope(&mut scope, arm).unwrap();
+            engine
+                .run_with_scope(&mut scope, "m.poke(0, 0x41, 0x99); m.poke(0, 0x42, 0x99);")
+                .unwrap();
+            let addrs: Vec<i64> = engine
+                .eval_with_scope::<Array>(&mut scope, "m.hits()")
+                .unwrap()
+                .iter()
+                .map(|h| h.clone().cast::<Map>()["addr"].as_int().unwrap())
+                .collect();
+            assert_eq!(addrs, vec![0x41], "{arm}");
+        }
+    }
+
+    /// A length that is empty, negative or past the bound throws, naming the
+    /// bound. A negative one matters most: it is what a computed `end - start`
+    /// produces when the two are the wrong way round.
+    #[test]
+    fn a_watch_range_outside_the_bound_throws() {
+        let (engine, mut scope, _m) = engine_with_m(true);
+        for arm in [
+            r#"m.watch(0x40, 0, "write")"#,
+            r#"m.watch(0x40, -2, "write")"#,
+            r#"m.watch_cpu(0, 0x40, 99999, "write")"#,
+        ] {
+            let err = engine
+                .run_with_scope(&mut scope, arm)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("1 to {MAX_WATCH_LEN}")),
+                "{arm}: {err}"
+            );
+        }
     }
 
     #[test]

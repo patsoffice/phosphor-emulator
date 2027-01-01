@@ -187,7 +187,14 @@ fn load_image_clears_the_log_and_keeps_the_watches() {
     let path = write_temp("watches", &image(0x0F0F));
     let mut e = bare("marblemadness", Vec::new());
     text(e.write_memory(0, 0x40_0020, &[1]));
-    text(e.watch(0, MARKER, 2, WatchKind::Write, WatchpointCondition::Always));
+    text(e.watch(
+        0,
+        false,
+        MARKER,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    ));
 
     let s = load(&mut e, &path);
     assert!(s.contains("cleared 1 logged event(s)"), "{s}");

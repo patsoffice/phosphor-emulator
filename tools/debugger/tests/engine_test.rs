@@ -334,6 +334,7 @@ fn watch_covers_a_range_and_reports_hits() {
     // A reset leaves D0 alone, so match the low byte rather than a value.
     let s = text(e.watch(
         0,
+        false,
         RAM,
         2,
         WatchKind::Write,
@@ -359,12 +360,51 @@ fn watch_covers_a_range_and_reports_hits() {
     assert!(!r.contains("watchpoint hits"), "{r}");
 }
 
+/// `all_cpus` arms every CPU's address space rather than one, says so in the
+/// list, and survives the re-arm a rebuild performs. On this single-CPU-code
+/// board it covers the same ground as `cpu0`, so what it pins here is that the
+/// flag reaches the watch, is reported, and takes the all-CPU arming path both
+/// times: what that path then catches on a real multi-CPU board is pinned by
+/// `phosphor-script`'s galaga test, whose primitive this now calls.
+#[test]
+fn an_all_cpu_watch_says_so_and_still_fires() {
+    let mut e = bare();
+    load_program(&mut e);
+    let s = text(e.watch(
+        0,
+        true,
+        RAM,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    ));
+    assert!(s.contains("#1 all cpus write $400000-$400001"), "{s}");
+    assert!(
+        text(e.run_frames(1, false)).contains("cpu0 W $400000"),
+        "an all-CPU watch caught nothing"
+    );
+
+    // The rebuild re-arms from the stored watch, all-CPU branch included.
+    e.run_to_frame(0).unwrap();
+    load_program(&mut e);
+    let r = text(e.run_frames(1, false));
+    assert!(r.contains("cpu0 W $400000"), "{r}");
+    assert!(text(e.status()).contains("all cpus write"), "listed as all");
+}
+
 /// Watches survive a rebuild, so a hunt can go back and still see them.
 #[test]
 fn watches_are_rearmed_after_run_to_frame() {
     let mut e = bare();
-    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
-        .unwrap();
+    e.watch(
+        0,
+        false,
+        RAM,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    )
+    .unwrap();
     e.run_to_frame(0).unwrap();
     load_program(&mut e);
     let r = text(e.run_frames(1, false));
@@ -376,8 +416,15 @@ fn watches_are_rearmed_after_run_to_frame() {
 fn watchpoint_hits_are_capped_and_say_so() {
     let mut e = bare();
     load_program(&mut e);
-    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
-        .unwrap();
+    e.watch(
+        0,
+        false,
+        RAM,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    )
+    .unwrap();
     let r = text(e.run_frames(12, false));
     let shown = r.lines().filter(|l| l.contains("cpu0 W $")).count();
     assert_eq!(shown, MAX_HITS, "{r}");
@@ -483,7 +530,14 @@ fn run_output_names_pcs_and_watched_variables() {
     assert!(t.contains("<spin"), "{t}");
 
     let at = addr(&e, "counter").unwrap();
-    let s = text(e.watch(0, at, 2, WatchKind::Write, WatchpointCondition::Always));
+    let s = text(e.watch(
+        0,
+        false,
+        at,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    ));
     assert!(s.contains("$400000-$400001 <counter>"), "{s}");
     // The trace above left the CPU part way through an instruction, and a
     // hit names its PC from the instruction's start, so the write that
@@ -688,8 +742,15 @@ fn searching_and_stopping_leave_the_timeline_identical() {
 fn a_watch_hit_stops_after_the_accessing_instruction() {
     let mut e = bare();
     load_program(&mut e);
-    e.watch(0, RAM, 2, WatchKind::Write, WatchpointCondition::Always)
-        .unwrap();
+    e.watch(
+        0,
+        false,
+        RAM,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    )
+    .unwrap();
     let until = Until {
         pcs: Vec::new(),
         on_watch: true,

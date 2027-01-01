@@ -41,6 +41,6 @@ pub use rhai_api::{
     open_machine_set_lenient, register_machine_handle, set_script_search_paths,
 };
 pub use session::{
-    CallOutcome, CallSpec, DebugSession, RunUntilOptions, SeenException, SessionMut, Snapshot,
-    WindowOutcome, exception_line,
+    CallOutcome, CallSpec, DebugSession, MAX_WATCH_LEN, RunUntilOptions, SeenException, SessionMut,
+    Snapshot, WindowOutcome, exception_line,
 };

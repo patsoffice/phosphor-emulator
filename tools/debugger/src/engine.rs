@@ -65,8 +65,9 @@ pub const MAX_FRAMES: usize = 32;
 pub const MAX_EVENTS: usize = 2000;
 /// Most palette entries one `video` lists.
 pub const MAX_PALETTE: usize = 256;
-/// Widest `watch` range, in bytes.
-pub const MAX_WATCH_LEN: u32 = 4096;
+/// Widest `watch` range, in bytes. Defined by the session this engine drives,
+/// so the MCP tool and a script refuse the same request for the same reason.
+pub use phosphor_script::MAX_WATCH_LEN;
 /// How many frames of cycles a `trace` may run before giving up on finding
 /// enough instructions. Two seconds of machine time covers a CPU that waits a
 /// frame for an interrupt, and stops a trace of a CPU that never runs.
@@ -724,7 +725,12 @@ impl WatchKind {
 #[derive(Clone, Debug)]
 struct Watch {
     id: u32,
+    /// The CPU whose address space is watched, and whose ELF names the
+    /// address. With `all_cpus` it is only the naming: every CPU is armed.
     cpu: usize,
+    /// Arm the same bytes in every CPU's address space. See
+    /// [`Engine::watch`].
+    all_cpus: bool,
     addr: u32,
     len: u32,
     kind: WatchKind,
@@ -735,6 +741,10 @@ impl Watch {
     /// One line for the watch list; `label` names its first address.
     fn describe(&self, label: Option<String>) -> String {
         let label = label.map_or_else(String::new, |l| format!(" <{l}>"));
+        let scope = match self.all_cpus {
+            true => "all cpus".to_string(),
+            false => format!("cpu{}", self.cpu),
+        };
         let range = if self.len == 1 {
             format!("${:06X}", self.addr)
         } else {
@@ -753,9 +763,8 @@ impl Watch {
             WatchpointCondition::Changed => " when the value changes".to_string(),
         };
         format!(
-            "#{} cpu{} {} {range}{label}{cond}",
+            "#{} {scope} {} {range}{label}{cond}",
             self.id,
-            self.cpu,
             self.kind.label()
         )
     }
@@ -1247,9 +1256,12 @@ impl Engine {
         let mut m = s.mutate()?;
         m.clear_watchpoints()?;
         for w in &self.watches {
-            for i in 0..w.len {
-                for &kind in w.kind.kinds() {
-                    m.watch_cpu(w.cpu, w.addr.wrapping_add(i), kind, w.cond)?;
+            for &kind in w.kind.kinds() {
+                match w.all_cpus {
+                    true => {
+                        m.watch(w.addr, w.len, kind, w.cond)?;
+                    }
+                    false => m.watch_cpu(w.cpu, w.addr, w.len, kind, w.cond)?,
                 }
             }
         }
@@ -3251,9 +3263,18 @@ impl Engine {
     }
 
     /// `watch`: arm a watch over `len` bytes from `addr`.
+    ///
+    /// With `all_cpus`, the same bytes are watched in *every* CPU's address
+    /// space and `cpu` only says whose ELF names the address. Watchpoints are
+    /// scoped per CPU, and on a multi-CPU board a video, scroll or sound
+    /// register is often written by a sub-CPU rather than the main one, so a
+    /// watch on cpu 0 alone can catch nothing at all and report it as silence.
+    /// Each hit names the CPU that made it, so the two are still told apart in
+    /// the report.
     pub fn watch(
         &mut self,
         cpu: usize,
+        all_cpus: bool,
         addr: u32,
         len: u32,
         kind: WatchKind,
@@ -3266,6 +3287,7 @@ impl Engine {
         let w = Watch {
             id: self.next_watch,
             cpu,
+            all_cpus,
             addr,
             len,
             kind,
@@ -3275,9 +3297,12 @@ impl Engine {
         {
             let mut s = self.s();
             let mut m = s.mutate()?;
-            for i in 0..len {
-                for &k in kind.kinds() {
-                    m.watch_cpu(cpu, addr.wrapping_add(i), k, cond)?;
+            for &k in kind.kinds() {
+                match all_cpus {
+                    true => {
+                        m.watch(addr, len, k, cond)?;
+                    }
+                    false => m.watch_cpu(cpu, addr, len, k, cond)?,
                 }
             }
         }

@@ -243,8 +243,15 @@ fn watch_hits_and_addresses_name_the_line_that_ran() {
     let mut e = booted("hits");
     let store = line_of("main.c", "leaf-store");
     let addr = e.addr_arg(0, &Num::from("depth_seen"), "addr").unwrap();
-    e.watch(0, addr, 2, WatchKind::Write, WatchpointCondition::Always)
-        .unwrap();
+    e.watch(
+        0,
+        false,
+        addr,
+        2,
+        WatchKind::Write,
+        WatchpointCondition::Always,
+    )
+    .unwrap();
     let r = text(e.run_frames(1, false));
     assert!(
         r.contains(&format!("pc $000114 <leaf+$4> main.c:{store}")),

@@ -185,6 +185,7 @@ fn hits_and_watchdog_fires_in_host_frames_reach_the_agents_next_report() {
     let (mut e, _, _) = attached();
     text(e.watch(
         0,
+        false,
         RAM,
         1,
         phosphor_debugger::engine::WatchKind::Write,
