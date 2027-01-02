@@ -38,6 +38,28 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.clang
+            # The `llvm-*` binaries, which `pkgs.clang` does not carry:
+            # `llvm-nm`, `llvm-objdump`, `llvm-dwarfdump`, `llvm-readelf`.
+            #
+            # `llvm-nm` over an rlib is what tells a link failure about a
+            # damaged archive from one about a missing library. rustc's
+            # anonymous constants carry a `.llvm.<hash>` uniquing suffix, so
+            # grouping an rlib's symbols by that suffix and looking for a group
+            # with undefined references and no definition finds an incomplete
+            # archive directly, where the linker only reports the symptom as
+            # "undefined reference to anon.<hash>". That is a `cargo clean -p
+            # <crate>` away once named, and guesswork until then.
+            #
+            # `llvm-dwarfdump --debug-line` and `--debug-frame` also print a
+            # line program and a CIE in the shape `phosphor-symbols` reads them,
+            # which is the difference between "our line table is wrong" and
+            # "the build emitted that".
+            #
+            # binutils' `objdump`, `nm` and `readelf` arrive with stdenv either
+            # way, so this adds LLVM's reading of a file rather than the only
+            # one. Pinned here because nothing may be assumed of the host: the
+            # shell is the whole toolchain.
+            pkgs.llvm
             pkgs.sdl3
             pkgs.pkg-config
             pkgs.libGL
